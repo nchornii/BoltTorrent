@@ -746,17 +746,17 @@ impl SettingsView {
             .child(sample)
             .child(
                 div()
-                    .px(px(10.))
+                    .px(px(7.))
                     .h(px((f32::from(theme::fs(16.)) + 15.).max(31.)))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(theme::fs(12.5))
+                            .text_size(theme::fs(12.))
                             .line_height(theme::fs(16.))
                             // One weight: the picked tile is told by its ground and check.
                             .font_weight(FontWeight::MEDIUM)

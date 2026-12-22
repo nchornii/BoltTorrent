@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     file_info::FileInfo,
-    storage::TorrentStorage,
+    storage::{FileStamp, TorrentStorage},
     torrent_state::check_progress::CheckProgress,
     type_aliases::{BF, FileInfos, PeerHandle},
 };
@@ -74,13 +74,19 @@ impl<'a> FileOps<'a> {
     // Returns the bitvector with pieces we have.
     // BoltTorrent: `progress` counts a piece once it is read (not before), and says what was found
     // of each file (issue #9).
+    /// Reads every piece and says which are whole. BoltTorrent (issue #32): the pieces of
+    /// `known_missing` (a byte of them is on no disk) are gone past without a read.
     pub(crate) fn initial_check(
         &self,
         progress: &CheckProgress,
         pause_requested: &AtomicBool,
+        known_missing: Option<&BF>,
     ) -> anyhow::Result<BF> {
+        let known = |piece: ValidPieceIndex| {
+            known_missing.is_some_and(|m| m.get(piece.get() as usize).is_some_and(|b| *b))
+        };
         if !self.torrent.has_v1_hashes() {
-            return self.initial_check_v2(progress, pause_requested);
+            return self.initial_check_v2(progress, pause_requested, known);
         }
         let mut have_pieces =
             BF::from_boxed_slice(vec![0u8; self.torrent.lengths().piece_bitfield_bytes()].into());
@@ -124,7 +130,9 @@ impl<'a> FileOps<'a> {
             piece_files.clear();
             let mut computed_hash = Sha1::new();
             let mut piece_remaining = piece_info.len as usize;
-            let mut some_files_broken = false;
+            // Missing for sure: its files are only gone past, to keep the place in them.
+            let skipped = known(piece_info.piece_index);
+            let mut some_files_broken = skipped;
 
             while piece_remaining > 0 {
                 let mut to_read_in_file: usize =
@@ -145,7 +153,7 @@ impl<'a> FileOps<'a> {
                 piece_remaining -= to_read_in_file;
                 current_file.mark_processed_bytes(to_read_in_file as u64);
 
-                if current_file.is_broken {
+                if current_file.is_broken || skipped {
                     // no need to read.
                     continue;
                 }
@@ -304,6 +312,7 @@ impl<'a> FileOps<'a> {
         &self,
         progress: &CheckProgress,
         pause_requested: &AtomicBool,
+        known_missing: impl Fn(ValidPieceIndex) -> bool,
     ) -> anyhow::Result<BF> {
         let lengths = self.torrent.lengths();
         let mut have_pieces =
@@ -313,6 +322,10 @@ impl<'a> FileOps<'a> {
                 bail!("initial check paused");
             }
             let index = piece_info.piece_index;
+            if known_missing(index) {
+                progress.advance(u64::from(piece_info.len));
+                continue;
+            }
             let checked = self.check_piece_v2(index);
             progress.advance(u64::from(piece_info.len));
             match checked {
@@ -434,42 +447,104 @@ impl<'a> FileOps<'a> {
         if result_buf.len() < chunk_info.size as usize {
             anyhow::bail!("read_chunk(): not enough capacity in the provided buffer")
         }
-        let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
-        let mut buf = result_buf;
+        trace!(
+            "piece={}, handle={}. To read chunk: {:?}",
+            chunk_info.piece_index, who_sent, &chunk_info
+        );
+        self.read_range(
+            chunk_info.piece_index,
+            chunk_info.offset,
+            &mut result_buf[..chunk_info.size as usize],
+        )
+    }
 
-        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
-            let file_len = file_info.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
-                continue;
-            }
-            let file_remaining_len = file_len - absolute_offset;
-            let to_read_in_file = std::cmp::min(file_remaining_len, buf.len() as u64).try_into()?;
-
-            trace!(
-                "piece={}, handle={}, file_idx={}, seeking to {}. To read chunk: {:?}",
-                chunk_info.piece_index, who_sent, file_idx, absolute_offset, &chunk_info
+    /// BoltTorrent (issue #37): reads `buf.len()` bytes of the piece from `offset`, which may
+    /// span several files: one read for each file it touches (none for an empty file),
+    /// padding files filled with zeros without a read. Refuses a range past the piece.
+    pub fn read_range(
+        &self,
+        piece: ValidPieceIndex,
+        offset: u32,
+        buf: &mut [u8],
+    ) -> anyhow::Result<()> {
+        let lengths = self.torrent.lengths();
+        let piece_len = lengths.piece_length(piece);
+        let end = u64::from(offset)
+            .checked_add(buf.len() as u64)
+            .context("read range overflows")?;
+        if end > u64::from(piece_len) {
+            bail!(
+                "read of {} bytes at {offset} is past the end of piece {piece} ({piece_len} bytes)",
+                buf.len()
             );
-            if file_info.attrs.padding {
-                buf[..to_read_in_file].fill(0);
+        }
+        let start = lengths
+            .piece_offset(piece)
+            .checked_add(u64::from(offset))
+            .context("read offset overflows")?;
+        let mut buf = buf;
+        for (file_idx, in_file, len) in self.files_under(start, buf.len() as u64) {
+            let part;
+            (part, buf) = buf.split_at_mut(usize::try_from(len)?);
+            if self.file_infos[file_idx].attrs.padding {
+                part.fill(0);
             } else {
                 self.files
-                    .pread_exact(file_idx, absolute_offset, &mut buf[..to_read_in_file])
+                    .pread_exact(file_idx, in_file, part)
                     .with_context(|| {
-                        format!("error reading {file_idx} bytes, file_id: {to_read_in_file}")
+                        format!("error reading {len} bytes at {in_file}, file_id: {file_idx}")
                     })?;
             }
-
-            buf = &mut buf[to_read_in_file..];
-
-            if buf.is_empty() {
-                break;
-            }
-
-            absolute_offset = 0;
         }
-
+        if !buf.is_empty() {
+            bail!(
+                "piece {piece}: {} bytes past the end of the torrent's files",
+                buf.len()
+            );
+        }
         Ok(())
+    }
+
+    /// The files `len` bytes from `start` (an offset in the torrent) lie in, empty ones left out:
+    /// the index, where in the file they start and how many there are. The first one is found by
+    /// a binary search: the files lie one after another.
+    fn files_under(&self, start: u64, len: u64) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        let end = start.saturating_add(len);
+        let first = self
+            .file_infos
+            .partition_point(|f| f.offset_in_torrent + f.len <= start);
+        self.file_infos
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(move |(_, f)| f.offset_in_torrent < end)
+            .filter_map(move |(index, f)| {
+                let from = start.max(f.offset_in_torrent);
+                let to = end.min(f.offset_in_torrent + f.len);
+                (from < to).then(|| (index, from - f.offset_in_torrent, to - from))
+            })
+    }
+
+    /// BoltTorrent (issue #37): the files under these bytes of the piece, as the storage sees
+    /// them now ([`TorrentStorage::file_stamp`]). One it cannot tell of is left out.
+    pub(crate) fn stamps(
+        &self,
+        piece: ValidPieceIndex,
+        offset: u32,
+        len: u32,
+    ) -> Vec<(usize, FileStamp)> {
+        let start = self.torrent.lengths().piece_offset(piece) + u64::from(offset);
+        self.files_under(start, u64::from(len))
+            .filter(|&(index, ..)| !self.file_infos[index].attrs.padding)
+            .filter_map(|(index, ..)| Some((index, self.files.file_stamp(index)?)))
+            .collect()
+    }
+
+    /// The storage says the same of those files now.
+    pub(crate) fn stamps_stand(&self, stamps: &[(usize, FileStamp)]) -> bool {
+        stamps
+            .iter()
+            .all(|(index, stamp)| self.files.file_stamp(*index).as_ref() == Some(stamp))
     }
 
     pub fn write_chunk(
@@ -703,7 +778,7 @@ mod tests {
         let progress = crate::torrent_state::check_progress::CheckProgress::new(3);
         progress.set_phase(crate::CheckPhase::Full);
         let have = FileOps::new(&info, &files, &file_infos)
-            .initial_check(&progress, &std::sync::atomic::AtomicBool::new(false))
+            .initial_check(&progress, &std::sync::atomic::AtomicBool::new(false), None)
             .unwrap();
         // Pieces: 0 (a), 1 (a, changed), 2 (a and b), 3 (b and c), 4 (c).
         assert_eq!(
@@ -717,5 +792,30 @@ mod tests {
         assert_eq!(got.unreadable, vec![false, false, true]);
         assert_eq!((progress.bytes(), got.stats.position), (70_000, 70_000));
         assert_eq!(got.stats.file, None, "past the end: no file is read");
+
+        // Issue #32: c.bin is on no disk and b.bin is cut short at 5000 bytes. The pieces with a
+        // byte past what is there (1 of b's end, from piece 2 on) are not read at all, and the
+        // check finds the same.
+        let files = MemFiles {
+            files: RwLock::new(vec![a.clone(), files.files.read()[1][..5000].to_vec(), Vec::new()]),
+            read: AtomicU64::new(0),
+        };
+        let lengths = *info.lengths();
+        let on_disk = [Some(40_000), Some(5000), None];
+        let missing =
+            crate::torrent_state::on_disk::missing_pieces(&lengths, &file_infos, &on_disk);
+        assert_eq!(missing.iter_ones().collect::<Vec<_>>(), [2, 3, 4]);
+        let progress = crate::torrent_state::check_progress::CheckProgress::new(3);
+        let have = FileOps::new(&info, &files, &file_infos)
+            .initial_check(&progress, &std::sync::atomic::AtomicBool::new(false), Some(&missing))
+            .unwrap();
+        assert_eq!(
+            have[..5].iter().by_vals().collect::<Vec<_>>(),
+            [true, true, false, false, false]
+        );
+        assert_eq!(files.read.load(Ordering::Relaxed), 2 * 16384, "pieces 0 and 1 only");
+        // It went past every byte all the same: the count ends at the whole torrent.
+        assert_eq!(progress.bytes(), 70_000);
+        assert_eq!(progress.files(&file_infos).good, vec![2 * 16384, 0, 0]);
     }
 }

@@ -1,4 +1,4 @@
-use crate::{api::TorrentIdOrHash, bitv::BitV, type_aliases::BF};
+use crate::{api::TorrentIdOrHash, bitv::BitV, chunk_tracker::Unread, type_aliases::BF};
 
 #[async_trait::async_trait]
 pub trait BitVFactory: Send + Sync {
@@ -9,6 +9,23 @@ pub trait BitVFactory: Send + Sync {
         id: TorrentIdOrHash,
         b: BF,
     ) -> anyhow::Result<Box<dyn BitV>>;
+    /// BoltTorrent (issue #32): what is saved of a torrent that had pieces to read yet: the ones
+    /// that are here and the ones that are missing, of a bitfield of `len` bytes. Asked when
+    /// there is no plain bitfield.
+    async fn load_unread(&self, _id: TorrentIdOrHash, _len: usize) -> anyhow::Result<Option<(BF, BF)>> {
+        Ok(None)
+    }
+    /// Saves, instead of a plain bitfield, that the torrent has pieces to read yet. It is on the
+    /// disk when this returns. The bitfield has none of them, and turns into a plain one by
+    /// itself once all are read (`BitV::settled`).
+    async fn store_unread(
+        &self,
+        _id: TorrentIdOrHash,
+        unread: &Unread,
+    ) -> anyhow::Result<Box<dyn BitV>> {
+        let none = vec![0u8; unread.claimed.as_raw_slice().len()];
+        Ok(Box::new(BF::from_boxed_slice(none.into_boxed_slice())))
+    }
     /// The session ends: returns when every bitfield sent to the disk so far is there.
     async fn finish_flushing(&self) {}
 }

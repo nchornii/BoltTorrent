@@ -24,6 +24,7 @@ use crate::{
     theme::{self, Palette, glyph, size as sz},
     views::{
         list::{
+            dht_search::can_search_dht,
             actions as row_actions,
             menu::{RowAct, can_force, can_super_seed, force_label, playable, super_seed_label},
         },
@@ -89,6 +90,8 @@ enum PaletteAction {
     OpenSearch,
     OpenSearchPlugins,
     OpenRss,
+    /// «Remote qBittorrent» (`views::remote`).
+    OpenRemote,
     OpenLogs,
     OpenSettings(Option<SettingsSection>),
     /// A row of Settings, by its id.
@@ -330,7 +333,23 @@ fn selection_commands(t: &Torrent, many: bool) -> Vec<Command<RowAct>> {
             None,
             RowAct::AddPeers,
         ),
+        (
+            "replace",
+            crate::views::dialogs::replace_trackers::label().to_owned(),
+            "replace tracker address http https passkey announce заменить адрес трекера",
+            None,
+            RowAct::ReplaceTrackers,
+        ),
     ];
+    if can_search_dht(t) {
+        out.push((
+            "atom",
+            L("Search DHT now", "Искать в DHT").to_owned(),
+            "search dht find peers nodes поиск пиры искать узлы",
+            None,
+            RowAct::SearchDht,
+        ));
+    }
     if intake {
         out.push((
             "folder-input",
@@ -350,8 +369,18 @@ fn selection_commands(t: &Torrent, many: bool) -> Vec<Command<RowAct>> {
             RowAct::DownloadRest,
         ));
     }
+    // As under "More" in the row menu (issue #29).
+    if crate::views::list::menu::can_mark_complete(t) {
+        out.push((
+            "file-check",
+            crate::views::mark_complete::label().to_owned(),
+            "mark complete skip check hash done finished seed отметить завершённой без проверки готово раздавать",
+            None,
+            RowAct::MarkComplete,
+        ));
+    }
     // Only while it waits for its check, as in the row menu (issue #10).
-    if t.check_waits() {
+    if t.in_check_line() {
         out.push((
             "scan-search",
             L("Check first", "Проверить первым").to_owned(),
@@ -626,6 +655,7 @@ impl PaletteView {
             PaletteAction::OpenSearch => m.open_search(true, cx),
             PaletteAction::OpenSearchPlugins => m.open_plugins(true, cx),
             PaletteAction::OpenRss => m.open_rss(true, cx),
+            PaletteAction::OpenRemote => m.open_remote(true, cx),
             PaletteAction::OpenLogs => m.open_logs(true, cx),
             PaletteAction::Session(paused) => super::session_ctl::pause_in(m, paused, cx),
             PaletteAction::Lock => super::session_ctl::lock_in(m, cx),
@@ -1028,6 +1058,16 @@ impl PaletteView {
                 PaletteAction::OpenRss,
             ),
             (
+                "satellite-dish",
+                L(
+                    "Remote qBittorrent: a server, NAS or seedbox…",
+                    "Удалённый qBittorrent: сервер, NAS или сидбокс…",
+                ),
+                "remote qbittorrent server nas seedbox web ui connect удалённый сервер сидбокс подключиться",
+                None,
+                PaletteAction::OpenRemote,
+            ),
+            (
                 "scroll-text",
                 L("Open App Log", "Открыть журнал программы"),
                 "log debug errors журнал лог",
@@ -1058,7 +1098,7 @@ impl PaletteView {
         ];
         // A page has one window.
         if cfg!(target_family = "wasm") {
-            action_defs.retain(|a| !matches!(a.4, PaletteAction::ToggleMini | PaletteAction::Detach(_)));
+            action_defs.retain(|a| !matches!(a.4, PaletteAction::ToggleMini | PaletteAction::Detach(_) | PaletteAction::OpenRemote));
         }
 
         // Only while there is something to mend, and then first.
@@ -1361,7 +1401,8 @@ impl gpui_kit::Render for PaletteView {
         let mut list = div()
             .id("palette-list")
             .track_scroll(&self.scroll)
-            .max_h(px(390.))
+            // The box stands 80 px from the top; its head and foot take some 100 more.
+            .max_h((window.viewport_size().height - px(80. + 100. + 16.)).min(px(390.)))
             .overflow_y_scroll()
             .p(px(8.))
             .flex()
@@ -1619,7 +1660,7 @@ impl gpui_kit::Render for PaletteView {
             .child(list)
             .child(footer);
 
-        let caps = crate::chrome::CAPTIONS;
+        let caps = crate::chrome::captions();
         // A command menu is opened many times a day: it opens and closes at once, with no
         // motion to wait for (the `emil-animations` rule for things used a hundred times a day).
         div()

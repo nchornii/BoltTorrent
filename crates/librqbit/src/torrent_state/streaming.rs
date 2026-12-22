@@ -217,6 +217,8 @@ impl AsyncRead for FileStream {
         let start = Instant::now();
         poll_try_io!(poll_try_io!(self.torrent.shared.spawner.block_in_place(
             || {
+                // Issue #21: a piece taken on trust is hashed before a stream reads it.
+                self.torrent.verify_before_reading(current.id)?;
                 self.torrent.with_storage_and_file(
                     self.file_id,
                     |files, _fi| {

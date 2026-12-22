@@ -8,9 +8,9 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use bolttorrent_core::{
     AdapterRow, AddRequest, Batch, Category, ChartSpan, CreateRequest, Created, DailyArchive,
-    DayTotals, EncryptionMode, EngineOptions, Event, FilePriority, FileRow, History, Kind,
-    PeerDetail, Preview, SessionStats, Snapshot, Source, SpeedMode, TorrentInfo, TorrentMeta,
-    TrackerListRow, UploadDays, WindowShare,
+    DayTotals, DeletedFiles, EncryptionMode, EngineOptions, Event, FileDeletion, FilePriority,
+    FileRow, History, Kind, PeerDetail, Preview, SessionStats, Snapshot, Source, SpeedMode,
+    TorrentInfo, TorrentMeta, TrackerListRow, UploadDays, WindowShare,
 };
 
 use crate::{AppSettings, LogLine, Services, automation, sys};
@@ -122,6 +122,17 @@ impl Services {
         self.state.engine.set_paused_many(hashes, paused).await
     }
 
+    /// Resumes the torrents named for the window, telling those past their share limits
+    /// (`Engine::resume`).
+    pub async fn resume(&self, hashes: Vec<String>) -> Result<Batch> {
+        self.state.engine.resume(hashes).await
+    }
+
+    /// Seeds them on without any share limit (`Engine::seed_past_limits`).
+    pub async fn seed_past_limits(&self, hashes: Vec<String>) -> Result<Batch> {
+        self.state.engine.seed_past_limits(hashes).await
+    }
+
     /// "Pause all" and "Resume all" of one network, or of both (`Engine::pause_all`).
     pub async fn pause_all(&self, kind: Option<Kind>, paused: bool) -> Result<Batch> {
         let batch = self.state.engine.pause_all(kind, paused).await?;
@@ -144,6 +155,19 @@ impl Services {
 
     pub async fn check_first(&self, hashes: Vec<String>) -> Result<()> {
         self.state.engine.check_first(hashes).await
+    }
+
+    /// Issue #29: what "Mark as complete" would claim, from the names and sizes of the files.
+    pub async fn completion_report(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<bolttorrent_core::CompleteReport>> {
+        self.state.engine.completion_report(hashes).await
+    }
+
+    /// Issue #29: marks the downloads complete without a check, once the user confirmed it.
+    pub async fn mark_complete(&self, hashes: Vec<String>) -> Result<Batch> {
+        self.state.engine.mark_complete(hashes, true).await
     }
 
     pub async fn remove_many(&self, hashes: Vec<String>, delete_files: bool) -> Result<Batch> {
@@ -316,6 +340,17 @@ impl Services {
             .await
     }
 
+    /// "Delete from disk" of files of a download as it would be done now (issue #34): nothing
+    /// is changed.
+    pub async fn file_deletion(&self, hash: &str, indices: Vec<usize>) -> Result<FileDeletion> {
+        self.state.engine.file_deletion(hash, indices).await
+    }
+
+    /// Deletes files of a download from the disk and downloads them no more; the rest is seeded.
+    pub async fn delete_files(&self, hash: &str, indices: Vec<usize>) -> Result<DeletedFiles> {
+        self.state.engine.delete_files(hash, indices, true).await
+    }
+
     pub fn trackers(&self, hash: &str) -> Result<Vec<TrackerListRow>> {
         self.state.engine.trackers(hash)
     }
@@ -340,8 +375,31 @@ impl Services {
         self.state.engine.restore_tracker(hash, tracker).await
     }
 
+    /// Issue #28: `from` at the start of the tracker addresses of `hashes` becomes `to`.
+    pub async fn replace_tracker_prefix(
+        &self,
+        hashes: Option<Vec<String>>,
+        from: &str,
+        to: &str,
+    ) -> Result<bolttorrent_core::TrackerReplace> {
+        self.state.engine.replace_tracker_prefix(hashes, from, to).await
+    }
+
     pub fn reannounce(&self, hash: &str) -> Result<()> {
         self.state.engine.reannounce(hash)
+    }
+
+    /// Asks the DHT for this torrent's peers now, where it may ask (not for a private torrent).
+    pub fn search_dht(&self, hash: &str) -> Result<bolttorrent_core::DhtSearch> {
+        self.state.engine.search_dht(hash)
+    }
+
+    /// The engine's journal for one torrent (and one peer of it, when given).
+    pub fn torrent_log(
+        &self,
+        filter: &bolttorrent_core::JournalFilter,
+    ) -> Result<Vec<bolttorrent_core::JournalLine>> {
+        self.state.engine.torrent_log(filter)
     }
 
     pub async fn move_storage(&self, hash: &str, folder: PathBuf) -> Result<()> {

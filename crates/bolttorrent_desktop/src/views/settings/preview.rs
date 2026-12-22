@@ -450,7 +450,7 @@ fn classic_tools(q: &Palette) -> Div {
                 .border_color(q.line_2)
                 .text_color(q.text_3)
                 .child(theme::svg_icon("search", 10., q.text_3))
-                .child(L("Filter torrents", "Фильтр раздач")),
+                .child(L("Filter", "Фильтр")),
         )
 }
 

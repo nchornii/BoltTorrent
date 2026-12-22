@@ -6,6 +6,7 @@ use crate::{
     },
     format::{bytes, count, duration, percent, ratio},
     i18n::{L, Lang, lang},
+    stops::{self, Stop},
     theme::glyph,
 };
 
@@ -38,8 +39,9 @@ pub fn state_word(t: &Torrent) -> &'static str {
         StateName::Moving => L("moving files", "перенос файлов"),
         StateName::Downloading => L("downloading", "качается"),
         StateName::Queued => L("queued", "в очереди"),
-        StateName::Paused => L("paused", "пауза"),
-        StateName::Done => L("done", "готово"),
+        StateName::Paused if check_paused(t) => L("check paused", "проверка на паузе"),
+        // Why it stands (issue #39): the cause, never "completed", the word of the filters.
+        StateName::Paused | StateName::Done => Stop::of(t).map_or("", Stop::low),
         StateName::Error => L("error", "ошибка"),
         StateName::WaitingAdapter => L("waiting for adapter", "ждёт адаптер"),
         StateName::WaitingNetwork => L("waiting for network", "ждёт сеть"),
@@ -54,6 +56,94 @@ pub fn copies(t: &Torrent) -> f64 {
         t.uploaded_bytes as f64 / t.selected_bytes as f64
     } else {
         0.0
+    }
+}
+
+// ---- the trackers at a glance (issue #36) ------------------------------------------------------
+
+pub use bolttorrent_core::status::{TrackerState, tracker_summary};
+
+/// The word of a torrent's tracker state, as the column, its hint and the row say it.
+pub fn tracker_state_word(s: TrackerState) -> &'static str {
+    match s {
+        TrackerState::Working => L("Working", "Работает"),
+        TrackerState::Updating => L("Updating…", "Обновляется…"),
+        TrackerState::NotWorking => L("Not working", "Не работает"),
+        TrackerState::NotContacted => L("Not contacted yet", "Ещё не опрошен"),
+        TrackerState::Disabled => L("No trackers", "Без трекеров"),
+    }
+}
+
+/// The tracker cell: the best state of its trackers and, with more than one, how many work
+/// («Работает 1/3»). Whether one that works sent a warning.
+pub fn tracker_status(t: &Torrent) -> (TrackerState, String, bool) {
+    let s = tracker_summary(&t.trackers);
+    let word = tracker_state_word(s.state);
+    let text = if s.total > 1 {
+        format!("{word} {}/{}", s.working, s.total)
+    } else {
+        word.to_owned()
+    };
+    (s.state, text, s.state == TrackerState::Working && s.message.is_some())
+}
+
+/// Each tracker on a line of its own: its host (never the address, it may hold a key), what it
+/// said, the swarm it counted and when it is asked next.
+pub fn tracker_status_tip(t: &Torrent) -> Option<String> {
+    if t.trackers.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = t
+        .trackers
+        .iter()
+        .map(|x| {
+            let mut parts = vec![x.host.clone(), crate::views::details::tracker_sub(x)];
+            if let Some(w) = x.warning.as_ref().filter(|_| x.error.is_none()) {
+                parts.push(w.clone());
+            }
+            match (x.seeders, x.leechers) {
+                (Some(s), Some(l)) => {
+                    parts.push(l2(format!("{s} seeds, {l} peers"), format!("сидов {s}, пиров {l}")))
+                }
+                (Some(s), None) => parts.push(l2(format!("{s} seeds"), format!("сидов {s}"))),
+                (None, Some(l)) => parts.push(l2(format!("{l} peers"), format!("пиров {l}"))),
+                (None, None) => {}
+            }
+            if let Some(n) = x.next_announce_secs.filter(|_| !x.updating) {
+                let d = if n < 60 { L("a minute", "минуту").to_owned() } else { duration(n) };
+                parts.push(l2(format!("next in {d}"), format!("снова через {d}")));
+            }
+            parts.join(" · ")
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// The row's fact about its trackers, while it runs and none of them answers.
+pub fn tracker_fact(t: &Torrent) -> Option<String> {
+    if !matches!(t.state, StateName::Downloading | StateName::Seeding) {
+        return None;
+    }
+    let s = tracker_summary(&t.trackers);
+    (s.state == TrackerState::NotWorking).then(|| {
+        let n = s.total;
+        if n > 1 {
+            l2(format!("no tracker works, 0/{n}"), format!("трекеры не работают, 0/{n}"))
+        } else {
+            L("tracker not working", "трекер не работает").to_owned()
+        }
+    })
+}
+
+/// `story` with the tracker fact after its first part, where a narrow row keeps it longest.
+pub fn with_tracker_fact(story: String, t: &Torrent) -> String {
+    let Some(fact) = tracker_fact(t) else {
+        return story;
+    };
+    match story.split_once(" · ") {
+        Some((first, rest)) => format!("{first} · {fact} · {rest}"),
+        None if story.is_empty() => fact,
+        None => format!("{story} · {fact}"),
     }
 }
 
@@ -119,7 +209,49 @@ pub fn check_paused(t: &Torrent) -> bool {
 /// is shown then, neither the last one nor 0 %: a dash, and the words of [`check_aside`] or
 /// [`line`].
 pub fn share_unknown(t: &Torrent) -> bool {
-    t.check_waits() || check_paused(t) || (t.state == StateName::Loading && !t.finished)
+    // Issue #32: of one that downloads before its check is over, what is here for sure is known.
+    t.rest.is_none()
+        && (t.check_waits() || check_paused(t) || (t.state == StateName::Loading && !t.finished))
+}
+
+/// Issue #32: a download gets what is missing at once, and its files on the disk wait for their
+/// check or are read meanwhile: how much of them is not read yet, or how far their check is. A
+/// part of a line («800 MB waiting for check», «checking files, 34%»); None where the state
+/// itself is the check's.
+pub fn rest_words(t: &Torrent) -> Option<String> {
+    let rest = t.rest.filter(|_| !t.state.on_files() && t.state != StateName::Error)?;
+    let left = bytes(rest.bytes);
+    Some(match rest.fraction {
+        Some(f) => {
+            let p = percent(f64::from(f));
+            l2(format!("checking files, {p}"), format!("проверка файлов, {p}"))
+        }
+        None if t.state == StateName::Downloading => {
+            l2(format!("{left} waiting for check"), format!("{left} ждут проверки"))
+        }
+        // It stands: nothing is read till it goes on.
+        None => l2(format!("{left} not checked yet"), format!("{left} ещё не проверено")),
+    })
+}
+
+/// The same under Classic's bars, as [`check_aside`]: the word, then what follows it.
+pub fn rest_aside(t: &Torrent) -> Option<(&'static str, String)> {
+    let rest = t.rest.filter(|r| r.fraction.is_none())?;
+    let left = bytes(rest.bytes);
+    match t.state {
+        StateName::Downloading => Some((
+            L("Waiting for check", "Ждёт проверки"),
+            l2(
+                format!("{left} on the disk; what is missing downloads meanwhile"),
+                format!("{left} на диске; недостающее пока качается"),
+            ),
+        )),
+        StateName::Paused | StateName::Queued => Some((
+            L("Not checked yet", "Ещё не проверено"),
+            l2(format!("{left} on the disk"), format!("{left} на диске")),
+        )),
+        _ => None,
+    }
 }
 
 /// A time left would mean nothing now: a dash for it, not the ∞ of a download that stands for
@@ -163,7 +295,10 @@ pub fn check_aside(t: &Torrent) -> Option<(&'static str, &'static str)> {
 /// file and how far into it («Checking» · «Episode 3.mkv, 1.2 GB of 4.0 GB»). A quick check of
 /// the saved progress reads a few pieces of each file: it counts them. None while nothing is read.
 pub fn check_now(t: &Torrent) -> Option<(&'static str, String)> {
-    let c = t.check.as_ref().filter(|_| t.state == StateName::Checking)?;
+    // Issue #32: a download's files are read while it goes on.
+    let reads = t.state == StateName::Checking
+        || (t.state == StateName::Downloading && t.rest.is_some_and(|r| r.fraction.is_some()));
+    let c = t.check.as_ref().filter(|_| reads)?;
     let f = c.file.as_ref()?;
     let name = f.path.last().cloned().unwrap_or_default();
     Some(match c.phase {
@@ -236,8 +371,11 @@ pub fn line(t: &Torrent, queue_no: Option<u32>) -> String {
     if t.kind == Kind::Air {
         let sent = bytes(t.uploaded_bytes);
         parts.push(l2(format!("{sent} sent"), format!("отдано {sent}")));
-        if t.state == StateName::Paused {
-            parts.insert(0, L("paused", "пауза").to_owned());
+        if let Some(stop) = Stop::of(t) {
+            parts.insert(0, stop.low().to_owned());
+            if stop == Stop::Limit {
+                parts.splice(1..1, stops::limit_facts_short(t));
+            }
         } else if t.state != StateName::WaitingAdapter {
             parts.push(peers(t));
         }
@@ -254,6 +392,7 @@ pub fn line(t: &Torrent, queue_no: Option<u32>) -> String {
     match t.state {
         StateName::Downloading => {
             parts.push(of(t.progress_bytes, t.selected_bytes));
+            parts.extend(rest_words(t));
             if let Some(eta) = t.eta_secs.filter(|_| t.down_bps > 0) {
                 let d = crate::format::eta(eta);
                 parts.push(l2(format!("{d} left"), format!("ещё {d}")));
@@ -263,16 +402,24 @@ pub fn line(t: &Torrent, queue_no: Option<u32>) -> String {
         StateName::Queued => {
             parts.push(queued_text(queue_no));
             parts.push(bytes(t.selected_bytes));
+            parts.extend(rest_words(t));
         }
-        // Its sign and the right column say that it stands.
-        StateName::Paused => parts.push(if t.finished {
-            l2(
-                format!("downloaded, shared {c}"),
-                format!("скачано, роздано {c}"),
-            )
-        } else {
-            of(t.progress_bytes, t.selected_bytes)
-        }),
+        // Its sign and the right column say that it stands; what stopped it but its person, the
+        // line says first (issue #39).
+        StateName::Paused => {
+            if let Some(stop) = Stop::of(t).filter(|s| *s != Stop::ByHand) {
+                parts.push(stop.low().to_owned());
+            }
+            parts.push(if t.finished {
+                l2(
+                    format!("downloaded, shared {c}"),
+                    format!("скачано, роздано {c}"),
+                )
+            } else {
+                of(t.progress_bytes, t.selected_bytes)
+            });
+            parts.extend(rest_words(t));
+        }
         StateName::Seeding => {
             parts.push(match t.ratio_limit {
                 Some(limit) => {
@@ -307,10 +454,13 @@ pub fn line(t: &Torrent, queue_no: Option<u32>) -> String {
                 parts.push(peers(t));
             }
         }
-        StateName::Done => parts.push(l2(
-            format!("done · shared {c}, seeding stopped"),
-            format!("готово · роздано {c}, раздача остановлена"),
-        )),
+        // Which limit, with its numbers: "limit reached · ratio 3.00 of 3.00".
+        StateName::Done => {
+            parts.push(Stop::Limit.low().to_owned());
+            parts.push(stops::limit_facts_short(t).unwrap_or_else(|| {
+                l2(format!("shared {c}"), format!("роздано {c}"))
+            }));
+        }
         // The chip says what is going on; the line keeps the numbers: nothing is lost while it
         // waits to be loaded.
         StateName::WaitingAdapter | StateName::WaitingNetwork | StateName::Loading => {
@@ -554,6 +704,34 @@ fn whole_text(text: &str) -> Option<String> {
             ),
         ));
     }
+    // bolttorrent_core's engine/trust.rs: a piece taken on trust that failed before its upload
+    // (issue #21). The names of the files stay as they are.
+    if lang() == Lang::Ru
+        && let Some(rest) = text.strip_prefix("Piece ")
+        && let Some((piece, rest)) = rest.split_once(" in ")
+    {
+        const TAIL: &str = ". Nothing of it was sent. All files are checked again";
+        const TAIL_RU: &str = ". Из него ничего не отправлено. Все файлы проверяются заново";
+        let rest = rest.strip_suffix(TAIL)?;
+        let more = |files: &str| match files.rsplit_once(" and ") {
+            Some((head, n)) => match n.strip_suffix(" more") {
+                Some(n) => format!("{head} и ещё {n}"),
+                None => files.to_owned(),
+            },
+            None => files.to_owned(),
+        };
+        if let Some(files) = rest.strip_suffix(" did not match its hash before upload") {
+            let files = more(files);
+            return Some(format!(
+                "Кусок {piece} в {files} не совпал с хешем перед отдачей{TAIL_RU}"
+            ));
+        }
+        let (files, why) = rest.split_once(" could not be read before upload (")?;
+        let (files, why) = (more(files), why.strip_suffix(')').unwrap_or(why));
+        return Some(format!(
+            "Кусок {piece} в {files} не прочитался перед отдачей ({why}){TAIL_RU}"
+        ));
+    }
     if lang() == Lang::Ru && text.trim_end_matches('.') == "Expected a magnet: link" {
         return Some("Нужна magnet-ссылка".to_owned());
     }
@@ -724,6 +902,33 @@ fn ru_part(s: &str) -> Option<String> {
             "Имя не может кончаться на .!qB: так помечаются недокачанные файлы",
         ),
         ("The name is too long", "Слишком длинное имя"),
+        // The ending of unfinished files (bolttorrent_core::disk::validate_incomplete_suffix).
+        (
+            "The ending of unfinished files must start with a dot",
+            "Окончание недокачанных файлов начинается с точки",
+        ),
+        ("Type the ending after the dot", "Допишите окончание после точки"),
+        (
+            "The ending of unfinished files can be 24 characters at most",
+            "Окончание недокачанных файлов может быть не длиннее 24 знаков",
+        ),
+        (
+            "The ending cannot contain any of \\/:*?\"<>|",
+            "В окончании не может быть знаков \\/:*?\"<>|",
+        ),
+        (
+            "The ending cannot contain spaces or control characters",
+            "В окончании не может быть пробелов и управляющих символов",
+        ),
+        ("The ending cannot end with a dot", "Окончание не может кончаться точкой"),
+        (
+            "This ending would let an unfinished file run or open on a double click",
+            "С таким окончанием недокачанный файл запустится или откроется двойным щелчком",
+        ),
+        (
+            "Finished files have this ending. Choose one that no file has, such as .part",
+            "Такое окончание бывает у готовых файлов. Выберите другое, например .part",
+        ),
         (
             "Choose a file or a folder to rename",
             "Выберите файл или папку",
@@ -833,6 +1038,37 @@ fn ru_part(s: &str) -> Option<String> {
         (
             "Torrent created but could not be added to the list",
             "Торрент создан, но в список не добавился",
+        ),
+        // "Mark as complete" and the check of pieces before upload (bolttorrent_core's
+        // engine/trust.rs, issues #21 and #29).
+        (
+            "Marked complete by hand. Each piece is checked before it is uploaded",
+            "Отмечено завершённой без проверки. Каждый кусок проверяется перед первой отдачей",
+        ),
+        (
+            "Not changed, another of the torrents cannot be marked complete",
+            "Не изменено: другую раздачу нельзя отметить завершённой",
+        ),
+        (
+            "Only downloads can be marked complete",
+            "Завершёнными можно отмечать только загрузки",
+        ),
+        ("Its files are being moved", "Её файлы сейчас переносятся"),
+        (
+            "None of the chosen files has data to seed",
+            "Ни у одного выбранного файла нет данных для раздачи",
+        ),
+        (
+            "None of its pieces lies wholly in files of their full size",
+            "Ни один кусок не лежит целиком в файлах полного размера",
+        ),
+        (
+            "The torrent is not in its session yet. Try again in a moment",
+            "Раздача ещё не открыта. Попробуйте чуть позже",
+        ),
+        (
+            "Could not check the files again",
+            "Не удалось заново проверить файлы",
         ),
     ];
     if let Some((_, ru)) = FIXED.iter().find(|(en, _)| *en == s) {
@@ -1149,23 +1385,36 @@ pub fn spell_text(s: &crate::api::UploadSpell) -> String {
 /// own words, and the ones that carry a detail (a tracker's error, a port, the adapter's
 /// reason) say it in Russian too where it is known.
 pub fn event_text(e: &EngineEvent) -> String {
-    match e.kind {
+    event_words(e.kind, &e.text)
+}
+
+/// [`event_text`] of an event known by its kind and its text alone.
+pub fn event_words(kind: EventKind, text: &str) -> String {
+    match kind {
         EventKind::Copies => {
-            return copies_given(e.text.trim().parse().unwrap_or(2));
+            return copies_given(text.trim().parse().unwrap_or(2));
         }
         EventKind::FirstCopy => return copies_given(1),
         EventKind::Upload => {
-            if let Some(s) = crate::api::UploadSpell::parse(&e.text) {
+            if let Some(s) = crate::api::UploadSpell::parse(text) {
                 return spell_text(&s);
             }
         }
         _ => {}
     }
     if lang() == Lang::Ru {
-        if e.kind == EventKind::RatioReached {
-            return share_limit_ru(&e.text);
+        if kind == EventKind::RatioReached {
+            return share_limit_ru(text);
         }
-        let plain = match e.kind {
+        // Marked complete without a check (issue #29): no check was done.
+        if kind == EventKind::CheckDone && text.starts_with("Marked complete by hand") {
+            return engine_text(text);
+        }
+        // Files deleted from the disk, the torrent stays (issue #34).
+        if kind == EventKind::Removed && text.starts_with("Files deleted from the disk") {
+            return engine_text(text);
+        }
+        let plain = match kind {
             EventKind::AdapterBack => Some("Адаптер снова на месте"),
             EventKind::CheckDone => Some("Файлы проверены"),
             EventKind::DownloadDone => Some("Скачано"),
@@ -1177,25 +1426,26 @@ pub fn event_text(e: &EngineEvent) -> String {
             return p.to_owned();
         }
     }
-    match e.kind {
-        EventKind::AdapterLost => adapter_lost(e.text.trim()),
+    match kind {
+        EventKind::AdapterLost => adapter_lost(text.trim()),
         // A torrent's error is its own (files, storage), not a tracker's: see `line`.
         EventKind::PortFallback | EventKind::SessionError | EventKind::TorrentError => {
-            engine_text(&e.text)
+            engine_text(text)
         }
-        _ => human_error(&e.text),
+        _ => human_error(text),
     }
 }
 
 /// A share limit event in Russian: which limit, and what was done ("Ratio limit reached ·
 /// removing" and the like, see `bolttorrent_core::share`).
 fn share_limit_ru(text: &str) -> String {
+    // In the words of the state it leaves the torrent in (issue #39).
     let limit = if text.starts_with("Seeding time") {
-        "Раздача шла отведённое время"
+        "Лимит достигнут: время раздачи"
     } else if text.starts_with("Inactive") {
-        "Раздача простаивала отведённое время"
+        "Лимит достигнут: время без отдачи"
     } else {
-        "Роздано до предела"
+        "Лимит достигнут: рейтинг"
     };
     let done = if text.ends_with("removing with files") {
         " · убрано вместе с файлами"
@@ -1299,7 +1549,92 @@ mod tests {
         assert_eq!(ordinal(22), "22nd");
     }
 
+    /// Issue #32: a download that started before its check says both: what is here for sure and
+    /// how much waits for the check, then how far the check is; standing, that it is not checked.
+    /// No percent of the check stands where the percent of the download did.
+    #[test]
+    fn a_download_says_what_waits_for_its_check() {
+        use crate::{
+            api::{CheckRow, CheckingFile, RestRow},
+            views::list::sort::{share_of, tests::torrent},
+        };
+        let _g = TEST_LOCK.lock();
+        let mb = 1024 * 1024;
+        let mut t = torrent("a", Kind::Intake, StateName::Downloading);
+        (t.selected_bytes, t.progress_bytes) = (800 * mb, 200 * mb);
+        t.rest = Some(RestRow { bytes: 500 * mb, fraction: None });
+        assert!(!share_unknown(&t) && t.in_check_line());
+        for (l, story, aside) in [
+            (
+                Lang::En,
+                "200\u{a0}MB of 800\u{a0}MB · 500\u{a0}MB waiting for check · no peers yet",
+                (
+                    "Waiting for check",
+                    "500\u{a0}MB on the disk; what is missing downloads meanwhile",
+                ),
+            ),
+            (
+                Lang::Ru,
+                "200\u{a0}МБ из 800\u{a0}МБ · 500\u{a0}МБ ждут проверки · пиров пока нет",
+                ("Ждёт проверки", "500\u{a0}МБ на диске; недостающее пока качается"),
+            ),
+        ] {
+            set_lang(l);
+            assert_eq!(line(&t, None), story);
+            assert_eq!(rest_aside(&t), Some((aside.0, aside.1.to_owned())));
+        }
+        set_lang(Lang::En);
+        t.rest = Some(RestRow { bytes: 330 * mb, fraction: Some(0.34) });
+        t.check = Some(CheckRow {
+            phase: CheckPhase::Full,
+            file: Some(CheckingFile {
+                index: 0,
+                path: vec!["a.mkv".to_owned()],
+                checked: 170 * mb,
+                length: 500 * mb,
+            }),
+        });
+        assert!(!t.in_check_line());
+        assert!(line(&t, None).contains(" · checking files, 34% · "), "{}", line(&t, None));
+        assert_eq!(
+            check_now(&t),
+            Some(("Checking", "a.mkv, 170\u{a0}MB of 500\u{a0}MB".to_owned()))
+        );
+        assert_eq!(rest_aside(&t), None);
+        // All that was missing is here: only the check is left, and the share stays what it was.
+        (t.state, t.check_fraction) = (StateName::Checking, Some(0.34));
+        assert_eq!(line(&t, None), "checking files · 34%");
+        assert_eq!(rest_words(&t), None);
+        assert!((share_of(&t).0 - 0.25).abs() < 1e-6);
+        t.check_fraction = None;
+        assert!(!share_unknown(&t));
+        assert!((share_of(&t).0 - 0.25).abs() < 1e-6);
+        // Paused, nothing is read, and nothing waits in the line.
+        (t.state, t.check) = (StateName::Paused, None);
+        t.rest = Some(RestRow { bytes: 330 * mb, fraction: None });
+        assert_eq!(
+            line(&t, None),
+            "200\u{a0}MB of 800\u{a0}MB · 330\u{a0}MB not checked yet"
+        );
+        assert!(!t.in_check_line());
+        t.rest = None;
+        assert_eq!((rest_words(&t), rest_aside(&t)), (None, None));
+    }
+
     /// Issue #9: the details name the file the check reads and how far into it it is.
+    /// Issue #37: why an ending of unfinished files is refused is said in Russian too.
+    #[test]
+    fn every_refused_ending_is_explained_in_russian() {
+        let _g = TEST_LOCK.lock();
+        set_lang(Lang::Ru);
+        for bad in ["part", ".", ".a/b", ".a b", ".part.", ".exe", ".mkv", &format!(".{}", "x".repeat(40))] {
+            let e = bolttorrent_core::disk::validate_incomplete_suffix(bad).unwrap_err();
+            let shown = engine_text(&format!("{e:#}"));
+            assert!(shown.chars().any(|c| ('а'..='я').contains(&c)), "{bad}: {shown}");
+        }
+        set_lang(Lang::En);
+    }
+
     #[test]
     fn the_check_names_the_file_it_reads() {
         use crate::api::{CheckRow, CheckingFile};
@@ -1641,5 +1976,56 @@ mod tests {
         assert_eq!(after_colon("HTTP 404"), "HTTP 404");
         assert_eq!(engine_text("Something new"), "Something new");
         set_lang(Lang::En);
+    }
+
+    /// Issues #21 and #29: the journal's lines of a piece withheld before upload and of a
+    /// download marked complete read in Russian; the latter never as «Файлы проверены».
+    #[test]
+    fn the_check_before_upload_reads_in_russian() {
+        let _g = TEST_LOCK.lock();
+        set_lang(Lang::Ru);
+        let ev = |kind, text: &str| EngineEvent {
+            id: 0,
+            at_unix: 0,
+            kind,
+            info_hash: None,
+            name: None,
+            text: text.to_owned(),
+            scope: Some(Kind::Intake),
+            hidden: false,
+        };
+        let mismatch = event_text(&ev(
+            EventKind::TorrentError,
+            "Piece 3 in a.bin, b.bin, c.bin and 2 more did not match its hash before upload. \
+             Nothing of it was sent. All files are checked again",
+        ));
+        let unread = event_text(&ev(
+            EventKind::TorrentError,
+            "Piece 5 in data.bin could not be read before upload (reading 16384 bytes of \
+             \"data.bin\" at 0 - failed to fill whole buffer). Nothing of it was sent. All files \
+             are checked again",
+        ));
+        let marked = event_text(&ev(
+            EventKind::CheckDone,
+            "Marked complete by hand. Each piece is checked before it is uploaded",
+        ));
+        let failed = engine_text("Could not check the files again: Engine stopped");
+        let deleted = event_text(&ev(EventKind::Removed, "Files deleted from the disk: 2"));
+        let removed = event_text(&ev(EventKind::Removed, "Removed"));
+        set_lang(Lang::En);
+        assert_eq!(deleted, "Удалено файлов с\u{a0}диска: 2");
+        assert_eq!(removed, "Убрано");
+        assert_eq!(
+            mismatch,
+            "Кусок 3 в a.bin, b.bin, c.bin и ещё 2 не совпал с хешем перед отдачей. Из него \
+             ничего не отправлено. Все файлы проверяются заново"
+        );
+        assert!(unread.starts_with("Кусок 5 в data.bin не прочитался перед отдачей (reading"));
+        assert!(unread.ends_with("Все файлы проверяются заново"), "{unread}");
+        assert_eq!(
+            marked,
+            "Отмечено завершённой без проверки. Каждый кусок проверяется перед первой отдачей"
+        );
+        assert_eq!(failed, "Не удалось заново проверить файлы: движок остановлен");
     }
 }

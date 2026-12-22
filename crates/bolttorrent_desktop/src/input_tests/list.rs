@@ -5,8 +5,8 @@ use gpui_kit::{AppContext as _, Modifiers, MouseButton, Pixels, Point, TestAppCo
 use super::{Win, click_first_row, open, open_with, selected};
 use crate::{
     api::{BackendEvent, Kind, StateName, demo::Scenario},
-    model::{Filter, StartOptions, ViewMode},
-    prefs::Look,
+    model::{AppModel, DetailsTab, Filter, PaneTab, StartOptions, ViewMode},
+    prefs::{Look, Prefs},
     views::list::{actions, menu::RowAct},
 };
 
@@ -421,6 +421,9 @@ fn space_acts_on_every_picked_row(cx: &mut TestAppContext) {
         let mut w = open(cx, look);
         let rows = select_all(&mut w, look);
         command(&mut w, RowAct::Resume, None);
+        // The one at its limit is asked about and left as it is; the keys are the list's again.
+        assert!(asked(&mut w).is_some(), "{look:?}");
+        w.keys("escape");
         w.keys("escape home shift-down shift-down");
         let three = picked(&mut w);
         assert_eq!(three.len(), 3, "{look:?}");
@@ -445,8 +448,13 @@ fn space_acts_on_every_picked_row(cx: &mut TestAppContext) {
     }
 }
 
+/// The title and the text of the open question, if any.
+fn asked(w: &mut Win) -> Option<(String, String)> {
+    w.read(|m| m.win.confirm.as_ref().map(|c| (c.title.clone(), c.text.clone())))
+}
+
 /// "Resume all" is for what was paused by hand. A finished download at its limit keeps both its
-/// state and its limit, unless it is started on purpose, and that is said.
+/// state and its limit, unless the question about it is answered, and that is said (issue #39).
 #[gpui_kit::test]
 fn resume_all_keeps_the_limits_of_finished_downloads(cx: &mut TestAppContext) {
     for look in [Look::Tablo, Look::Classic] {
@@ -465,20 +473,128 @@ fn resume_all_keeps_the_limits_of_finished_downloads(cx: &mut TestAppContext) {
         let toasts = |w: &mut Win| w.read(|m| m.toasts.iter().map(|t| t.text.clone()).collect::<Vec<_>>());
         assert!(toasts(&mut w).iter().all(|t| !t.contains("no limit")));
 
-        // Picked together with a paused one: the paused one is meant.
+        assert_eq!(asked(&mut w), None, "nothing was asked for the ones at their limits");
+
+        // Picked together with a paused one: that one goes on, and one question is left.
         command(&mut w, RowAct::Pause, Some(&rows[1]));
         w.update_model(|m, cx| m.set_picked(rows.clone(), cx));
         command(&mut w, RowAct::Resume, None);
         let now = states(&mut w, &rows);
         assert_eq!(now[0], StateName::Done, "{look:?}");
         assert_ne!(now[1], StateName::Paused, "{look:?}");
+        assert!(asked(&mut w).is_some_and(|q| q.1.contains("ratio 2.00 of 2.00")), "{look:?}");
+        // Left as it is: neither its state nor its limit changes.
+        w.click_at("confirm-cancel");
+        assert_eq!(asked(&mut w), None);
+        assert_eq!(states(&mut w, &rows)[0], StateName::Done);
         assert_eq!(limit(&mut w), before);
 
         w.update_model(|m, cx| m.set_picked(Vec::new(), cx));
         command(&mut w, RowAct::Resume, Some(&rows[0]));
+        assert_eq!(states(&mut w, &rows)[0], StateName::Done, "not before the answer");
+        w.click_at("confirm-ok");
         assert_eq!(states(&mut w, &rows)[0], StateName::Seeding);
         assert_eq!(limit(&mut w), None);
         assert!(toasts(&mut w).iter().any(|t| t.contains("no limit")), "{:?}", toasts(&mut w));
+    }
+}
+
+/// Issue #39: resuming what is past its limit asks once, whichever way it was asked for: the key,
+/// the menu's line, the palette, force start, "Resume all" with one paused by hand past its limit,
+/// and many rows at once.
+#[gpui_kit::test]
+fn a_resume_past_the_limit_asks_once_from_everywhere(cx: &mut TestAppContext) {
+    for look in [Look::Tablo, Look::Classic] {
+        let mut w =
+            open_with(cx, look, Scenario::Stops, Prefs::default(), StartOptions::default());
+        w.update_model(|m, cx| m.set_mode(Kind::Intake, cx));
+        let hash = |w: &mut Win, name: &str| {
+            let of = |m: &AppModel| {
+                let all = m.torrents_of(Kind::Intake);
+                all.into_iter().find(|t| t.name.starts_with(name)).unwrap().info_hash.clone()
+            };
+            w.read(of)
+        };
+        let (at_limit, by_hand) = (hash(&mut w, "Big Buck"), hash(&mut w, "Tears"));
+        let raised = hash(&mut w, "Elephants");
+        let one = |w: &mut Win, how: &str| {
+            let (title, text) = asked(w).unwrap_or_else(|| panic!("{how}, {look:?}: not asked"));
+            assert_eq!(title, "Seed without a limit?", "{how}, {look:?}");
+            assert!(text.contains("category “Video”"), "{how}: whose limit it is: {text}");
+            w.keys("escape");
+            assert_eq!(asked(w), None, "{how}, {look:?}");
+        };
+        click_first_row(&mut w, look);
+        w.update_model(|m, cx| m.select(Some(at_limit.clone()), cx));
+        w.settle();
+        w.keys("space");
+        one(&mut w, "Space");
+        command(&mut w, RowAct::Resume, Some(&at_limit));
+        one(&mut w, "the menu");
+        command(&mut w, RowAct::Force, Some(&at_limit));
+        one(&mut w, "force start");
+        w.keys("ctrl-alt-r");
+        one(&mut w, "Resume all");
+        let now = states(&mut w, &[at_limit.clone(), by_hand.clone()]);
+        assert_eq!(now, [StateName::Done, StateName::Paused], "{look:?}: left as they were");
+
+        // The limit raised since: it just goes on, up to the new one.
+        command(&mut w, RowAct::Resume, Some(&raised));
+        assert_eq!(asked(&mut w), None);
+        assert_eq!(states(&mut w, std::slice::from_ref(&raised)), [StateName::Seeding]);
+
+        // Many at once: one question about all of them, one answer.
+        w.update_model(|m, cx| m.set_picked(vec![at_limit.clone(), by_hand.clone()], cx));
+        command(&mut w, RowAct::Resume, None);
+        let (title, text) = asked(&mut w).unwrap();
+        assert_eq!(title, "Seed without limits?");
+        assert!(text.starts_with("Torrents past their limits: 2. "), "{text}");
+        w.click_at("confirm-ok");
+        assert_eq!(states(&mut w, &[at_limit.clone(), by_hand]), [StateName::Seeding; 2]);
+        assert_eq!(asked(&mut w), None, "{look:?}");
+        assert_eq!(w.read(|m| m.torrent(&at_limit).unwrap().ratio_limit), None);
+    }
+}
+
+/// Issue #39: "Change the limit…" of the question leads to the torrent's own limits.
+#[gpui_kit::test]
+fn the_question_leads_to_the_limit_itself(cx: &mut TestAppContext) {
+    for look in [Look::Tablo, Look::Classic] {
+        let mut w = open(cx, look);
+        let done = downloads_in(&mut w, &[StateName::Done]).remove(0);
+        command(&mut w, RowAct::Resume, Some(&done));
+        w.click_at("confirm-other");
+        assert_eq!(asked(&mut w), None);
+        let options = |m: &AppModel| match look {
+            Look::Tablo => m.details_shown(&done) && m.panel_tab == DetailsTab::Options,
+            Look::Classic => m.pane_tab == PaneTab::Options,
+        };
+        assert!(w.read(options), "{look:?}");
+        assert_eq!(states(&mut w, &[done]), [StateName::Done]);
+    }
+}
+
+/// Issue #29: "Mark as complete…" looks at the files and asks first, in both looks; nothing
+/// changes until «Mark complete», which takes the download as complete.
+#[gpui_kit::test]
+fn mark_as_complete_asks_first_and_then_seeds(cx: &mut TestAppContext) {
+    for look in [Look::Tablo, Look::Classic] {
+        let mut w = open(cx, look);
+        let dl = downloads_in(&mut w, &[StateName::Downloading]).remove(0);
+        command(&mut w, RowAct::MarkComplete, Some(&dl));
+        let asked = w.read(|m| m.win.confirm.as_ref().map(|c| c.title.clone()));
+        assert_eq!(
+            asked.as_deref(),
+            Some("Mark as complete without a check?"),
+            "{look:?}"
+        );
+        assert_eq!(states(&mut w, std::slice::from_ref(&dl)), [StateName::Downloading]);
+        w.update_model(|m, cx| {
+            let asked = m.win.confirm.take().unwrap();
+            (asked.run)(m, cx);
+        });
+        w.settle();
+        assert_eq!(states(&mut w, &[dl]), [StateName::Seeding], "{look:?}");
     }
 }
 

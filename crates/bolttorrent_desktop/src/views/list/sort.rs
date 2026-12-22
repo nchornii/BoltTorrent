@@ -35,7 +35,7 @@ fn order_of(s: StateName) -> u8 {
 /// while its files are moved, else the chosen bytes on disk; and, once finished with a ratio
 /// limit, how far it is to that limit.
 pub fn share_of(t: &Torrent) -> (f64, Option<f64>) {
-    let share = if t.state.on_files() {
+    let share = if t.share_is_of_files() {
         t.check_fraction.unwrap_or(0.0) as f64
     } else {
         have_of(t)
@@ -228,9 +228,15 @@ pub fn filter_label(kind: Kind, f: Filter) -> &'static str {
         (Kind::Air, Filter::Waiting) => L("Stopped", "Стоят"),
         (Kind::Intake, Filter::Active) => L("Downloading", "Качаются"),
         (Kind::Intake, Filter::Waiting) => L("Waiting", "Ждут"),
-        (_, Filter::Done) => L("Done", "Готово"),
+        (_, Filter::Done) => L("Completed", "Завершены"),
         (_, Filter::Attention) => L("Errors", "Ошибки"),
     }
+}
+
+/// What "Completed" holds, in both looks and the Web API: all of it is downloaded, and looked at
+/// in this run.
+fn downloaded(t: &Torrent) -> bool {
+    t.finished && !crate::views::classic::unverified(t)
 }
 
 /// Whether a torrent is in a filter's group. A filter the tab has not (Done on Air) passes
@@ -245,13 +251,17 @@ pub fn passes(kind: Kind, f: Filter, t: &Torrent) -> bool {
             matches!(t.state, S::Paused | S::WaitingAdapter | S::Done)
         }
         (Kind::Air, Filter::Done) => true,
+        // A finished one is not among the completed while its files are checked, or at a start
+        // before it is opened (issue #24): it is with the others that are, as in Classic.
         (Kind::Intake, Filter::Active) => {
-            !t.finished && matches!(t.state, S::Downloading | S::Checking | S::Moving)
+            t.state == S::Checking || !t.finished && matches!(t.state, S::Downloading | S::Moving)
         }
         (Kind::Intake, Filter::Waiting) => {
-            !t.finished && matches!(t.state, S::Queued | S::Paused | S::WaitingNetwork | S::Loading)
+            t.state == S::Loading
+                || crate::present::check_paused(t)
+                || !t.finished && matches!(t.state, S::Queued | S::Paused | S::WaitingNetwork)
         }
-        (Kind::Intake, Filter::Done) => t.finished,
+        (Kind::Intake, Filter::Done) => downloaded(t),
         (_, Filter::Attention) => t.state == S::Error,
     }
 }
@@ -294,6 +304,7 @@ pub fn sort_label(k: SortKey) -> &'static str {
             Column::Category => L("By category", "по категории"),
             Column::Tags => L("By tags", "по меткам"),
             Column::Tracker => L("By tracker", "по трекеру"),
+            Column::TrackerStatus => L("By tracker status", "по статусу трекера"),
             Column::Folder => L("By folder", "по папке"),
             Column::Finished => L("By date completed", "по дате скачивания"),
             Column::Seeding => L("By time seeding", "по времени раздачи"),
@@ -463,7 +474,7 @@ pub fn filter_label_in(scope: Option<Kind>, f: Filter) -> &'static str {
 pub fn passes_in(scope: Option<Kind>, f: Filter, t: &Torrent) -> bool {
     match (scope, f) {
         (Some(k), f) => passes(k, f, t),
-        (None, Filter::Done) => t.kind == Kind::Intake && t.finished,
+        (None, Filter::Done) => t.kind == Kind::Intake && downloaded(t),
         (None, f) => passes(t.kind, f, t),
     }
 }
@@ -520,6 +531,7 @@ pub(crate) mod tests {
             queue_pos: None,
             ratio_limit: None,
             pause_reason: None,
+            paused_with_all: false,
             first_copy_unix: None,
             content: ContentHint::Other,
             up_limit_kib: None,
@@ -548,11 +560,15 @@ pub(crate) mod tests {
             running_secs: 0,
             lone_pieces: None,
             share_action: crate::api::ShareAction::Stop,
+            share_from: Default::default(),
+            limits_hit: Default::default(),
             auto_tmm: false,
             folder_by_hand: false,
             found_part: None,
             info_hash_v2: None,
+            private: false,
             check: None,
+            rest: None,
         }
     }
 
@@ -741,6 +757,38 @@ pub(crate) mod tests {
         assert!(!filters(Kind::Air).contains(&Filter::Done));
         assert!(!sorts(Kind::Air).contains(&SortKey::Progress));
         assert!(sorts(Kind::Intake).contains(&SortKey::Progress));
+    }
+
+    /// "Completed" is what is downloaded and looked at in this run, as in Classic and the Web API
+    /// (issues #24 and #39): a finished download being checked, or not opened yet, is with the
+    /// others that are. None of them is in no group at all.
+    #[test]
+    fn completed_is_only_what_is_downloaded() {
+        use StateName::*;
+        let groups = |t: &Torrent| -> Vec<Filter> {
+            let all = [Filter::Active, Filter::Waiting, Filter::Done, Filter::Attention];
+            all.into_iter().filter(|f| passes(Kind::Intake, *f, t)).collect()
+        };
+        let mut t = torrent("t", Kind::Intake, Seeding);
+        t.finished = true;
+        for (state, group) in [
+            (Seeding, Filter::Done),
+            (Queued, Filter::Done),
+            (Paused, Filter::Done),
+            (Done, Filter::Done),
+            (Moving, Filter::Done),
+            (Checking, Filter::Active),
+            (Loading, Filter::Waiting),
+        ] {
+            t.state = state;
+            assert_eq!(groups(&t), [group], "{state:?}");
+            let classic = crate::views::classic::Status::Completed.passes(&t);
+            assert_eq!(classic, group == Filter::Done, "the same in Classic, {state:?}");
+        }
+        // Its check was paused midway: not looked at to the end.
+        t.state = Paused;
+        t.check = Some(crate::api::CheckRow { phase: crate::api::CheckPhase::Waiting, file: None });
+        assert_eq!(groups(&t), [Filter::Waiting]);
     }
 
     #[test]

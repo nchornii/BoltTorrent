@@ -2,7 +2,7 @@
 //! Options follow the torrent, what was removed comes back with «Undo».
 
 use futures::executor::block_on;
-use gpui_kit::{Modifiers, TestAppContext, point, px};
+use gpui_kit::{AppContext as _, Modifiers, TestAppContext, point, px};
 
 use super::{Win, open, open_on, open_with};
 use crate::{
@@ -38,7 +38,7 @@ fn engine(w: &mut Win, hash: &str) -> Torrent {
 }
 
 /// Opens Classic's pane on `tab` for the first torrent that is `like` this.
-fn pane(w: &mut Win, tab: PaneTab, like: impl Fn(&Torrent) -> bool) -> Torrent {
+pub(super) fn pane(w: &mut Win, tab: PaneTab, like: impl Fn(&Torrent) -> bool) -> Torrent {
     let t = w.read(|m| {
         let s = m.snap.as_ref().unwrap();
         s.torrents.iter().find(|t| like(t)).unwrap().clone()
@@ -55,7 +55,7 @@ fn pane(w: &mut Win, tab: PaneTab, like: impl Fn(&Torrent) -> bool) -> Torrent {
 }
 
 /// Opens Tablo's details (the column on the right, as high as the window) on `tab`.
-fn column(w: &mut Win, tab: DetailsTab, like: impl Fn(&Torrent) -> bool) -> Torrent {
+pub(super) fn column(w: &mut Win, tab: DetailsTab, like: impl Fn(&Torrent) -> bool) -> Torrent {
     let t = w.read(|m| {
         let s = m.snap.as_ref().unwrap();
         s.torrents.iter().find(|t| like(t)).unwrap().clone()
@@ -596,7 +596,7 @@ fn checks(cx: &mut TestAppContext, look: Look, lang: Lang, width: f32) -> Win {
     w
 }
 
-fn bounds(w: &mut Win, selector: String) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+pub(super) fn bounds(w: &mut Win, selector: String) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
     let selector: &'static str = Box::leak(selector.into_boxed_str());
     w.settle();
     w.cx.debug_bounds(selector)
@@ -729,6 +729,50 @@ fn a_narrow_panel_gives_a_files_name_a_line_of_its_own(cx: &mut TestAppContext) 
         assert!(bounds(&mut w, format!("ft-size-{i}")).is_some(), "{at}: the size stays");
         w.cx.simulate_mouse_move(gpui_kit::point(px(5.), px(5.)), None, gpui_kit::Modifiers::none());
     }
+    crate::i18n::set_lang(Lang::En);
+}
+
+/// Issue #32: a download gets what is missing while its files on the disk wait for their check.
+/// It has its share and what is left, those files say that they wait, and Classic's General says
+/// it under the bars; the Status column says it too, where it has the room. "Check first" is for
+/// it, and the check goes on beside the download.
+#[gpui_kit::test]
+fn a_download_shows_what_waits_for_its_check(cx: &mut TestAppContext) {
+    use crate::{
+        api::{FileCheck, StateName},
+        layout::Column,
+        views::{classic::table::cell_text_of, list::actions, list::menu::RowAct},
+    };
+    let _lang = crate::i18n::TEST_LOCK.lock();
+    let rest = |t: &Torrent| t.rest.is_some();
+    let mut w = checks(cx, Look::Classic, Lang::En, 1480.);
+    let t = pane(&mut w, PaneTab::General, rest);
+    assert_eq!(t.state, StateName::Downloading);
+    assert!(t.in_check_line() && t.down_bps > 0);
+    w.tick_until("General says what waits", |w| w.drawn("pane-check-file"));
+    let numbers = std::collections::HashMap::new();
+    for c in [Column::Progress, Column::Left, Column::Eta] {
+        assert_ne!(cell_text_of(&numbers, c, &t, "").0, "—", "{c:?}");
+    }
+    let checks_of = |w: &mut Win| -> Vec<Option<FileCheck>> {
+        let rows = block_on(w.read(|m| m.backend()).files(&t.info_hash)).unwrap();
+        rows.iter().map(|r| r.check).collect()
+    };
+    let files = checks_of(&mut w);
+    assert!(files.contains(&Some(FileCheck::Waiting)) && files.contains(&None), "{files:?}");
+    let model = w.model.clone();
+    w.cx.update(|_, cx| {
+        let view = cx.new(|_| ());
+        view.update(cx, |_, cx| actions::run(&model, RowAct::CheckFirst, Some(&t.info_hash), cx));
+    });
+    w.settle();
+    let (h, read) = (t.info_hash.clone(), std::cell::Cell::new(false));
+    w.tick_until("its files are read while it downloads", |w| {
+        let now = w.read(|m| m.torrent(&h).cloned()).unwrap();
+        assert_eq!(now.state, StateName::Downloading);
+        read.set(read.get() || crate::present::check_now(&now).is_some());
+        read.get()
+    });
     crate::i18n::set_lang(Lang::En);
 }
 

@@ -352,7 +352,7 @@ impl Shared {
             // Not onto Air's files or another download's, not through a link, over nothing.
             self.check_download_paths(&job.to, &part)?;
             for (rel, _) in part.paths() {
-                for path in crate::disk::both_names(&job.to.join(rel)) {
+                for path in crate::disk::names_of(&job.to.join(rel), &meta.endings) {
                     ensure!(!path.try_exists()?, "{} already exists", path.display());
                 }
             }
@@ -365,7 +365,7 @@ impl Shared {
         let mut planned = Vec::new();
         for file in meta.files.iter().filter(|f| job.files.contains(&f.index)) {
             let rel: PathBuf = file.path.iter().collect();
-            for name in crate::disk::both_names(&rel) {
+            for name in crate::disk::names_of(&rel, &meta.endings) {
                 planned.push(Planned {
                     rel: name,
                     from: None,
@@ -475,6 +475,7 @@ impl Shared {
                     .insert(hash.to_owned(), (Instant::now() + LEFTOVER_RETRY, 0));
             }
         }
+        self.journal_moved(hash, Some(job.files.len()), &job.to);
         tracing::info!(
             "Moved {} finished file(s) of \"{}\" to {}",
             job.files.len(),

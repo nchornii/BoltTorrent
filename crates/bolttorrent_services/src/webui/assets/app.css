@@ -86,7 +86,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .top .brand { font-weight: 600; margin-right: 8px; }
 .top .grow { flex: 1; }
 .top input[type=text] { width: 220px; }
-.main { display: grid; grid-template-columns: 200px 1fr; min-height: 0; }
+/* minmax: a wide table scrolls in its own box and does not widen the page */
+.main { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 0; }
 .side {
   border-right: 1px solid var(--line); overflow: auto; padding: 8px 0;
   background: var(--panel);
@@ -101,7 +102,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 }
 .side .item:hover { background: var(--bg); }
 .side .item.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.center { display: grid; grid-template-rows: 1fr auto; min-height: 0; }
+.center { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 .list { overflow: auto; }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: 5px 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
@@ -130,7 +131,8 @@ tbody tr { cursor: default; }
 .kv { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 4px 16px; }
 .kv dt { color: var(--text-2); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
-.status { padding: 4px 12px; font-size: 12px; color: var(--text-2); background: var(--panel); border-top: 1px solid var(--line); display: flex; gap: 18px; }
+.status { padding: 4px 12px; font-size: 12px; color: var(--text-2); background: var(--panel); border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 2px 18px; }
+.status > span:not(.err) { white-space: nowrap; }
 .status .startup { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
 .status .startup progress { width: 80px; height: 6px; }
 
@@ -143,7 +145,7 @@ tbody tr { cursor: default; }
 .dialog h2 { margin: 0; font-size: 17px; }
 .dialog label { display: flex; flex-direction: column; gap: 4px; }
 .dialog label.check { flex-direction: row; align-items: center; gap: 8px; }
-.dialog .row { display: flex; gap: 10px; }
+.dialog .row { display: flex; align-items: flex-end; gap: 10px; }
 .dialog .row > * { flex: 1; }
 .dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .dialog textarea { min-height: 90px; resize: vertical; }
@@ -153,7 +155,7 @@ tbody tr { cursor: default; }
   background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; z-index: 20; max-width: 80vw;
 }
 @media (max-width: 760px) {
-  .main { grid-template-columns: 1fr; }
+  .main { grid-template-columns: minmax(0, 1fr); }
   .side { display: none; }
-  .top input[type=text] { width: 140px; }
+  .top input[type=text] { width: 170px; }
 }

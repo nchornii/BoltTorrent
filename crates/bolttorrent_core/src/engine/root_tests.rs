@@ -9,7 +9,7 @@ use crate::{
 };
 use std::fs;
 
-fn offline(root: &Path) -> Engine {
+pub(super) fn offline(root: &Path) -> Engine {
     let config = Config {
         data_dir: Some(root.join("state")),
         ..Config::default()

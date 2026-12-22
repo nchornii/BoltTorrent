@@ -69,6 +69,9 @@ impl Engine {
         next.share = share;
         next.default_ratio_limit = t.ratio;
         next.default_seed_time_mins = t.seed_time_mins;
+        if let Some(categories) = &t.categories {
+            next.categories = categories.clone();
+        }
         store
             .seeds
             .iter()

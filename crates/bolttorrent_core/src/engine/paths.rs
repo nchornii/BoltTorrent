@@ -70,8 +70,12 @@ impl Shared {
                         }
                         for path in paths {
                             if kind == Kind::Intake {
-                                // A download's unfinished file is `<name>.!qB` on disk.
-                                keys.push(path_key(&crate::disk::with_incomplete_ext(&path))?);
+                                // A download's unfinished file has its ending on disk.
+                                for ending in meta.endings.all() {
+                                    keys.push(path_key(&crate::disk::with_incomplete_ext(
+                                        &path, ending,
+                                    ))?);
+                                }
                             }
                             keys.push(path_key(&path)?);
                         }
@@ -165,6 +169,67 @@ impl Shared {
         Ok(None)
     }
 
+    /// The first of `part` (some files of a download, in `folder`) that Air or another download
+    /// of the list has as well, with its name: issue #34 deletes no file from under a torrent.
+    pub(super) fn used_elsewhere(
+        &self,
+        folder: &Path,
+        part: &Metainfo,
+    ) -> anyhow::Result<Option<(PathBuf, String)>> {
+        let root = path_key(folder)?;
+        let wanted: HashSet<PathBuf> = download_names(&root, part).collect();
+        // By the name the file has in the torrent, not by the key it is compared by.
+        let shown = |key: &Path| {
+            part.paths()
+                .map(|(rel, _)| rel)
+                .find(|rel| {
+                    crate::disk::names_of(rel, &part.endings)
+                        .iter()
+                        .any(|name| normalize_path_case(root.join(name).as_os_str()) == key)
+                })
+                .map_or_else(|| key.to_owned(), |rel| folder.join(rel))
+        };
+        let air = self.air_files();
+        if let Some((key, name)) = wanted.iter().find_map(|k| Some((k, air.owner(k)?))) {
+            return Ok(Some((shown(key), name.to_owned())));
+        }
+        let moving = self.moving.lock().clone();
+        let others: Vec<Seed> = self
+            .store
+            .lock()
+            .seeds
+            .iter()
+            .filter(|s| s.kind == Kind::Intake && s.info_hash != part.info_hash)
+            .cloned()
+            .collect();
+        for seed in &others {
+            let split = seed.split.as_ref().map(|s| (&s.folder, Some(&s.files)));
+            let folders = std::iter::once((&seed.folder, None))
+                .chain(split)
+                .chain(moving.get(&seed.info_hash).map(|f| (f, None)));
+            for (other, only) in folders {
+                let other = path_key(other)?;
+                if !root.starts_with(&other) && !other.starts_with(&root) {
+                    continue;
+                }
+                let meta = self
+                    .metainfo(&seed.info_hash)
+                    .or_else(|_| read_seed_metainfo(seed).map(|(_, meta)| Arc::new(meta)))
+                    .with_context(|| {
+                        format!("The files of \"{}\" are not known", seed.shown_name())
+                    })?;
+                let shared = match only {
+                    Some(files) => split_names(&other, &meta, files).find(|p| wanted.contains(p)),
+                    None => download_names(&other, &meta).find(|p| wanted.contains(p)),
+                };
+                if let Some(path) = shared {
+                    return Ok(Some((shown(&path), seed.shown_name().to_owned())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn air_files(&self) -> Arc<Owned> {
         let remembered = self.air_files.lock().clone();
         remembered.unwrap_or_else(|| Arc::new(self.files_for_kind(Kind::Air)))
@@ -182,8 +247,8 @@ impl Shared {
             return Ok(());
         }
         for (rel, _) in meta.paths() {
-            // Its `.!qB` name too: the download writes there while the file is unfinished.
-            for path in crate::disk::both_names(&folder.join(&rel)) {
+            // Its unfinished name too: the download writes there while the file is unfinished.
+            for path in crate::disk::names_of(&folder.join(&rel), &meta.endings) {
                 if let Some(name) = air.owner(&path_key(&path)?) {
                     anyhow::bail!(
                         "{} is being seeded in Air ({name}). The download would overwrite it. Choose a different folder",
@@ -362,7 +427,7 @@ pub(super) fn ensure_files_in_place(seed: &Seed, meta: &Metainfo) -> anyhow::Res
             let path = seed
                 .file_folder(f.index)
                 .join(f.path.iter().collect::<PathBuf>());
-            !crate::disk::both_names(&path)
+            !crate::disk::names_of(&path, &seed.endings())
                 .iter()
                 .any(|p| p.try_exists().unwrap_or(false))
         })
@@ -429,7 +494,7 @@ pub(super) fn path_key(path: &Path) -> anyhow::Result<PathBuf> {
 /// root has already been canonicalized. All components below it are checked for links.
 fn download_names(root: &Path, meta: &Metainfo) -> impl Iterator<Item = PathBuf> {
     meta.paths()
-        .flat_map(move |(rel, _)| crate::disk::both_names(&root.join(rel)))
+        .flat_map(move |(rel, _)| crate::disk::names_of(&root.join(rel), &meta.endings))
         .map(|p| normalize_path_case(p.as_os_str()))
 }
 
@@ -449,7 +514,9 @@ fn split_names<'a>(
     meta.files
         .iter()
         .filter(|f| files.contains(&f.index))
-        .flat_map(move |f| crate::disk::both_names(&root.join(f.path.iter().collect::<PathBuf>())))
+        .flat_map(move |f| {
+            crate::disk::names_of(&root.join(f.path.iter().collect::<PathBuf>()), &meta.endings)
+        })
         .map(|p| normalize_path_case(p.as_os_str()))
 }
 
@@ -491,7 +558,7 @@ pub(super) fn check_output_paths(folder: &Path, meta: &Metainfo) -> anyhow::Resu
     }
     let mut names = HashSet::new();
     for (file, _) in meta.paths() {
-        for rel in crate::disk::both_names(&file) {
+        for rel in crate::disk::names_of(&file, &meta.endings) {
             ensure!(
                 names.insert(normalize_path_case(rel.as_os_str())),
                 "Two files in the torrent would use the same path: {}",
@@ -506,15 +573,20 @@ pub(super) fn check_output_paths(folder: &Path, meta: &Metainfo) -> anyhow::Resu
             }
         }
         let path = folder.join(file);
-        let marked = crate::disk::with_incomplete_ext(&path);
-        let full_exists = check(&path, false)?;
-        let marked_exists = check(&marked, false)?;
-        ensure!(
-            !(full_exists && marked_exists),
-            "Both {} and {} exist. Move one of them away first",
-            path.display(),
-            marked.display()
-        );
+        let mut there: Option<PathBuf> = None;
+        for name in crate::disk::names_of(&path, &meta.endings) {
+            if !check(&name, false)? {
+                continue;
+            }
+            if let Some(first) = &there {
+                bail!(
+                    "Both {} and {} exist. Move one of them away first",
+                    first.display(),
+                    name.display()
+                );
+            }
+            there = Some(name);
+        }
     }
     Ok(())
 }

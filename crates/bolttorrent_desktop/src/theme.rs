@@ -9,7 +9,7 @@
 use std::{
     borrow::Cow,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
@@ -695,8 +695,12 @@ pub mod size {
     pub const DRAWER: f32 = 520.;
     /// Window buttons of the title bar.
     pub const CAPTION_BUTTON: f32 = 46.;
-    pub fn window_min() -> (f32, f32) {
-        fit().window_min
+    /// The smallest window at the user's text size (`Appearance::text_scale`). The design's has
+    /// room for the biggest text; a Mac's is cut close and grows with it, as a Mac's rows do.
+    pub fn window_min(text_scale: f32) -> (f32, f32) {
+        let (w, h) = fit().window_min;
+        let by = if super::on_mac() { text_scale.max(1.) } else { 1. };
+        ((w * by).round(), (h * by).round())
     }
     pub fn window_default() -> (f32, f32) {
         fit().window
@@ -791,13 +795,24 @@ impl Fit {
     };
 }
 
+// Tests lay out a Mac's sizes and words on any system (`input_tests/fit.rs`).
+#[cfg(test)]
+thread_local! {
+    pub static AS_MAC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(cfg!(target_os = "macos")) };
+}
+
+/// Whether the window has a Mac's sizes, frame and words.
+pub fn on_mac() -> bool {
+    #[cfg(test)]
+    return AS_MAC.get();
+    #[cfg(not(test))]
+    cfg!(target_os = "macos")
+}
+
 /// The sizes of this system.
 pub fn fit() -> Fit {
-    if cfg!(target_os = "macos") {
-        Fit::MAC
-    } else {
-        Fit::DESIGN
-    }
+    if on_mac() { Fit::MAC } else { Fit::DESIGN }
 }
 
 /// A row's height `h` at the user's text size: a Mac's rows are set close around their text, so
@@ -1193,7 +1208,7 @@ impl KeyStop for gpui_kit::Div {}
 
 /// The offset that shows `at` in `view` (top and bottom, in the window) with a little air, from
 /// the offset `now` (0 at the top, down to `-max`); None when it is in sight already.
-fn scroll_to_show(view: (f32, f32), at: (f32, f32), now: f32, max: f32) -> Option<f32> {
+pub(crate) fn scroll_to_show(view: (f32, f32), at: (f32, f32), now: f32, max: f32) -> Option<f32> {
     const AIR: f32 = 12.;
     if view.1 <= view.0 {
         return None;
@@ -1329,7 +1344,7 @@ fn first_installed(choices: &[(&'static str, &str)]) -> &'static str {
 /// Inter (SIL OFL 1.1, assets/fonts/OFL.txt), cut into static weights from Inter 4.001's
 /// variable font: the text cut (opsz 14) and the display cut (opsz 32) for big numbers.
 /// Bundled, so the window looks the same on every PC.
-const FONTS: [&[u8]; 7] = [
+pub const FONTS: [&[u8]; 7] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-Medium.ttf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
@@ -1368,17 +1383,43 @@ struct Live {
     corners: f32,
 }
 
-static LIVE: RwLock<Live> = RwLock::new(Live {
+const PLAIN: Live = Live {
     text: None,
     display: None,
     mono: None,
     scale: 1.,
     density: 1.,
     corners: 1.,
-});
+};
 
+#[cfg(not(test))]
+static LIVE: std::sync::RwLock<Live> = std::sync::RwLock::new(PLAIN);
+
+#[cfg(not(test))]
 fn live() -> Live {
     *LIVE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(not(test))]
+fn go_live(next: Live) {
+    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+// Each test runs on a thread of its own: one with bigger text leaves the windows of the others
+// alone (as `i18n::CURRENT`).
+#[cfg(test)]
+thread_local! {
+    static LIVE: std::cell::Cell<Live> = const { std::cell::Cell::new(PLAIN) };
+}
+
+#[cfg(test)]
+fn live() -> Live {
+    LIVE.get()
+}
+
+#[cfg(test)]
+fn go_live(next: Live) {
+    LIVE.set(next);
 }
 
 /// A family name that lives as long as the program; each name is kept once.
@@ -1426,7 +1467,7 @@ fn set_live(cx: &App, a: &Appearance) {
         density: a.density.factor(),
         corners: a.corners.factor(),
     };
-    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = next;
+    go_live(next);
 }
 
 /// `--font`: Inter, the text cut (the system's font on a Mac), or the user's interface font.
@@ -1695,6 +1736,8 @@ pub mod glyph {
     pub const QUEUE_BOTTOM: char = '\u{F828}';
     /// Back from a list that stands in a menu's place.
     pub const BACK: char = '\u{F829}';
+    /// One start of tracker addresses put in place of another (issue #28).
+    pub const REPLACE: char = '\u{F82A}';
 }
 
 /// The icon key (`crate::icons`) a glyph constant draws. `None` only for the window caption
@@ -1784,6 +1827,7 @@ pub fn glyph_key(g: char) -> Option<&'static str> {
         glyph::QUEUE => "chevrons-up-down",
         glyph::QUEUE_BOTTOM => "arrow-down-to-line",
         glyph::BACK => "chevron-left",
+        glyph::REPLACE => "replace",
         _ => return None,
     })
 }
@@ -2606,6 +2650,7 @@ mod tests {
             glyph::QUEUE,
             glyph::QUEUE_BOTTOM,
             glyph::BACK,
+            glyph::REPLACE,
         ] {
             let key = glyph_key(g).unwrap_or_else(|| panic!("no icon for glyph {g:?}"));
             let path = icon_path(key, false);

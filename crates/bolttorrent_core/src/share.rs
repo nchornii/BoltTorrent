@@ -7,8 +7,12 @@
 //! * Each limit of a torrent is the global one, none, or its own value (qBittorrent's Torrent
 //!   Options). A torrent added with the default values follows the global ones, also when they
 //!   change later.
-//! * Air seeds the owner's own releases: the global limits never apply to it, only limits set
-//!   on the torrent itself, and its action never removes anything (Stop or super seeding only).
+//! * A torrent's limit that follows the global one takes its category's first, when its
+//!   category has one (qBittorrent 5.x: torrent → category → global), the action and "match
+//!   all" too (`CategoryShare`).
+//! * Air seeds the owner's own releases: the global limits never apply to it, nor its
+//!   category's, only limits set on the torrent itself, and its action never removes anything
+//!   (Stop or super seeding only).
 //! * The queue: "Maximum active torrents" counts downloads and seeds together, and a torrent
 //!   slower than the thresholds for a while does not count towards any queue limit.
 
@@ -49,12 +53,68 @@ impl ShareAction {
     }
 }
 
-/// One share limit of a torrent: the global value, none, or its own.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+/// One share limit of a torrent or a category: the global value, none, or its own. For a
+/// torrent, "global" means its category's value first when its category has one (`resolve`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LimitChoice<T> {
+    #[default]
     Global,
     Unlimited,
     Own(T),
+}
+
+impl<T> LimitChoice<T> {
+    pub fn is_global(&self) -> bool {
+        matches!(self, LimitChoice::Global)
+    }
+}
+
+/// A category's share limits (qBittorrent 5.x): each the global one, none or its own, the
+/// action at them and "match all". A torrent whose own limit follows the global one takes its
+/// category's when that is not "global" too.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CategoryShare {
+    #[serde(skip_serializing_if = "LimitChoice::is_global")]
+    pub ratio: LimitChoice<f32>,
+    #[serde(skip_serializing_if = "LimitChoice::is_global")]
+    pub seed_time_mins: LimitChoice<u32>,
+    #[serde(skip_serializing_if = "LimitChoice::is_global")]
+    pub inactive_mins: LimitChoice<u32>,
+    /// None = the global action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<ShareAction>,
+    /// Act only when every limit that is set is reached; None = as the global setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_all: Option<bool>,
+}
+
+impl CategoryShare {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Where a limit in effect comes from, for the details ("from category serials").
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Origin {
+    /// The torrent's own setting.
+    Torrent,
+    /// Its category's.
+    Category,
+    /// The global setting (or, for Air, none: it takes no global limit).
+    #[default]
+    Global,
+}
+
+/// The origin of each limit in effect (`Resolved::from`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Origins {
+    pub ratio: Origin,
+    pub seed_time: Origin,
+    pub inactive: Origin,
+    pub action: Origin,
 }
 
 impl<T: Copy> LimitChoice<T> {
@@ -153,6 +213,9 @@ pub struct ShareSettings {
     pub slow_down_kib: u32,
     pub slow_up_kib: u32,
     pub slow_secs: u32,
+    /// Issue #37: the seeding places go to the finished downloads the swarm needs most
+    /// (`rotation`). Off by default: they go by the queue's order.
+    pub rotation: crate::rotation::RotationSettings,
 }
 
 impl Default for ShareSettings {
@@ -167,6 +230,7 @@ impl Default for ShareSettings {
             slow_down_kib: 2,
             slow_up_kib: 2,
             slow_secs: 60,
+            rotation: Default::default(),
         }
     }
 }
@@ -179,6 +243,7 @@ impl ShareSettings {
         );
         self.inactive_mins = self.inactive_mins.filter(|&m| m > 0);
         self.slow_secs = self.slow_secs.max(1);
+        self.rotation = self.rotation.validated()?;
         Ok(self)
     }
 }
@@ -242,47 +307,76 @@ pub struct Resolved {
     pub inactive_mins: Option<u32>,
     pub action: ShareAction,
     pub match_all: bool,
+    /// Where each of them comes from.
+    pub from: Origins,
 }
 
+/// A torrent's limits in effect: its own, else its category's, else the global ones
+/// (qBittorrent: torrent → category → global). Air takes neither the global limits nor its
+/// category's: only those set on the torrent itself.
 pub fn resolve(seed: &Seed, settings: &EngineSettings) -> Resolved {
     let air = seed.kind == Kind::Air;
-    // Air never takes the global limits.
-    fn pick<T>(air: bool, global: bool, own: Option<T>, default: Option<T>) -> Option<T> {
-        match (global, air) {
-            (false, _) => own,
-            (true, true) => None,
-            (true, false) => default,
+    let cat = (!air)
+        .then(|| crate::category::find(&settings.categories, seed.category.as_deref()))
+        .flatten()
+        .map(|c| c.rules.share);
+    fn pick<T: Copy>(
+        air: bool,
+        global: bool,
+        own: Option<T>,
+        cat: Option<LimitChoice<T>>,
+        default: Option<T>,
+    ) -> (Option<T>, Origin) {
+        match (global, air, cat) {
+            (false, _, _) => (own, Origin::Torrent),
+            (true, true, _) => (None, Origin::Global),
+            (true, false, Some(LimitChoice::Own(v))) => (Some(v), Origin::Category),
+            (true, false, Some(LimitChoice::Unlimited)) => (None, Origin::Category),
+            (true, false, _) => (default, Origin::Global),
         }
     }
     let share = &seed.share;
+    let (ratio, ratio_from) = pick(
+        air,
+        share.ratio_global,
+        seed.ratio_limit,
+        cat.map(|c| c.ratio),
+        settings.default_ratio_limit,
+    );
+    let (seed_time_mins, seed_time_from) = pick(
+        air,
+        share.seed_time_global,
+        seed.seed_time_limit_mins,
+        cat.map(|c| c.seed_time_mins),
+        settings.default_seed_time_mins,
+    );
+    let (inactive_mins, inactive_from) = pick(
+        air,
+        share.inactive_global,
+        share.inactive_mins,
+        cat.map(|c| c.inactive_mins),
+        settings.share.inactive_mins,
+    );
+    let (action, action_from) = match (share.action, cat.and_then(|c| c.action)) {
+        (Some(own), _) => (own, Origin::Torrent),
+        (None, _) if air => (ShareAction::Stop, Origin::Global),
+        (None, Some(of_category)) => (of_category, Origin::Category),
+        (None, None) => (settings.share.action, Origin::Global),
+    };
     Resolved {
-        ratio: pick(
-            air,
-            share.ratio_global,
-            seed.ratio_limit,
-            settings.default_ratio_limit,
-        ),
-        seed_time_mins: pick(
-            air,
-            share.seed_time_global,
-            seed.seed_time_limit_mins,
-            settings.default_seed_time_mins,
-        ),
-        inactive_mins: pick(
-            air,
-            share.inactive_global,
-            share.inactive_mins,
-            settings.share.inactive_mins,
-        ),
-        action: share
-            .action
-            .unwrap_or(if air {
-                ShareAction::Stop
-            } else {
-                settings.share.action
-            })
-            .for_kind(seed.kind),
-        match_all: settings.share.match_all,
+        ratio,
+        seed_time_mins,
+        inactive_mins,
+        action: action.for_kind(seed.kind),
+        match_all: cat
+            .and_then(|c| c.match_all)
+            .unwrap_or(settings.share.match_all),
+        from: Origins {
+            ratio: ratio_from,
+            seed_time: seed_time_from,
+            inactive: inactive_from,
+            action: action_from,
+        },
     }
 }
 
@@ -305,38 +399,91 @@ impl Hit {
     }
 }
 
-/// The limit reached, if the torrent is due for its action. `selected_bytes` = the size of its
-/// chosen files (the ratio counts against them).
-pub fn reached(seed: &Seed, selected_bytes: u64, r: &Resolved) -> Option<Hit> {
-    let ratio = r.ratio.map(|limit| {
-        selected_bytes > 0 && seed.uploaded_total as f64 >= selected_bytes as f64 * f64::from(limit)
-    });
-    let time = r
-        .seed_time_mins
-        .map(|m| seed.seeding_secs >= u64::from(m) * 60);
-    let idle = r
-        .inactive_mins
-        .map(|m| seed.share.idle_secs >= u64::from(m) * 60);
-    let set = [
-        (Hit::Ratio, ratio),
-        (Hit::SeedTime, time),
-        (Hit::Inactive, idle),
-    ];
-    let mut set = set.into_iter().filter_map(|(hit, on)| Some((hit, on?)));
-    if r.match_all {
-        let all: Vec<_> = set.collect();
-        (!all.is_empty() && all.iter().all(|(_, on)| *on)).then(|| all[0].0)
-    } else {
-        set.find(|(_, on)| *on).map(|(hit, _)| hit)
+/// The share limits a torrent has reached (issue #39: the list names them with their numbers).
+/// None of them while the torrent is not due for its action: with "match all", until every
+/// limit that is set is reached.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hits {
+    pub ratio: bool,
+    pub seed_time: bool,
+    pub inactive: bool,
+}
+
+impl Hits {
+    pub fn any(self) -> bool {
+        self.ratio || self.seed_time || self.inactive
     }
 }
 
-/// The global limits as they would be, for `Engine::would_remove`.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+/// What a torrent gave so far: the share limits are held against it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Given {
+    pub uploaded: u64,
+    /// The size of its chosen files (the ratio counts against them).
+    pub selected: u64,
+    pub seeding_secs: u64,
+    pub idle_secs: u64,
+}
+
+impl Given {
+    pub fn of(seed: &Seed, selected: u64) -> Self {
+        Self {
+            uploaded: seed.uploaded_total,
+            selected,
+            seeding_secs: seed.seeding_secs,
+            idle_secs: seed.share.idle_secs,
+        }
+    }
+
+    /// Which of the limits `r` it has reached.
+    pub fn hits(self, r: &Resolved) -> Hits {
+        let ratio = r.ratio.map(|limit| {
+            self.selected > 0 && self.uploaded as f64 >= self.selected as f64 * f64::from(limit)
+        });
+        let long = |secs: u64, mins: Option<u32>| mins.map(|m| secs >= u64::from(m) * 60);
+        let time = long(self.seeding_secs, r.seed_time_mins);
+        let idle = long(self.idle_secs, r.inactive_mins);
+        if r.match_all && [ratio, time, idle].contains(&Some(false)) {
+            return Hits::default();
+        }
+        Hits {
+            ratio: ratio == Some(true),
+            seed_time: time == Some(true),
+            inactive: idle == Some(true),
+        }
+    }
+}
+
+/// The limit reached, if the torrent is due for its action. `selected_bytes` = the size of its
+/// chosen files.
+pub fn reached(seed: &Seed, selected_bytes: u64, r: &Resolved) -> Option<Hit> {
+    let hits = Given::of(seed, selected_bytes).hits(r);
+    [
+        (Hit::Ratio, hits.ratio),
+        (Hit::SeedTime, hits.seed_time),
+        (Hit::Inactive, hits.inactive),
+    ]
+    .into_iter()
+    .find_map(|(hit, on)| on.then_some(hit))
+}
+
+/// Whether a finished torrent that is started would stop (or leave the list) at its limits at
+/// once. Not where the action is super seeding: that one seeds on.
+pub(crate) fn stops_at_once(seed: &Seed, selected_bytes: u64, settings: &EngineSettings) -> bool {
+    let limits = resolve(seed, settings);
+    seed.finished_unix.is_some()
+        && limits.action != ShareAction::SuperSeed
+        && reached(seed, selected_bytes, &limits).is_some()
+}
+
+/// The global limits as they would be, for `Engine::would_remove`; with `categories`, the
+/// categories as they would be too (their limits and actions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShareTry {
     pub share: ShareSettings,
     pub ratio: Option<f32>,
     pub seed_time_mins: Option<u32>,
+    pub categories: Option<Vec<crate::store::Category>>,
 }
 
 /// The removing action a finished download is due for under `settings`, now or once its
@@ -557,6 +704,71 @@ mod tests {
         assert!(!retry_removal(&mut w, &air, 10, &settings, t0));
     }
 
+    /// Issue #27: the owner's qBittorrent had "serials" at ratio 3 with super seeding and
+    /// "Other" following the global limits; a torrent's own limit still wins.
+    #[test]
+    fn a_limit_comes_from_the_torrent_then_its_category_then_the_global_settings() {
+        use crate::store::Category;
+        let mut settings = EngineSettings {
+            default_ratio_limit: Some(2.0),
+            default_seed_time_mins: Some(60),
+            ..EngineSettings::default()
+        };
+        settings.share.action = ShareAction::Stop;
+        let mut serials = Category::new("serials", None);
+        serials.rules.share = CategoryShare {
+            ratio: LimitChoice::Own(3.0),
+            seed_time_mins: LimitChoice::Unlimited,
+            action: Some(ShareAction::SuperSeed),
+            match_all: Some(true),
+            ..CategoryShare::default()
+        };
+        settings.categories = vec![serials, Category::new("Other", None)];
+        let mut s = seed(Kind::Intake);
+        s.set_share_limits(SeedLimits::default());
+        s.category = Some("serials".into());
+        let r = resolve(&s, &settings);
+        assert_eq!(
+            (r.ratio, r.seed_time_mins, r.action, r.match_all),
+            (Some(3.0), None, ShareAction::SuperSeed, true)
+        );
+        assert_eq!(
+            r.from,
+            Origins {
+                ratio: Origin::Category,
+                seed_time: Origin::Category,
+                inactive: Origin::Global,
+                action: Origin::Category,
+            }
+        );
+        // Its own values win.
+        s.set_share_limits(SeedLimits {
+            ratio: LimitChoice::Own(1.0),
+            action: Some(ShareAction::Stop),
+            ..SeedLimits::default()
+        });
+        let r = resolve(&s, &settings);
+        assert_eq!((r.ratio, r.action), (Some(1.0), ShareAction::Stop));
+        assert_eq!((r.from.ratio, r.from.action), (Origin::Torrent, Origin::Torrent));
+        // A category that follows the global settings, and one that is gone.
+        s.set_share_limits(SeedLimits::default());
+        for category in [Some("Other"), Some("gone"), None] {
+            s.category = category.map(str::to_owned);
+            let r = resolve(&s, &settings);
+            assert_eq!(
+                (r.ratio, r.seed_time_mins, r.action, r.match_all),
+                (Some(2.0), Some(60), ShareAction::Stop, false),
+                "{category:?}"
+            );
+            assert_eq!(r.from, Origins::default());
+        }
+        // Air takes nothing of its category.
+        let mut air = seed(Kind::Air);
+        air.category = Some("serials".into());
+        let r = resolve(&air, &settings);
+        assert_eq!((r.ratio, r.action, r.match_all), (None, ShareAction::Stop, false));
+    }
+
     #[test]
     fn air_takes_no_global_limit_and_never_removes() {
         let mut settings = EngineSettings::default();
@@ -593,13 +805,22 @@ mod tests {
             inactive_mins: Some(1),
             action: ShareAction::Stop,
             match_all: false,
+            from: Origins::default(),
+        };
+        // Which of the ratio, the seeding time and the inactive time the list names (issue #39).
+        let hits = |s: &Seed, r: &Resolved| {
+            let h = Given::of(s, 100).hits(r);
+            (h.ratio, h.seed_time, h.inactive)
         };
         // Ratio 3.0 of 100 bytes and 10 minutes seeding; never idle.
         assert_eq!(reached(&s, 100, &r), Some(Hit::Ratio));
+        assert_eq!(hits(&s, &r), (true, true, false));
         r.match_all = true;
         assert_eq!(reached(&s, 100, &r), None, "not inactive yet");
+        assert_eq!(hits(&s, &r), (false, false, false), "none while one is missing");
         s.share.idle_secs = 60;
         assert_eq!(reached(&s, 100, &r), Some(Hit::Ratio));
+        assert_eq!(hits(&s, &r), (true, true, true));
         // Unset limits do not count; none set: never.
         r.inactive_mins = None;
         s.share.idle_secs = 0;

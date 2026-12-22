@@ -2,8 +2,9 @@ use std::{any::TypeId, collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
     api::TorrentIdOrHash,
-    bitv::{BitV, DiskBackedBitV, PendingFlushes},
+    bitv::{BitV, DiskBackedBitV, PendingFlushes, part_filename, read_part},
     bitv_factory::BitVFactory,
+    chunk_tracker::Unread,
     session::TorrentId,
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
@@ -116,6 +117,17 @@ impl JsonSessionPersistenceStore {
             warn!(?hash, "the last pieces of the torrent are not saved yet");
         }
         new
+    }
+
+    /// Before the saved pieces of a torrent are removed: a save under way may be changing the
+    /// name of their file (issue #32), and would bring them back.
+    async fn finish_flushes_of(&self, hash: Id20) {
+        let flushes = self.flushes.lock().get(&hash).cloned();
+        if let Some(flushes) = flushes
+            && tokio::time::timeout(LONGEST_WAIT, flushes.finish()).await.is_err()
+        {
+            warn!(?hash, "the last pieces of the torrent are not saved yet");
+        }
     }
 
     async fn flush(&self) -> anyhow::Result<()> {
@@ -232,7 +244,10 @@ impl JsonSessionPersistenceStore {
             self.flush().await?;
             let mut files = vec![self.torrent_bytes_filename(&t.info_hash)];
             if with_fastresume {
-                files.push(self.bitv_filename(&t.info_hash));
+                self.finish_flushes_of(t.info_hash).await;
+                let bitv = self.bitv_filename(&t.info_hash);
+                let _ = tokio::fs::remove_file(part_filename(&bitv)).await;
+                files.push(bitv);
             }
             for tf in files {
                 if let Err(e) = tokio::fs::remove_file(&tf).await {
@@ -259,7 +274,11 @@ impl BitVFactory for JsonSessionPersistenceStore {
         let filename = self.bitv_filename(&h);
         let flushes = self.new_flushes(h).await;
         match DiskBackedBitV::new(filename, self.spawner.clone(), flushes).await {
-            Ok(bitv) => Ok(Some(bitv.into_dyn())),
+            Ok(bitv) => {
+                // Left by a crash between the two (`bitv/saved.rs`): this one is right.
+                let _ = tokio::fs::remove_file(part_filename(&self.bitv_filename(&h))).await;
+                Ok(Some(bitv.into_dyn()))
+            }
             Err(e) => {
                 if let Some(e) = e.downcast_ref::<std::io::Error>()
                     && matches!(e.kind(), std::io::ErrorKind::NotFound)
@@ -274,9 +293,41 @@ impl BitVFactory for JsonSessionPersistenceStore {
     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        tokio::fs::remove_file(&filename)
-            .await
-            .with_context(|| format!("error removing {filename:?}"))
+        self.finish_flushes_of(h).await;
+        let part = tokio::fs::remove_file(part_filename(&filename)).await;
+        match tokio::fs::remove_file(&filename).await {
+            // The torrent had the other file.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && part.is_ok() => Ok(()),
+            r => r.with_context(|| format!("error removing {filename:?}")),
+        }
+    }
+
+    async fn load_unread(&self, id: TorrentIdOrHash, len: usize) -> anyhow::Result<Option<(BF, BF)>> {
+        let filename = part_filename(&self.bitv_filename(&self.to_hash(id).await?));
+        match tokio::fs::read(&filename).await {
+            Ok(bytes) => {
+                let saved = read_part(&bytes, len);
+                if saved.is_none() {
+                    warn!(?filename, "not the saved pieces of this torrent, ignoring them");
+                }
+                Ok(saved)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("error reading {filename:?}")),
+        }
+    }
+
+    async fn store_unread(
+        &self,
+        id: TorrentIdOrHash,
+        unread: &Unread,
+    ) -> anyhow::Result<Box<dyn BitV>> {
+        let h = self.to_hash(id).await?;
+        let flushes = self.new_flushes(h).await;
+        let filename = self.bitv_filename(&h);
+        let bitv =
+            DiskBackedBitV::with_unread(filename, unread.clone(), self.spawner.clone(), flushes);
+        Ok(bitv.await?.into_dyn())
     }
 
     async fn store_initial_check(
@@ -298,9 +349,17 @@ impl BitVFactory for JsonSessionPersistenceStore {
         tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
             .await
             .context("error writing bitslice to {filename:?}")?;
+        // BoltTorrent (issue #30): on the disk before it takes the name. After a power cut a
+        // renamed file whose data was never flushed can read back as zeros, and a map brought
+        // over from another client is in no other place.
+        dst.sync_all()
+            .await
+            .with_context(|| format!("error flushing {tmp_filename:?}"))?;
+        drop(dst);
         tokio::fs::rename(&tmp_filename, &filename)
             .await
             .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
+        let _ = tokio::fs::remove_file(part_filename(&filename)).await;
         trace!(?filename, "stored initial check bitfield");
         Ok(
             DiskBackedBitV::new(filename.clone(), self.spawner.clone(), flushes)

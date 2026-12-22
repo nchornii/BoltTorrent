@@ -34,7 +34,7 @@ impl Renaming {
 }
 
 impl DetailsView {
-    /// Turns the name of `path` into a field holding it, all of it selected.
+    /// Turns the name of `path` into a field holding it, selected up to a file's ending.
     pub(super) fn start_rename(
         &mut self,
         path: Vec<String>,
@@ -42,6 +42,8 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) {
         let name = path.last().cloned().unwrap_or_default();
+        let file = self.files.iter().flatten().any(|f| f.path == path);
+        let stem = if file { bolttorrent_core::names::stem_len(&name) } else { name.len() };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.submit_rename(cx),
@@ -65,7 +67,7 @@ impl DetailsView {
         });
         input.update(cx, |s, cx| {
             s.focus(window, cx);
-            s.select_all(window, cx);
+            s.set_selected_range(0..stem, cx);
         });
         self.renaming = Some(Renaming {
             path,

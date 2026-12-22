@@ -1,9 +1,12 @@
 pub(crate) mod check_progress;
 pub mod initializing;
+mod known_first;
 pub mod live;
+pub(crate) mod on_disk;
 pub mod paused;
 pub mod stats;
 mod streaming;
+pub(crate) mod upload_gate;
 pub mod utils;
 
 use std::collections::{HashSet, VecDeque};
@@ -54,9 +57,10 @@ use initializing::TorrentStateInitializing;
 
 use self::paused::TorrentStatePaused;
 pub use self::stats::{
-    CheckFiles, CheckPhase, CheckStats, CheckedFile, TorrentStats, TorrentStatsState,
+    CheckFiles, CheckPhase, CheckStats, CheckedFile, RestOfCheck, TorrentStats, TorrentStatsState,
 };
 pub use self::streaming::FileStream;
+pub use self::upload_gate::UploadCheckFailure;
 
 // State machine transitions.
 //
@@ -69,7 +73,7 @@ pub use self::streaming::FileStream;
 // - live -> error
 pub enum ManagedTorrentState {
     Initializing(Arc<TorrentStateInitializing>),
-    Paused(TorrentStatePaused),
+    Paused(Box<TorrentStatePaused>),
     Live(Arc<TorrentStateLive>),
     Error(anyhow::Error),
 
@@ -90,7 +94,7 @@ impl ManagedTorrentState {
 
     fn assert_paused(self) -> TorrentStatePaused {
         match self {
-            Self::Paused(paused) => paused,
+            Self::Paused(paused) => *paused,
             _ => panic!("Expected paused state"),
         }
     }
@@ -244,6 +248,11 @@ pub struct ManagedTorrentShared {
     pub(crate) tracker_tiers: RwLock<std::collections::HashMap<url::Url, usize>>,
     /// `PieceOrder` bits: sequential, first and last pieces first. Kept across pause.
     pub(crate) piece_order: std::sync::atomic::AtomicU8,
+    /// BoltTorrent (issue #21): the pieces taken on trust, hashed before their first upload.
+    /// Kept across pause; every check arms it anew.
+    pub(crate) upload_gate: upload_gate::UploadGate,
+    /// BoltTorrent (issue #37): the session's journal.
+    pub(crate) journal: Arc<crate::Journal>,
 }
 
 impl ManagedTorrentShared {
@@ -268,12 +277,22 @@ pub struct TrackerStatus {
     pub leechers: Option<u32>,
     pub last_ok: Option<std::time::SystemTime>,
     pub last_attempt: Option<std::time::SystemTime>,
+    /// Only the future performing the announce owns the strong reference.
+    pub request: Weak<()>,
     /// The last error, cleared by the next successful announce.
     pub error: Option<String>,
     pub interval: Option<Duration>,
     pub ok_count: u32,
     /// The "warning message" of the last successful announce, if it had one.
     pub warning: Option<String>,
+    /// BoltTorrent (issue #37): the seeds and peers of one answer, and when it came: the last
+    /// announce or scrape that told both.
+    pub swarm: Option<crate::SwarmReport>,
+}
+
+/// BoltTorrent (issue #37): what the journal calls a tracker.
+pub(crate) fn tracker_host(tracker: &url::Url) -> Box<str> {
+    tracker.host_str().unwrap_or("tracker").into()
 }
 
 impl ManagedTorrentShared {
@@ -291,6 +310,7 @@ impl ManagedTorrentShared {
                 ..Default::default()
             });
         st.last_attempt = Some(now);
+        self.journal_tracker(tracker, &event, st.error.is_some());
         match event {
             tracker_comms::TrackerEvent::Announced {
                 seeders,
@@ -304,6 +324,14 @@ impl ManagedTorrentShared {
                 st.warning = warning;
                 st.seeders = seeders.or(st.seeders);
                 st.leechers = leechers.or(st.leechers);
+                if let (Some(seeders), Some(leechers)) = (seeders, leechers) {
+                    st.swarm = Some(crate::SwarmReport {
+                        seeders,
+                        leechers,
+                        at: now,
+                        announced: true,
+                    });
+                }
                 st.interval = Some(interval);
                 st.ok_count = st.ok_count.saturating_add(1);
             }
@@ -322,6 +350,58 @@ impl ManagedTorrentShared {
 }
 
 impl ManagedTorrentShared {
+    /// BoltTorrent (issue #37): writes to the session's journal about this torrent, and about
+    /// `peer` when it is about one.
+    pub(crate) fn journal(&self, peer: Option<std::net::SocketAddr>, event: crate::JournalEvent) {
+        self.journal
+            .push(crate::JournalScope::Torrent(self.info_hash), peer, event);
+    }
+
+    /// A tracker by its host only: its path and query may hold a key.
+    pub(crate) fn journal_tracker(
+        &self,
+        tracker: &url::Url,
+        event: &tracker_comms::TrackerEvent,
+        was_failing: bool,
+    ) {
+        let host = || tracker_host(tracker);
+        match event {
+            tracker_comms::TrackerEvent::Announced {
+                seeders,
+                leechers,
+                peers,
+                warning,
+                ..
+            } => {
+                self.journal(
+                    None,
+                    crate::JournalEvent::TrackerAnswered {
+                        host: host(),
+                        peers: u32::try_from(*peers).unwrap_or(u32::MAX),
+                        swarm: seeders.zip(*leechers),
+                    },
+                );
+                if let Some(text) = warning {
+                    self.journal(
+                        None,
+                        crate::JournalEvent::TrackerWarned {
+                            host: host(),
+                            text: text.as_str().into(),
+                        },
+                    );
+                }
+            }
+            tracker_comms::TrackerEvent::Failed(e) => self.journal(
+                None,
+                crate::JournalEvent::TrackerFailed {
+                    host: host(),
+                    error: e.as_str().into(),
+                    again: was_failing,
+                },
+            ),
+        }
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
@@ -397,6 +477,90 @@ impl ManagedTorrent {
     /// Drain tracker transitions from a healthy state to an error since the last call.
     pub fn take_tracker_failures(&self) -> Vec<(String, String)> {
         self.shared.tracker_failures.lock().drain(..).collect()
+    }
+
+    /// BoltTorrent (issue #21): pieces taken on trust that failed their hash, or could not be
+    /// read, when they were first to be uploaded, since the last call. None of their bytes were
+    /// sent; their `have` bits are gone. The torrent wants a full check.
+    pub fn take_upload_check_failures(&self) -> Vec<UploadCheckFailure> {
+        self.shared.upload_gate.take_failures()
+    }
+
+    /// BoltTorrent (issue #21): how many pieces taken on trust have not been hashed in this run
+    /// yet. Zero for a torrent whose check read its pieces.
+    pub fn unverified_pieces(&self) -> u32 {
+        self.shared.upload_gate.remaining()
+    }
+
+    /// BoltTorrent (issue #29): the bitfield "marked complete by hand" for this torrent: the
+    /// pieces of the chosen files (`only_files`, or every file), each of whose files is whole on
+    /// disk as `whole(file index)` says. A piece that also lies in a file that is not whole is
+    /// left out, and so is every piece of a file not chosen: equal sizes prove nothing of them.
+    /// In the order the saved bitfield has (`store_fastresume`).
+    pub fn claimable_pieces(
+        &self,
+        only_files: Option<&[usize]>,
+        whole: impl Fn(usize) -> bool,
+    ) -> anyhow::Result<Box<[u8]>> {
+        let meta = self
+            .metadata
+            .load_full()
+            .context("the torrent has no metadata yet")?;
+        let mut bits = crate::chunk_tracker::compute_selected_pieces(
+            meta.lengths(),
+            |i| only_files.is_none_or(|chosen| chosen.contains(&i)),
+            &meta.file_infos,
+        );
+        for (index, file) in meta.file_infos.iter().enumerate() {
+            if file.attrs.padding || file.len == 0 || whole(index) {
+                continue;
+            }
+            if let Some(range) = bits.get_mut(file.piece_range_usize()) {
+                range.fill(false);
+            }
+        }
+        Ok(bits.into_boxed_slice())
+    }
+
+    /// BoltTorrent (issue #21): a local stream is about to read `piece`. When it is one taken on
+    /// trust and not hashed yet, it is hashed first (`TorrentStateLive::verify_before_upload`);
+    /// one that fails is not read. Blocks.
+    pub(crate) fn verify_before_reading(
+        &self,
+        piece: librqbit_core::lengths::ValidPieceIndex,
+    ) -> anyhow::Result<()> {
+        if !self.shared.upload_gate.watching() {
+            return Ok(());
+        }
+        let live = self
+            .live()
+            .context("the torrent is not running: its piece cannot be checked before it is read")?;
+        live.verify_before_upload(piece, None)?;
+        Ok(())
+    }
+
+    /// BoltTorrent (issue #37): the read cache forgets what it keeps of this torrent, or of one of
+    /// its files (by its index), and nothing that is being read now is kept. The one call for
+    /// whoever changes or deletes a file of a running torrent past its storage; what goes through
+    /// the storage (`TorrentStorage::files_changed`), a pause, a check and a removal do it by
+    /// themselves.
+    pub fn forget_cached_reads(&self, file: Option<usize>) {
+        let Some(live) = self.live() else {
+            return;
+        };
+        match file {
+            Some(file) => live.forget_cached_file(file),
+            None => live.forget_cached_reads(),
+        }
+    }
+
+    /// BoltTorrent (issue #21): its next check takes the saved bitfield without reading the
+    /// files first (plainly or with the pieces hashed before upload), so it needs no check slot.
+    pub fn trusts_saved_pieces(&self) -> bool {
+        self.with_state(|s| match s {
+            ManagedTorrentState::Initializing(init) => init.trusts_fastresume(),
+            _ => false,
+        })
     }
 
     /// The trackers this torrent announces to, sorted.
@@ -657,9 +821,10 @@ impl ManagedTorrent {
                         "initialize_and_start",
                         token.clone(),
                         async move {
-                            // A torrent whose bitfield is vouched for reads nothing: it does not
-                            // wait behind the checks that read whole disks (`check` takes a slot
-                            // itself if the bitfield turns out unusable).
+                            // A torrent whose bitfield is vouched for, or whose files are on no
+                            // disk (issue #32), reads nothing: it does not wait behind the checks
+                            // that read whole disks (`check` takes a slot itself if it has to
+                            // read after all).
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
                             let _permit = if init.trusts_fastresume() {
@@ -689,21 +854,28 @@ impl ManagedTorrent {
 
                             match check_result {
                                 Ok(mut paused) => {
-                                    if g.only_files != init.only_files
+                                    let began_with = init.only_files();
+                                    if g.only_files != began_with
                                         && let Some(indices) = &g.only_files
                                         && let chosen = indices.iter().copied().collect()
                                         && let Err(error) = paused.update_only_files(
                                             &chosen,
-                                            &newly_chosen(init.only_files.as_deref(), &chosen),
+                                            &newly_chosen(began_with.as_deref(), &chosen),
                                         )
                                     {
                                         g.state = ManagedTorrentState::Error(error);
                                         t.state_change_notify.notify_waiters();
                                         return Ok(());
                                     }
-                                    g.state = ManagedTorrentState::Paused(paused);
+                                    g.state = ManagedTorrentState::Paused(Box::new(paused));
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, paused_now, session, Some(g), token)
+                                }
+                                Err(err) if err.is::<known_first::NothingKnown>() => {
+                                    // Issue #32: it waits for the usual check, as before.
+                                    g.paused = true;
+                                    t.state_change_notify.notify_waiters();
+                                    Ok(())
                                 }
                                 Err(err) => {
                                     if init.is_pause_requested() {
@@ -757,6 +929,7 @@ impl ManagedTorrent {
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
+                    t.shared.journal(None, crate::JournalEvent::Started);
 
                     spawn_fatal_errors_receiver(t, rx, token);
                     if let Some(peer_rx) = peer_rx {
@@ -813,6 +986,76 @@ impl ManagedTorrent {
     /// deferred has none until it is started, and a check paused midway has ended.
     pub fn is_checking(&self) -> bool {
         matches!(&self.locked.read().state, ManagedTorrentState::Initializing(init) if init.check_started())
+    }
+
+    /// BoltTorrent (issue #32): a torrent that waits for its check does not wait for it with the
+    /// pieces known to be missing (a file is not there or too short, or the saved bitfield says
+    /// so). Started next, it goes live with those; the others are neither offered nor asked for
+    /// until `check_rest` has read them.
+    ///
+    /// Without a check slot to have (`has_slot` false) it goes live at once. When no piece is
+    /// known to be missing nothing is read: the torrent waits for its check again, paused
+    /// (`may_know_missing` is false from then on). With one, the usual check begins, and goes over
+    /// to this when it would have to read every piece.
+    ///
+    /// False when the torrent does not wait for a check, or no slot is to be had and it has been
+    /// asked before.
+    pub fn download_before_check(&self, has_slot: bool) -> bool {
+        self.with_state(|s| {
+            matches!(s, ManagedTorrentState::Initializing(i) if i.download_before_check(has_slot))
+        })
+    }
+
+    /// Its files are read, all of them, before anything is downloaded: `download_before_check`
+    /// does nothing from now on.
+    pub fn check_all_first(&self) {
+        self.with_state(|s| {
+            if let ManagedTorrentState::Initializing(i) = s {
+                i.check_all_first();
+            }
+        });
+    }
+
+    /// Whether `download_before_check` without a slot has an answer to find out: the torrent waits
+    /// for its check, and was not looked at before with the files chosen now.
+    pub fn may_know_missing(&self) -> bool {
+        self.with_state(
+            |s| matches!(s, ManagedTorrentState::Initializing(i) if i.may_know_missing()),
+        )
+    }
+
+    /// The start without a check slot `download_before_check` asked for is under way: nothing of
+    /// the files is read.
+    pub fn looks_for_missing(&self) -> bool {
+        self.with_state(
+            |s| matches!(s, ManagedTorrentState::Initializing(i) if i.looks_for_missing()),
+        )
+    }
+
+    /// BoltTorrent (issue #32): starts the check of the pieces a live torrent has not read yet
+    /// (`TorrentStats::rest`); it waits for one of the session's check slots. False when there
+    /// are none, it runs already, or the torrent is not live. A pause ends it.
+    pub fn check_rest(self: &Arc<Self>) -> bool {
+        let Some(live) = self.live() else {
+            return false;
+        };
+        let this = Arc::downgrade(self);
+        live.check_rest(move || this.upgrade().and_then(|t| t.only_files()))
+    }
+
+    /// BoltTorrent (issue #32): what of a live torrent waits for its check (`TorrentStats::rest`).
+    pub fn rest_of_check(&self) -> Option<RestOfCheck> {
+        self.live()?.rest_of_check()
+    }
+
+    /// BoltTorrent (issue #32): of each file, the bytes in pieces not read yet. Empty when there
+    /// are none, or the torrent is neither live nor paused.
+    pub fn unread_files(&self) -> Vec<u64> {
+        let Some(metadata) = self.metadata.load_full() else {
+            return Vec::new();
+        };
+        self.with_chunk_tracker(|tracker| tracker.unread_per_file(&metadata.file_infos))
+            .unwrap_or_default()
     }
 
     /// Uploaded, fetched and downloaded-and-checked bytes since this handle was added.
@@ -874,8 +1117,11 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         match &g.state {
             ManagedTorrentState::Live(live) => {
+                let peers = live.connected_peers();
                 let paused = live.pause()?;
-                g.state = ManagedTorrentState::Paused(paused);
+                self.shared
+                    .journal(None, crate::JournalEvent::Stopped { peers });
+                g.state = ManagedTorrentState::Paused(Box::new(paused));
                 g.paused = true;
                 self.state_change_notify.notify_waiters();
                 Ok(())
@@ -915,6 +1161,7 @@ impl ManagedTorrent {
             finished: false,
             live: None,
             check: None,
+            rest: None,
         };
 
         {
@@ -932,6 +1179,7 @@ impl ManagedTorrent {
                     resp.progress_bytes = hns.progress();
                     resp.finished = hns.finished();
                     resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
+                    resp.rest = p.chunk_tracker.rest_of_check();
                 }
                 ManagedTorrentState::Live(l) => {
                     resp.state = S::Live;
@@ -948,6 +1196,7 @@ impl ManagedTorrent {
                         .map(|c| c.per_file_have_bytes().to_owned())
                         .unwrap_or_default();
                     resp.live = Some(live_stats);
+                    resp.rest = l.rest_of_check();
                 }
                 ManagedTorrentState::Error(e) => {
                     resp.state = S::Error;
@@ -1034,7 +1283,9 @@ impl ManagedTorrent {
         let added = newly_chosen(g.only_files.as_deref(), only_files);
         match &mut g.state {
             // The initializer applies the current selection before entering Paused or Live.
-            ManagedTorrentState::Initializing(_) => {}
+            ManagedTorrentState::Initializing(init) => {
+                init.choose_files(only_files.iter().copied().collect());
+            }
             ManagedTorrentState::Error(_) => {}
             ManagedTorrentState::None => {}
             ManagedTorrentState::Paused(p) => {

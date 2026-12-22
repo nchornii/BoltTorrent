@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use chrono::{Datelike as _, Timelike as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -38,7 +38,7 @@ use crate::views::list::viewport::{Lines, line_key};
 // ---- shared with Search ---------------------------------------------------------------------
 
 pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -577,7 +577,7 @@ fn base36(mut n: u128) -> String {
 }
 
 fn new_rule(feed: Option<&str>) -> RssRule {
-    let ms = SystemTime::now()
+    let ms = crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
@@ -1012,7 +1012,7 @@ impl RssView {
                 .validate(|s, _| s.len() <= 5 && s.chars().all(|c| c.is_ascii_digit()))
         });
         let tags =
-            cx.new(|cx| InputState::new(window, cx).placeholder(L("series, hd", "сериалы, hd")));
+            cx.new(|cx| InputState::new(window, cx).placeholder(L("series, hd", "сериал, hd")));
         let rename = cx.new(|cx| InputState::new(window, cx));
         let new_folder = cx
             .new(|cx| InputState::new(window, cx).placeholder(L("Folder name", "Название папки")));
@@ -2190,7 +2190,7 @@ impl RssView {
                 .child(
                     feed_button("rss-fb-all", p)
                         .child(feed_name(L("All feeds", "Все ленты"), false, p))
-                        .child(feed_small(line, p))
+                        .child(feed_small(line, p).line_clamp(2))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.feed = None;
                             this.folder = None;
@@ -2566,8 +2566,8 @@ impl RssView {
             .child(feed_name(&f.name, !f.enabled, p))
             // A line each: side by side they rarely fit the column, and the wrap left the
             // dot between them hanging at the end of the first line.
-            .child(feed_small(state, p).truncate())
-            .child(feed_small(when, p).truncate())
+            .child(feed_small(state, p).line_clamp(2))
+            .child(feed_small(when, p).line_clamp(2))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.folder = None;
                 this.feed = if this.feed.as_deref() == Some(id.as_str()) {

@@ -199,12 +199,11 @@ impl DetailsView {
             .gap(px(10.))
             .mb(px(10.))
             .text_size(theme::fs(12.))
-            // The count gives way ("…") so the link and the button keep inside the drawer.
+            // The count takes a second line so the link and the button keep inside the drawer.
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .font_features(theme::tnum())
                     .text_color(p.text_3)
                     .child(l2(

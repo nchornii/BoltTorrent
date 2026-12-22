@@ -112,6 +112,7 @@ fn two_quick_changes_keep_each_other_in_every_saver(cx: &mut TestAppContext) {
         v.save_disk(cx, |d| d.preallocate = true);
         v.save_disk(cx, |d| d.ext = true);
         v.save_disk(cx, |d| d.one_by_one = true);
+        v.save_suffix(".part".into(), cx);
         v.save_adding(cx, |a| a.start_paused = true);
         v.save_adding(cx, |a| a.add_to_top = true);
         v.edit_engine_behaviour(cx, |b| b.peer_connect_timeout_secs = Some(7));
@@ -124,8 +125,8 @@ fn two_quick_changes_keep_each_other_in_every_saver(cx: &mut TestAppContext) {
         v.edit_net(Kind::Air, cx, |n| n.utp = !n.utp);
         v.set_air(Some(51001), None, cx);
         v.set_intake(Some(51002), None, cx);
-        v.edit_categories(cx, |l| l.push(crate::api::Category { name: "One".into(), folder: None }));
-        v.edit_categories(cx, |l| l.push(crate::api::Category { name: "Two".into(), folder: None }));
+        v.edit_categories(cx, |l| l.push(crate::api::Category::new("One", None)));
+        v.edit_categories(cx, |l| l.push(crate::api::Category::new("Two", None)));
     });
     let before = c.cx.update(|cx| c.model.read(cx).snap.clone().unwrap().settings.clone());
     let check = |s: &EngineSettings, who: &str| {
@@ -134,6 +135,7 @@ fn two_quick_changes_keep_each_other_in_every_saver(cx: &mut TestAppContext) {
         assert_eq!((s.share.inactive_mins, s.share.max_active_torrents), (Some(30), Some(9)), "{who}");
         assert_eq!((s.rules.limit_lan, s.rules.upload_slots_per_torrent), (!before.rules.limit_lan, Some(9)), "{who}");
         assert!(s.preallocate && s.incomplete_ext && s.move_completed_files, "{who}");
+        assert_eq!(s.incomplete_suffix, ".part", "{who}");
         assert!(s.adding.start_paused && s.adding.add_to_top, "{who}");
         assert_eq!(s.behaviour.peer_connect_timeout_secs, Some(7), "{who}");
         assert_eq!(s.behaviour.peer_read_write_timeout_secs, Some(77), "{who}");
@@ -352,6 +354,7 @@ fn a_removing_action_asks_about_the_downloads_it_would_take_now(cx: &mut TestApp
                 share: crate::api::ShareSettings { action: RemoveWithFiles, ..s.share },
                 ratio: s.default_ratio_limit,
                 seed_time_mins: s.default_seed_time_mins,
+                categories: None,
             }
         });
         futures::executor::block_on(c.demo.would_remove(t)).unwrap()

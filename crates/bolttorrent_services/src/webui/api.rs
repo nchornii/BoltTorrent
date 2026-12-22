@@ -154,6 +154,7 @@ const POST_ONLY: &[&str] = &[
     "app/setPreferences",
     "app/setCookies",
     "app/sendTestEmail",
+    "app/importSettings",
     "transfer/toggleSpeedLimitsMode",
     "transfer/setDownloadLimit",
     "transfer/setUploadLimit",
@@ -168,17 +169,21 @@ const POST_ONLY: &[&str] = &[
     "torrents/delete",
     "torrents/recheck",
     "torrents/checkFirst",
+    "torrents/setComplete",
     "torrents/reannounce",
+    "torrents/searchDht",
     "torrents/add",
     "torrents/addTrackers",
     "torrents/editTracker",
     "torrents/removeTrackers",
+    "torrents/replaceTrackers",
     "torrents/addPeers",
     "torrents/increasePrio",
     "torrents/decreasePrio",
     "torrents/topPrio",
     "torrents/bottomPrio",
     "torrents/filePrio",
+    "torrents/deleteFiles",
     "torrents/setDownloadLimit",
     "torrents/setShareLimits",
     "torrents/setUploadLimit",
@@ -377,17 +382,49 @@ pub fn categories_json(state: &AppState) -> Map<String, Value> {
         .settings
         .categories
         .iter()
-        .map(|c| {
-            (
-                c.name.clone(),
-                json!({
-                    "name": c.name,
-                    "savePath": c.folder.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
-                    "downloadPath": Value::Null,
-                }),
-            )
-        })
+        .map(|c| (c.name.clone(), category_json(c)))
         .collect()
+}
+
+/// One category as qBittorrent 5.x writes it in `categories.json` (and its WebAPI answers),
+/// with BoltTorrent's own options after: speed limits in bytes/s, tags and the masks that pick
+/// it for new downloads.
+fn category_json(c: &bolttorrent_core::Category) -> Value {
+    use bolttorrent_core::{DownloadPath, LimitChoice};
+    fn limit<T: Into<f64> + Copy>(l: LimitChoice<T>) -> Value {
+        match l {
+            LimitChoice::Global => json!(-2),
+            LimitChoice::Unlimited => json!(-1),
+            LimitChoice::Own(v) => json!(v.into()),
+        }
+    }
+    let r = &c.rules;
+    let download = match &r.download_path {
+        DownloadPath::Global => Value::Null,
+        DownloadPath::Off => Value::Bool(false),
+        DownloadPath::Folder(f) => Value::String(f.display().to_string()),
+    };
+    let bytes = |kib: Option<u32>| kib.map_or(0, |k| u64::from(k) * 1024);
+    json!({
+        "name": c.name,
+        "savePath": c.folder.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
+        "download_path": download,
+        "downloadPath": download,
+        "ratio_limit": limit(r.share.ratio),
+        "seeding_time_limit": limit(r.share.seed_time_mins),
+        "inactive_seeding_time_limit": limit(r.share.inactive_mins),
+        "share_limit_action": qb::action_name(r.share.action),
+        "share_limits_mode": match r.share.match_all {
+            None => "Default",
+            Some(true) => "MatchAll",
+            Some(false) => "MatchAny",
+        },
+        "upLimit": bytes(r.up_limit_kib),
+        "dlLimit": bytes(r.down_limit_kib),
+        "tags": r.tags,
+        "autoNames": r.auto.names.join("\n"),
+        "autoFiles": r.auto.files.join("\n"),
+    })
 }
 
 /// Every tag: those created through the WebAPI and those in use.
@@ -462,10 +499,23 @@ pub fn server_state(state: &AppState) -> Map<String, Value> {
         .status
         .natpmp_external_ip
         .unwrap_or_default();
+    let cache = &stats.read_cache;
+    // qBittorrent's way: a percentage as a string, "0" when there is nothing to tell.
+    let percent = |v: f64| {
+        if v > 0.0 {
+            format!("{v:.2}")
+        } else {
+            "0".to_owned()
+        }
+    };
+    let average_queue_ms = stats
+        .io_wait_us_total
+        .checked_div(stats.io_started_jobs)
+        .map_or(0, |us| us / 1000);
     let v = json!({
         "alltime_dl": all_down,
         "alltime_ul": all_up,
-        "average_time_queue": 0,
+        "average_time_queue": average_queue_ms,
         "connection_status": connection,
         "dht_nodes": stats.dht.map_or(0, |d| d.nodes),
         "dl_info_data": stats.downloaded_bytes,
@@ -475,14 +525,16 @@ pub fn server_state(state: &AppState) -> Map<String, Value> {
         "global_ratio": format!("{ratio:.2}"),
         "last_external_address_v4": external,
         "last_external_address_v6": "",
-        "queued_io_jobs": 0,
+        "queued_io_jobs": stats.io_queued_jobs,
         "queueing": true,
-        "read_cache_hits": "0",
-        "read_cache_overload": "0",
+        // Requests for blocks answered from memory, and read past the cache because its RAM
+        // was taken, of all requests (issue #37). A miss is neither.
+        "read_cache_hits": percent(cache.hit_percent()),
+        "read_cache_overload": percent(cache.overload_percent()),
         "refresh_interval": 1500,
         "total_buffers_size": 0,
         "total_peer_connections": stats.peers_live,
-        "total_queued_size": 0,
+        "total_queued_size": stats.io_queued_bytes,
         "total_wasted_session": 0,
         "up_info_data": stats.uploaded_bytes,
         "up_info_speed": snap.total_up_speed_bps,
@@ -494,11 +546,41 @@ pub fn server_state(state: &AppState) -> Map<String, Value> {
         // BoltTorrent's own: the download session's start with its list (thousands of torrents
         // take minutes), or null. qBittorrent clients skip keys they do not know.
         "bolt_startup": snap.startup.as_ref().map(startup_json),
+        "bolt_read_cache": read_cache_json(cache),
+        // BoltTorrent's own (issue #37): the DHT of each session, or null while it is off.
+        "bolt_dht": stats.dht.as_ref().map(dht_json),
     });
     match v {
         Value::Object(m) => m,
         _ => Map::new(),
     }
+}
+
+/// `bolt_read_cache` (issue #37): the cache of blocks read for peers, both sessions together.
+/// `mode`: how much is read at once (`bolttorrent_read_mode`). Requests are counted once each,
+/// as a hit (`coalesced`: those that waited for another peer's read), a miss or a bypass (the
+/// cache's RAM was taken); `reads` are the disk reads made for them and `read` their bytes;
+/// `wasted`: bytes read that no request used; `resident` and `reserved`: bytes held now and
+/// taken by running reads, together never more than `capacity` (0: the cache is off).
+fn read_cache_json(c: &bolttorrent_core::ReadCacheStats) -> Value {
+    json!({
+        "enabled": c.capacity_bytes > 0,
+        "mode": c.mode,
+        "capacity": c.capacity_bytes,
+        "window": c.window_bytes,
+        "hits": c.hits,
+        "coalesced": c.coalesced,
+        "misses": c.misses,
+        "bypassed": c.bypassed,
+        "evictions": c.evictions,
+        "invalidations": c.invalidations,
+        "resident": c.resident_bytes,
+        "reserved": c.reserved_bytes,
+        "requested": c.requested_bytes,
+        "read": c.read_bytes,
+        "reads": c.reads,
+        "wasted": c.wasted_bytes,
+    })
 }
 
 /// `bolt_startup` (issue #12): the step ("opening", "loading", "checking"), how far it got
@@ -526,6 +608,39 @@ fn startup_json(s: &bolttorrent_core::Startup) -> Value {
         "checking": s.checking,
         "ready": s.ready,
         "seeding": s.seeding,
+    })
+}
+
+/// `bolt_dht` (issue #37): the nodes and the port as in `dht_nodes`, then Intake's and Air's DHT
+/// apart (null for a session without one): its state, nodes and buckets of each address family, the
+/// torrents searched for, the lookups asking now (a lookup is one info hash in one address
+/// family), the rounds since the start and of them those started by hand, and the UDP datagrams
+/// with their bytes.
+fn dht_json(d: &bolttorrent_core::DhtStats) -> Value {
+    let part = |p: &bolttorrent_core::DhtPart| {
+        json!({
+            // "no_nodes": it looks for its first nodes and can find no peers yet
+            "state": if p.nodes_v4 + p.nodes_v6 > 0 { "working" } else { "no_nodes" },
+            "nodes_v4": p.nodes_v4,
+            "nodes_v6": p.nodes_v6,
+            "buckets_v4": p.buckets_v4,
+            "buckets_v6": p.buckets_v6,
+            "searched_hashes": p.searched,
+            "lookups_running": p.lookups_running,
+            "lookup_rounds": p.rounds,
+            "manual_rounds": p.manual_rounds,
+            "sent_bytes": p.sent_bytes,
+            "sent_packets": p.sent_packets,
+            "received_bytes": p.received_bytes,
+            "received_packets": p.received_packets,
+        })
+    };
+    json!({
+        "port": d.port,
+        "nodes": d.nodes,
+        "outstanding_requests": d.outstanding_requests,
+        "intake": d.intake.as_ref().map(part),
+        "air": d.air.as_ref().map(part),
     })
 }
 
@@ -905,6 +1020,8 @@ async fn transfer_call(ctx: &Ctx<'_>, name: &str) -> ApiResult {
                 "last_external_address_v4",
                 "last_external_address_v6",
                 "bolt_startup",
+                "bolt_read_cache",
+                "bolt_dht",
             ];
             let out: Map<String, Value> = all
                 .into_iter()
@@ -1020,6 +1137,11 @@ async fn transfer_call(ctx: &Ctx<'_>, name: &str) -> ApiResult {
 fn log_call(ctx: &Ctx, name: &str) -> ApiResult {
     let last = ctx.p.i64("last_known_id").unwrap_or(-1);
     match name {
+        // BoltTorrent's own (issue #37): with `hash` and/or `peer`, the journal of that torrent
+        // and that peer instead of the program's log; ids are the journal's own.
+        "main" if ctx.p.text("hash").is_some() || ctx.p.text("peer").is_some() => {
+            torrent_log(ctx, last)
+        }
         "main" => {
             let on = |k: &str| ctx.p.bool(k).unwrap_or(true);
             let (normal, info, warning, critical) =
@@ -1060,6 +1182,59 @@ fn log_call(ctx: &Ctx, name: &str) -> ApiResult {
         "peers" => Ok(Reply::json(&json!([]))),
         _ => Err(not_found("Endpoint does not exist")),
     }
+}
+
+/// `log/main?hash=…&peer=…` (issue #37): the entries of one torrent, of one of its peers, or of
+/// one peer in every torrent, with the level switches of `log/main`: `normal` is information,
+/// `info` the detail, `warning`, `critical` the errors. A peer is `ip:port`, `[v6]:port`, an
+/// address alone for all its connections, or an I2P address. Besides qBittorrent's fields each
+/// entry has `bolt_topic` (tracker, dht, peer, ban, piece, torrent), `bolt_peer` and `bolt_hash`
+/// (null for what happened to the whole tab, or before a torrent was known); the end of a DHT
+/// search started by hand has `bolt_found` and `bolt_new`, the peers it found and those of them
+/// the torrent did not know.
+fn torrent_log(ctx: &Ctx, last: i64) -> ApiResult {
+    use bolttorrent_core::{JournalEvent, JournalFilter, JournalLevel, LogEvent};
+    let info_hash = match ctx.p.text("hash") {
+        Some(_) => Some(ctx.torrent()?.info_hash),
+        None => None,
+    };
+    let on = |k: &str| ctx.p.bool(k).unwrap_or(true);
+    let filter = JournalFilter {
+        info_hash,
+        peer: ctx.p.text("peer").map(str::to_owned),
+        after: u64::try_from(last).ok(),
+        levels: [on("critical"), on("warning"), on("normal"), on("info")],
+        ..Default::default()
+    };
+    let out: Vec<Value> = ctx
+        .state
+        .engine
+        .torrent_log(&filter)
+        .map_err(|e| bad(format!("{e:#}")))?
+        .into_iter()
+        .map(|l| {
+            let mut line = json!({
+                "id": l.id,
+                "message": l.text(),
+                "timestamp": l.at_ms / 1000,
+                "type": match l.level {
+                    JournalLevel::Error => 8,
+                    JournalLevel::Warning => 4,
+                    JournalLevel::Info => 1,
+                    JournalLevel::Debug => 2,
+                },
+                "bolt_topic": l.topic.name(),
+                "bolt_peer": l.peer,
+                "bolt_hash": l.info_hash,
+            });
+            if let LogEvent::Session(JournalEvent::DhtSearchEnded { found, new }) = l.event {
+                line["bolt_found"] = json!(found);
+                line["bolt_new"] = json!(new);
+            }
+            line
+        })
+        .collect();
+    Ok(Reply::json(&out))
 }
 
 #[cfg(test)]
@@ -1170,6 +1345,7 @@ mod tests {
                                     next_announce_secs: Some(1700 - secs),
                                     error: None,
                                     contacted: true,
+                                    updating: false,
                                     warning: None,
                                 }];
                             }

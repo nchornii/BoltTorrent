@@ -55,10 +55,9 @@ impl ClassicView {
     fn run_filter_act(&mut self, pass: &Pass, act: FilterAct, cx: &mut Context<Self>) {
         let all = self.filter_members(pass, cx);
         let refs: Vec<&Torrent> = all.iter().collect();
-        let hashes: Vec<String> = affected(&refs, act)
-            .into_iter()
-            .map(|t| t.info_hash.clone())
-            .collect();
+        let targets = affected(&refs, act);
+        let hash = |t: &&Torrent| t.info_hash.clone();
+        let hashes: Vec<String> = targets.iter().map(hash).collect();
         if hashes.is_empty() {
             return;
         }
@@ -67,18 +66,11 @@ impl ClassicView {
                 row_actions::set_paused(&self.model, hashes, act == FilterAct::Stop, cx)
             }
             FilterAct::ForceStart => {
+                let (past, rest): (Vec<&Torrent>, Vec<&Torrent>) =
+                    targets.into_iter().partition(|t| crate::stops::asks(t));
                 let model = self.model.clone();
-                row_actions::bulk(
-                    &model,
-                    L(
-                        "Couldn't change forced start",
-                        "Не удалось изменить запуск вне очереди",
-                    ),
-                    hashes,
-                    |b, h| b.set_forced(h, true),
-                    None,
-                    cx,
-                );
+                let of = |list: Vec<&Torrent>| list.iter().map(hash).collect();
+                row_actions::force(&model, of(rest), of(past), true, cx);
             }
             FilterAct::Remove => self
                 .model

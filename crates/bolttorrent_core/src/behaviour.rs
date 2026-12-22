@@ -5,6 +5,9 @@
 
 use std::{path::Path, time::Duration};
 
+use crate::rq::{
+    READ_CACHE_DEFAULT_WINDOW, READ_CACHE_MAX_WINDOW, READ_CACHE_MIN_WINDOW, ReadCacheConfig, ReadMode,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::store::Kind;
@@ -30,6 +33,20 @@ pub struct Behaviour {
     /// "Max active checking torrents"), 1 to `MAX_CHECKING`. The others wait their turn, the
     /// user's own first, then Air's (issue #17).
     pub max_checking: u32,
+    /// Issue #21, downloads only: "Trust saved check data, verify pieces when they are first
+    /// uploaded". At a start a download whose saved bitfield fits (its length, and every file it
+    /// claims there with exactly its size) seeds at once without a check; each piece is hashed
+    /// the first time a peer or a stream wants it, and a piece that fails is never sent: the
+    /// download is checked again in full. Off by default.
+    pub verify_on_upload: bool,
+    /// Issue #37: how blocks are read from the disk for peers (`librqbit::read_cache`). Off by
+    /// default: each request reads its own block, as before. It is one cache for both sessions,
+    /// so turning it on is the user's word for Air's seeding too.
+    pub read_mode: ReadMode,
+    /// The RAM it may take, MiB, 1 to `MAX_READ_CACHE_MIB`.
+    pub read_cache_mib: u32,
+    /// Its longest single read, KiB (`LONGEST_READ_KIB`), never past the end of a piece.
+    pub longest_read_kib: u32,
 }
 
 impl Default for Behaviour {
@@ -42,9 +59,21 @@ impl Default for Behaviour {
             dht_bootstrap: Vec::new(),
             // The library's own number before it became a setting.
             max_checking: 3,
+            verify_on_upload: false,
+            read_mode: ReadMode::Off,
+            read_cache_mib: DEFAULT_READ_CACHE_MIB,
+            longest_read_kib: DEFAULT_LONGEST_READ_KIB,
         }
     }
 }
+
+pub const DEFAULT_READ_CACHE_MIB: u32 = 64;
+/// The most RAM the read cache may be given, MiB.
+pub const MAX_READ_CACHE_MIB: u32 = 4096;
+pub const DEFAULT_LONGEST_READ_KIB: u32 = READ_CACHE_DEFAULT_WINDOW >> 10;
+/// The range of the longest read, KiB: 64 KiB to 8 MiB.
+pub const LONGEST_READ_KIB: std::ops::RangeInclusive<u32> =
+    (READ_CACHE_MIN_WINDOW >> 10)..=(READ_CACHE_MAX_WINDOW >> 10);
 
 /// The longest timeout accepted, an hour.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -90,7 +119,29 @@ impl Behaviour {
             (1..=MAX_CHECKING).contains(&self.max_checking),
             "Torrents checked at once must be from 1 to {MAX_CHECKING}"
         );
+        anyhow::ensure!(
+            (1..=MAX_READ_CACHE_MIB).contains(&self.read_cache_mib),
+            "The read cache's memory must be from 1 to {MAX_READ_CACHE_MIB} MB"
+        );
+        anyhow::ensure!(
+            LONGEST_READ_KIB.contains(&self.longest_read_kib),
+            "The longest read must be from {} to {} KB",
+            LONGEST_READ_KIB.start(),
+            LONGEST_READ_KIB.end()
+        );
         Ok(self)
+    }
+
+    /// The read cache as the library takes it.
+    pub fn read_cache(&self) -> ReadCacheConfig {
+        ReadCacheConfig {
+            mode: self.read_mode,
+            capacity: u64::from(self.read_cache_mib.min(MAX_READ_CACHE_MIB)) << 20,
+            window: self
+                .longest_read_kib
+                .clamp(*LONGEST_READ_KIB.start(), *LONGEST_READ_KIB.end())
+                << 10,
+        }
     }
 
     /// The peer timeouts for a session of `kind`: ours when set, else Air's `config.toml`.
@@ -257,6 +308,8 @@ mod tests {
         let b: Behaviour = serde_json::from_str("{}").unwrap();
         assert_eq!(b, Behaviour::default());
         assert!(b.mark_of_the_web && !b.start_paused);
+        // Issue #21: never on unless asked for.
+        assert!(!b.verify_on_upload);
     }
 
     #[test]
@@ -314,6 +367,34 @@ mod tests {
                 ..Default::default()
             };
             assert!(b.validated().is_err(), "{n}");
+        }
+    }
+
+    /// Issue #37: off when an older seeds.json does not say; the ranges hold.
+    #[test]
+    fn the_read_cache_is_off_until_a_mode_is_chosen() {
+        let old: Behaviour = serde_json::from_str(r#"{"max_checking":2}"#).unwrap();
+        assert_eq!(old.read_mode, ReadMode::Off);
+        assert!(!librqbit::ReadCache::new(old.read_cache()).enabled());
+        let on: Behaviour = serde_json::from_str(r#"{"read_mode":"ahead"}"#).unwrap();
+        assert_eq!(
+            on.read_cache(),
+            ReadCacheConfig { mode: ReadMode::Ahead, capacity: 64 << 20, window: 1 << 20 }
+        );
+        for (mib, kib, ok) in [
+            (1, 64, true),
+            (4096, 8192, true),
+            (0, 64, false),
+            (4097, 64, false),
+            (64, 63, false),
+            (64, 8193, false),
+        ] {
+            let b = Behaviour {
+                read_cache_mib: mib,
+                longest_read_kib: kib,
+                ..Default::default()
+            };
+            assert_eq!(b.validated().is_ok(), ok, "{mib} {kib}");
         }
     }
 

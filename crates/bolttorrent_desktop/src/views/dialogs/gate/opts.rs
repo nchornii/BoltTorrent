@@ -64,19 +64,26 @@ pub fn excluded(p: &Preview, a: &AddingSettings) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The category a new torrent is filed under by the names and files its categories take
+/// (issue #19): the first in the list whose masks its name or one of the ticked files match.
+/// The engine files it the same way when the dialog leaves it to it.
+pub fn auto_category(categories: &[Category], p: &Preview, ticked: &BTreeSet<u32>) -> Option<String> {
+    let core: Vec<bolttorrent_core::Category> = categories.iter().map(Category::to_core).collect();
+    let files = p
+        .files
+        .iter()
+        .filter(|f| ticked.contains(&f.index))
+        .map(|f| f.path.as_slice());
+    bolttorrent_core::category::auto_category(&core, &p.name, files)
+}
+
 /// The folder of automatic mode: the category's own (a subcategory takes its parent's with
 /// its name added), else the download folder.
 pub fn auto_folder(categories: &[Category], category: &str, download_dir: &str) -> String {
     if category.is_empty() {
         return download_dir.to_owned();
     }
-    let core: Vec<bolttorrent_core::Category> = categories
-        .iter()
-        .map(|c| bolttorrent_core::Category {
-            name: c.name.clone(),
-            folder: c.folder.clone().filter(|f| !f.is_empty()).map(Into::into),
-        })
-        .collect();
+    let core: Vec<bolttorrent_core::Category> = categories.iter().map(Category::to_core).collect();
     bolttorrent_core::adding::category_folder(&core, category, Some(download_dir.as_ref()))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| download_dir.to_owned())
@@ -275,10 +282,7 @@ mod tests {
     /// The folder goes back to the download folder with the category, not only to another's.
     #[test]
     fn the_folder_follows_the_category_both_ways() {
-        let cat = |name: &str, folder: Option<&str>| Category {
-            name: name.into(),
-            folder: folder.map(Into::into),
-        };
+        let cat = |name: &str, folder: Option<&str>| Category::new(name, folder.map(Into::into));
         let cats = [cat("Films", Some("D:\\Films")), cat("Films/Old", None), cat("Other", None)];
         for auto in [false, true] {
             assert_eq!(folder_of(auto, &cats, "Films", "D:\\dl"), "D:\\Films");
@@ -322,15 +326,28 @@ mod tests {
         };
         assert_eq!(excluded(&p, &a).into_iter().collect::<Vec<_>>(), [1, 2]);
         assert!(excluded(&p, &AddingSettings::default()).is_empty());
-        let cats = vec![Category {
-            name: "Films".into(),
-            folder: Some("E:\\Films".into()),
-        }];
+        let cats = vec![Category::new("Films", Some("E:\\Films".into()))];
         assert_eq!(auto_folder(&cats, "Films", "D:\\dl"), "E:\\Films");
         let old = format!("E:\\Films{}Old", std::path::MAIN_SEPARATOR);
         assert_eq!(auto_folder(&cats, "Films/Old", "D:\\dl"), old);
         assert_eq!(auto_folder(&cats, "", "D:\\dl"), "D:\\dl");
         let o = Choice::default().options(Some("Films".into()));
         assert!(o.files_chosen && o.category.as_deref() == Some("Films"));
+
+        // Issue #19: the first category whose names or files match, by the ticked files.
+        let mut video = Category::new("Video", None);
+        video.rules.auto.files = vec!["*.mkv".into()];
+        let mut texts = Category::new("Texts", None);
+        texts.rules.auto.files = vec!["txt".into()];
+        let mut pods = Category::new("Pods", None);
+        pods.rules.auto.names = vec!["podcast".into()];
+        let cats = [Category::new("Films", None), video, texts, pods];
+        let all: BTreeSet<u32> = [0, 1, 2].into();
+        assert_eq!(auto_category(&cats, &p, &all).as_deref(), Some("Video"));
+        let no_video: BTreeSet<u32> = [1, 2].into();
+        assert_eq!(auto_category(&cats, &p, &no_video).as_deref(), Some("Texts"));
+        assert_eq!(auto_category(&cats, &p, &BTreeSet::new()), None);
+        let named = Preview { name: "My Podcast 12".into(), ..p };
+        assert_eq!(auto_category(&cats, &named, &BTreeSet::new()).as_deref(), Some("Pods"));
     }
 }

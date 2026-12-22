@@ -205,6 +205,138 @@ async fn encryption_require_and_prefer_interoperate() {
     );
 }
 
+/// Issue #37: a connection between two sessions on this computer is in both journals from its
+/// start to its end, under the torrent and the peer it is about; a filter by that peer finds it,
+/// one by another port of the same address does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_is_in_the_journal_of_its_torrent_and_peer() {
+    use crate::journal::{JournalEvent, JournalQuery, JournalWire, PeerEnd};
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    let (seed_session, seed_handle, torrent, _) =
+        seeder(seed_dir.path(), EncryptionMode::Off, 4).await;
+    let leech_session = session(leech_dir.path(), EncryptionMode::Off).await;
+    let seed_addr = seed_session.listen_addr().unwrap();
+    let handle = leech(&leech_session, torrent, leech_dir.path(), vec![seed_addr]).await;
+    tokio::time::timeout(Duration::from_secs(60), handle.wait_until_completed())
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = handle.info_hash();
+    assert_eq!(seed_handle.info_hash(), hash);
+
+    let of_torrent = JournalQuery {
+        torrent: Some(hash),
+        ..Default::default()
+    };
+    let of_peer = JournalQuery {
+        peer: Some(seed_addr),
+        ..of_torrent.clone()
+    };
+    // Both have everything now: the leecher lets the seed go.
+    let left = JournalEvent::PeerLeft {
+        why: PeerEnd::NothingToShare,
+    };
+    let mut lines = Vec::new();
+    for _ in 0..200 {
+        lines = leech_session.journal().query(&of_peer);
+        if lines.last().is_some_and(|e| e.event == left) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(lines.iter().all(|e| e.peer == Some(seed_addr)));
+    let events: Vec<_> = lines.into_iter().map(|e| e.event).collect();
+    assert_eq!(
+        events[0],
+        JournalEvent::PeerConnected {
+            incoming: false,
+            over: JournalWire::Tcp,
+            encrypted: false,
+        }
+    );
+    assert!(matches!(&events[1], JournalEvent::PeerClient { .. }), "{events:?}");
+    assert_eq!(events[2..], [left], "told once");
+
+    let all = leech_session.journal().query(&of_torrent);
+    assert_eq!(all[0].event, JournalEvent::Started);
+    let other_port = SocketAddr::new(seed_addr.ip(), seed_addr.port().wrapping_add(1).max(1));
+    assert!(
+        leech_session
+            .journal()
+            .query(&JournalQuery {
+                peer: Some(other_port),
+                ..of_torrent.clone()
+            })
+            .is_empty()
+    );
+    let seed_lines = seed_session.journal().query(&of_torrent);
+    let came = seed_lines
+        .iter()
+        .find(|e| matches!(e.event, JournalEvent::PeerConnected { incoming: true, .. }))
+        .expect("the seed wrote who came");
+    assert!(came.peer.is_some());
+    // Nothing about another torrent.
+    assert!(
+        seed_session
+            .journal()
+            .query(&JournalQuery {
+                torrent: Some(crate::Id20::new([9; 20])),
+                ..Default::default()
+            })
+            .is_empty()
+    );
+    leech_session.stop().await;
+    seed_session.stop().await;
+}
+
+/// Issue #37: a ban shows in the journal: the peer it ends, and the address named again after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_banned_peer_is_in_the_journal_of_its_torrent() {
+    use crate::journal::{JournalEvent, JournalQuery, PeerEnd};
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    let leech_dir = tempfile::tempdir().unwrap();
+    // A slow seed: the ban comes in the middle of the download.
+    let (seed_session, _seed_handle, torrent, _) =
+        seeder(seed_dir.path(), EncryptionMode::Off, 64).await;
+    seed_session
+        .ratelimits
+        .set_upload_bps(std::num::NonZeroU32::new(64 * 1024));
+    let leech_session = session(leech_dir.path(), EncryptionMode::Off).await;
+    let seed_addr = seed_session.listen_addr().unwrap();
+    let handle = leech(&leech_session, torrent, leech_dir.path(), vec![seed_addr]).await;
+    let of_peer = JournalQuery {
+        torrent: Some(handle.info_hash()),
+        peer: Some(seed_addr),
+        ..Default::default()
+    };
+    let journal = leech_session.journal().clone();
+    let wait_for = async |event: JournalEvent| {
+        for _ in 0..500 {
+            if journal.query(&of_peer).iter().any(|e| e.event == event) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {event:?} in {:?}", journal.query(&of_peer));
+    };
+    for _ in 0..500 {
+        if handle.live().is_some_and(|l| l.connected_peers() > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    leech_session.set_banned([seed_addr.ip()]);
+    wait_for(JournalEvent::PeerLeft {
+        why: PeerEnd::Banned,
+    })
+    .await;
+    leech_session.stop().await;
+    seed_session.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn super_seeding_uploads_each_piece_about_once() {
     const PIECES: usize = 96;

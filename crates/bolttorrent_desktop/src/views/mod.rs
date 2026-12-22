@@ -39,9 +39,11 @@ pub mod heatmap;
 pub mod hero;
 pub mod hints;
 pub mod list;
+pub mod mark_complete;
 pub mod mini;
 pub mod palette;
 pub mod popout;
+pub mod remote;
 pub mod removals;
 pub mod session_ctl;
 pub mod rss;
@@ -69,7 +71,7 @@ use crate::theme::{self, Palette};
 /// Windows' own caption buttons, and a dialog should not make the window impossible to close).
 /// Put the dialog over it, in a full-size box that centres it.
 pub fn smoke(id: &'static str, p: &Palette) -> Div {
-    let caps = crate::chrome::CAPTIONS;
+    let caps = crate::chrome::captions();
     let top = theme::size::title_bar();
     div()
         .absolute()

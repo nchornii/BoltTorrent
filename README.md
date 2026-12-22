@@ -11,7 +11,7 @@
 **A fast BitTorrent client for Windows and macOS with what qBittorrent users are used to,<br>
 its Web UI included. Publish torrents of your own? It can seed those only through your VPN.**
 
-<a href="https://github.com/Piwqust/BoltTorrent/releases/latest/download/bolttorrent-setup.exe"><img src="docs/media/download-windows.svg" alt="Download for Windows" height="72"></a>&nbsp;&nbsp;<a href="https://github.com/Piwqust/BoltTorrent/releases/latest/download/bolttorrent-macos-universal.dmg"><img src="docs/media/download-macos.svg" alt="Download for macOS" height="72"></a>
+<a href="https://github.com/Piwqust/BoltTorrent/releases/latest/download/bolttorrent-setup.exe"><img src="docs/media/download-windows.svg" alt="Download for Windows" height="72"></a>&nbsp;&nbsp;<a href="#on-a-mac"><img src="docs/media/download-macos.svg" alt="Download for macOS" height="72"></a>
 
 [Download](../../releases/latest) · [Features](#features) · [Seeding through a VPN](#seeding-through-a-vpn) · [Screens](#a-closer-look) · [Updates](#updates) · [FAQ](#faq) · [What's new](CHANGELOG.md) · [Русский](README.ru.md)
 
@@ -90,6 +90,9 @@ rearranged.
 - **Web UI and WebAPI v2 compatible with qBittorrent**: VueTorrent, Sonarr, Radarr, Prowlarr and phone
   apps connect to BoltTorrent as to qBittorrent. HTTPS, login, ban after failed logins, CSRF and `Host`
   checks. Off by default
+- **A qBittorrent on another computer**: File → Remote qBittorrent… shows a server, a NAS or a seedbox on a
+  page of its own, with its torrents, files, trackers and peers. Add, start, stop and remove torrents there
+  from here. This computer's list and Air stay separate
 
 **Finding and automating**
 
@@ -112,7 +115,7 @@ rearranged.
 - Drag across the graph to see how much moved in that span and which torrents moved it
 - **What to fix**: everything that went wrong, in one list with a button for each; what you know about can
   be hidden
-- A live engine log with level filter and search; an event journal per torrent
+- A live engine log with level filter and search; a log of each torrent and of each peer
 
 **Window and keyboard**
 
@@ -132,13 +135,15 @@ rearranged.
 
 **Downloading and seeding**
 
-- Per file: skip, normal or high priority; pick files by mask (`*.mkv`, `episode 0?` or `/regex/`)
+- Per file: skip, normal or high priority; pick files by mask (`*.mkv`, `episode 0?` or `/regex/`); delete
+  single files from the disk and keep seeding the rest
 - Per torrent: upload, download and peer limits, force start past the queue, its own name in the list, a
   category and tags, its trackers (add, remove, announce now), moving its files, the magnet link, and
   super seeding (BEP 16)
 - Per torrent: a seeding limit by ratio, by time or by time without upload — each the general one, none
   or its own — and what happens then: stop, remove, remove with files or super seeding
-- Per download: sequential order or first and last pieces first; rename its files and folders
+- Per download: sequential order or first and last pieces first; rename its files and folders,
+  even before it starts
 - Queues for downloads and for seeding, a cap on all active torrents together, slow torrents left out of
   the queue, a global peer cap, a folder that finished downloads move to, categories with their own
   folders; automatic torrent management
@@ -146,8 +151,8 @@ rearranged.
   completion, copies of `.torrent` files on add and on completion
 - Add options as in qBittorrent: add stopped, a stop condition, top of the queue, skip the hash check,
   merge trackers of a torrent already in the list, add without the dialog
-- Reserve disk space for whole files, keep unfinished downloads in a folder of their own, `.!qB` on files
-  still downloading; "Remove with files" can send them to the Recycle Bin (the Trash)
+- Reserve disk space for whole files, keep unfinished downloads in a folder of their own, `.!qB` or your own
+  ending on files still downloading; "Remove with files" can send them to the Recycle Bin (the Trash)
 - BitTorrent v2 and hybrid torrents (BEP 52): `.torrent` files and `btmh` magnet links, merkle piece
   checks, piece layers fetched from peers, both swarms of a hybrid torrent
 - Rate limits for uTP, LAN peers and protocol overhead; upload slots; a cap on requests per peer
@@ -199,6 +204,9 @@ rearranged.
 - A "Copy" submenu (name, info hash v1 and v2, magnet link, comment, content path), invert selection, a
   second sort column, "Open destination folder"
 - Pause the whole session and resume exactly what ran; start paused; a time limit on waiting at exit
+- Settings, categories, tags, RSS feeds and rules, the speed schedule and the remote servers in one file, with
+  the torrent list and its `.torrent` files if you want a full backup; an import shows what will change first
+  and keeps the settings from before
 - Lock the window with a password (kept as a PBKDF2 hash); ask before removing, exiting and rechecking;
   speed in the window title; keep the PC awake while seeding
 - Mark-of-the-Web on downloaded files, the quarantine mark on a Mac (on by default)
@@ -379,8 +387,9 @@ Seeds and settings live in `%APPDATA%\bolttorrent` and survive updates and unins
 
 ### On a Mac
 
-1. Download [`bolttorrent-macos-universal.dmg`](../../releases/latest/download/bolttorrent-macos-universal.dmg)
-   (Apple silicon and Intel in one), open it and drag BoltTorrent into **Applications**.
+1. Check **Apple menu → About This Mac**. Download [Apple silicon (arm64)](../../releases/latest/download/bolttorrent-macos-arm64.dmg)
+   for an Apple M-series chip or [Intel (x86_64)](../../releases/latest/download/bolttorrent-macos-x86_64.dmg)
+   for an Intel processor. Open the disk image and drag BoltTorrent into **Applications**.
 2. Open it. The app is not notarized by Apple yet, so macOS stops the first start: open **System Settings →
    Privacy & Security** and press **Open Anyway**.
 3. If macOS asks, let BoltTorrent accept incoming connections and find devices on the local network: the
@@ -551,13 +560,62 @@ On a Mac it is ⌘ instead of Ctrl, ⌥ instead of Alt and ⌫ instead of Del. Q
 The **Web UI** (Settings → Access) speaks qBittorrent's WebAPI v2, so qBittorrent clients and tools
 connect to it as they would to qBittorrent 5.3.1; it also has a built-in page of its own.
 
-`torrents/trackers` masks personal keys in tracker URLs. Send the full address in `origUrl` (or `url`) for
-`torrents/editTracker` and in `urls` for `torrents/removeTrackers`. A masked address works only if it identifies
-one tracker on each matching torrent. An ambiguous address returns HTTP 409. Use a full URL for `newUrl`.
+`torrents/trackers` returns full tracker URLs with personal keys, as qBittorrent does, so a client can send
+them back. The window, the logs and the built-in page show them masked (`bolttorrent_masked_url`). Send the full
+address in `origUrl` (or `url`) for `torrents/editTracker` and in `urls` for `torrents/removeTrackers`. A masked
+address works only if it identifies one tracker on each matching torrent. An ambiguous address returns HTTP 409.
+Use a full URL for `newUrl`.
 
-`torrents/info` and `sync/maindata` include `tracker_status` (`working`, `not_working`, `not_contacted` or
+`POST torrents/replaceTrackers` with `hashes` (or `all`), `from` and `to` replaces the start of tracker URLs in
+many torrents at once and keeps the rest of each URL with its key, e.g. `from=http://tracker.example` and
+`to=https://tracker.example`. The list is saved once. The answer counts the changed torrents and URLs and lists
+the torrents that kept their trackers, with the reason.
+
+`POST torrents/deleteFiles` with `hash` and `id` (file ids joined with `|`, as in `torrents/filePrio`) deletes these
+files from the disk and keeps seeding the rest. They go to the Recycle Bin or are deleted for good, as the setting for
+removed files says. The answer has the number of `deleted` files and lists those `kept` on the disk, with the reason.
+A request for every file of a torrent, a file another torrent uses or a file seeded through the VPN returns HTTP 409
+and deletes nothing. In `torrents/files` a deleted file has `bolttorrent_deleted: true`; `torrents/filePrio` with a
+priority above 0 downloads it again.
+
+`app/exportSettings` returns the file of Settings → General → Export settings, without passwords. `parts`
+takes any of `settings`, `categories`, `tags`, `rss`, `schedule`, `webui`, `remotes` and `torrents`,
+separated by commas; all but the torrents when it is missing. `POST app/importSettings` takes such a file as
+multipart form data (up to 64 MB) with the same `parts`, `secrets=true` for the passwords in it and
+`folders`, a JSON object of folders in the file and the ones here. `preview=true` returns what would change
+and changes nothing.
+
+`torrents/info` and `sync/maindata` include `tracker_status` (`working`, `updating`, `not_working`, `not_contacted` or
 `disabled`), `trackers_working` and `tracker_msg`. One working tracker is enough for `working`. The message
 shows a warning from a working tracker or, if all failed, the first error.
+
+The same two answers have `stop_reason` beside qBittorrent's `state`, one word for why a torrent is stopped:
+
+| `stop_reason` | The torrent |
+| --- | --- |
+| `limit` | reached its share limit (`max_ratio`, `max_seeding_time` or `max_inactive_seeding_time`) |
+| `user` | was paused by hand |
+| `pause_all` | was paused together with all the others |
+| `session` | waits for the paused session |
+| `low_disk` | has too little free space on its disk |
+| `partial_files` | has only part of its files in the folder chosen for it |
+| `queue` | waits its turn in the queue |
+
+It is empty for any other torrent. `torrents/start` never asks a question. A torrent named in `hashes` that stopped
+at its limit seeds on without limits, unless the same call also starts a paused one. `hashes=all` leaves torrents at
+their limits stopped.
+
+`log/main` with `hash` (a torrent's info hash), `peer` (`ip:port`, or an address alone for all its ports), or both
+returns that torrent's or peer's log instead of the application log. The entries keep qBittorrent's fields and add
+`bolt_topic` (`tracker`, `dht`, `peer`, `ban`, `piece` or `torrent`), `bolt_peer` and `bolt_hash`. They hold tracker
+names only, never keys. The log is kept in memory: up to 900 entries per torrent and 50,000 in all.
+
+`POST torrents/searchDht` with `hashes` (or `all`) looks for peers in the DHT at once, without announcing to
+trackers. For each torrent the `result` is `started`, `running`, `too_soon` (with `wait_secs`; one search every
+20 seconds), `too_many`, `no_nodes`, `not_searching` or `refused` with a `reason`. Private torrents and those in Air
+are always refused. When a search ends, its entry in `log/main?hash=` has `bolt_found` and `bolt_new`: how many peers
+it found and how many of them the torrent did not know. `bolt_dht` in `transfer/info` and in the `server_state` of
+`sync/maindata` holds the DHT's nodes, buckets, searches and traffic, for downloads and Air apart.
 
 The **local HTTP API** (also Settings → Access, off by default) listens on `127.0.0.1:3030` and keeps
 rqbit's paths:
@@ -572,6 +630,31 @@ POST /torrents/{hash}/pause|start|forget|delete
 ```
 
 Requests with a foreign `Host` header, or sent by a web page (`Origin`, `Sec-Fetch-Site`), are refused.
+
+### A remote qBittorrent
+
+BoltTorrent can also be the window of a qBittorrent on another computer (4.1 or later, 5.x included, or
+another BoltTorrent with its Web UI on). Open File → **Remote qBittorrent…** in Classic, Settings → Access,
+or "Remote qBittorrent" in the command palette (Ctrl+P). Enter the address of its Web UI, such as
+`http://192.168.1.20:8080` or `https://example.com/qbittorrent/`, then the user name and password, or an API
+key if it is qBittorrent 5.2 or later. Once a server is saved, Tablo's title bar has a button for it.
+
+- The page shows the server's torrents with their progress, speeds, ratio and time left, its totals, and the
+  files, trackers and peers of the selected torrent. Search, sorting and filters work as in the local list.
+- The buttons and the right-click menu start, stop, force start, check, reannounce and remove torrents, and
+  set their speed limits, category, tags and place in the queue. Removing asks first. The files stay on the
+  server unless you tick the box that deletes them.
+- "Add" sends magnet links, http links and .torrent files. You can also drop files on the page or paste links
+  with Ctrl+V. The save folder is a folder of the server.
+- Everything on this page happens on the server. "Back to this computer" returns to your own torrents in one
+  click. Requests go over the regular network, never through Air's adapter.
+- HTTPS certificates are always checked. If the server made its own certificate, BoltTorrent shows its
+  SHA-256 fingerprint and connects only after you agree to that certificate. If it changes, you are asked again.
+- Plain `http://` to an address outside this computer and the local network gets a warning, because the
+  password then travels unprotected.
+- "Remember the password" keeps it encrypted in `remotes.json` in the data folder, with Windows DPAPI or, on a
+  Mac, with a key from the login keychain. Untick it and you are asked at every connection.
+- The page asks the server only while you are looking at it, and only for what changed since the last answer.
 
 ## Build from source
 
@@ -591,7 +674,7 @@ On a Mac you need Xcode 26 or later and Rust:
 
 ```sh
 tools/mac/build.sh            # dist/mac/BoltTorrent.app for this Mac
-tools/mac/build.sh --universal --dmg    # the disk image of a release
+tools/mac/build.sh --dmg      # a disk image for this Mac (add --arch arm64 or --arch x86_64 to choose)
 tools/mac/install.sh          # puts the app into /Applications and starts it
 ```
 

@@ -135,7 +135,7 @@ mod tests {
         "newspaper", "notebook", "octagon-alert", "package", "package-check", "palette", "panel-bottom",
         "panel-left", "panel-right", "panel-right-close", "pause", "pencil",
         "picture-in-picture-2", "pin", "play", "plug", "plus", "power", "puzzle", "radar", "radio",
-        "radio-tower", "refresh-cw", "rocket", "rotate-ccw", "router", "rows", "rss", "ruler",
+        "radio-tower", "refresh-cw", "replace", "rocket", "rotate-ccw", "router", "rows", "rss", "ruler",
         "satellite-dish", "save", "scan-search", "scroll-text", "search", "send", "server",
         "server-off", "settings", "settings-2", "shield-check", "shield-half", "shield-x", "shoot",
         "signpost", "sparkles", "sprout", "spy", "square-pen", "square-plus", "square-terminal",

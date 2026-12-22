@@ -12,7 +12,11 @@ use bitvec::{boxed::BitBox, order::Msb0, slice::BitSlice, vec::BitVec};
 use tokio::sync::Notify;
 use tracing::debug_span;
 
-use crate::{spawn_utils::BlockingSpawner, storage::filesystem::OurFileExt};
+use crate::{chunk_tracker::Unread, spawn_utils::BlockingSpawner};
+
+mod saved;
+pub(crate) use saved::{part_filename, read_part};
+use saved::{Saved, SavedFile};
 
 /// Brings the data written so far from the system's cache to the disk itself
 /// (`TorrentStorage::data_flusher`). It waits for the disk.
@@ -30,6 +34,15 @@ pub trait BitV: Send + Sync {
     /// Saves the bitfield, in the background. `flush_async`: on a slow disk it may wait a
     /// little and go together with the next one.
     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()>;
+    /// BoltTorrent (issue #32): these pieces wait for their check. The claimed ones are no longer
+    /// in the bitfield; they are saved as before, and the unknown ones are saved as such.
+    fn set_unread(&mut self, unread: Option<&Unread>) {
+        for piece in unread.iter().flat_map(|u| u.claimed.iter_ones()) {
+            self.as_slice_mut().set(piece, false);
+        }
+    }
+    /// The piece was read: from now on it is what the bitfield says.
+    fn settled(&mut self, _piece: usize) {}
 }
 
 pub type BoxBitV = Box<dyn BitV>;
@@ -84,7 +97,7 @@ impl Drop for PendingFlush {
 }
 
 struct DiskFlushRequest {
-    snapshot: BitBox<u8, Msb0>,
+    saved: Saved,
     data: Option<DataFlusher>,
     can_wait: bool,
     _pending: PendingFlush,
@@ -103,6 +116,8 @@ pub struct DiskBackedBitV {
     pending: Arc<PendingFlushes>,
     /// Changed since the last flush.
     changed: bool,
+    /// The pieces that wait for their check (issue #32).
+    unread: Option<Unread>,
 }
 
 impl Drop for DiskBackedBitV {
@@ -120,7 +135,7 @@ impl Drop for DiskBackedBitV {
 impl DiskBackedBitV {
     fn request(&self, can_wait: bool) -> DiskFlushRequest {
         DiskFlushRequest {
-            snapshot: self.bv.clone(),
+            saved: Saved::new(&self.bv, self.unread.as_ref()),
             data: self.data.clone(),
             can_wait,
             _pending: self.pending.start(),
@@ -139,15 +154,37 @@ impl DiskBackedBitV {
 
         // blocking file to avoid double-buffering and double-memcpy
         let file = spawner
-            .block_in_place_with_semaphore(|| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(false)
-                    .open(&filename)
-            })
+            .block_in_place_with_semaphore(|| SavedFile::open(filename.clone()))
             .await
             .with_context(|| format!("error opening {filename:?}"))?;
+        Ok(Self::over(filename, file, bv, None, spawner, pending))
+    }
 
+    /// BoltTorrent (issue #32): the pieces of a torrent that has some to read yet, saved so
+    /// before this returns.
+    pub(crate) async fn with_unread(
+        filename: PathBuf,
+        unread: Unread,
+        spawner: BlockingSpawner,
+        pending: Arc<PendingFlushes>,
+    ) -> anyhow::Result<Self> {
+        let have = BitVec::repeat(false, unread.claimed.len()).into_boxed_bitslice();
+        let file = spawner
+            .block_in_place_with_semaphore(|| {
+                SavedFile::create(filename.clone(), &Saved::new(&have, Some(&unread)))
+            })
+            .await?;
+        Ok(Self::over(filename, file, have, Some(unread), spawner, pending))
+    }
+
+    fn over(
+        filename: PathBuf,
+        mut file: SavedFile,
+        bv: BitBox<u8, Msb0>,
+        unread: Option<Unread>,
+        spawner: BlockingSpawner,
+        pending: Arc<PendingFlushes>,
+    ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DiskFlushRequest>();
         let flushes = pending.clone();
         librqbit_core::spawn_utils::spawn(
@@ -196,36 +233,28 @@ impl DiskBackedBitV {
                     }
 
                     if let Err(e) = spawner
-                        .block_in_place_with_semaphore(|| {
-                            file.pwrite_all(0, req.snapshot.as_raw_slice())
-                        })
+                        .block_in_place_with_semaphore(|| file.write(&req.saved))
                         .await
                     {
                         tracing::error!(?filename, "error writing to bitv: {e:#}");
-                        if let Err(e) = tokio::fs::remove_file(&filename).await {
+                        if let Err(e) = file.remove() {
                             tracing::error!(?filename, "error removing bitv: {e:#}");
                         }
                         break;
-                    }
-
-                    if let Err(e) = spawner
-                        .block_in_place_with_semaphore(|| file.sync_all())
-                        .await
-                    {
-                        tracing::error!(?filename, "error fsyncing bitv: {e:#}");
                     }
                 }
 
                 Ok::<_, anyhow::Error>(())
             },
         );
-        Ok(Self {
+        Self {
             bv,
             flush_tx: tx,
             data: None,
             pending,
             changed: false,
-        })
+            unread,
+        }
     }
 }
 
@@ -279,6 +308,20 @@ impl BitV for DiskBackedBitV {
         self.data = Some(flusher);
     }
 
+    fn set_unread(&mut self, unread: Option<&Unread>) {
+        for piece in unread.iter().flat_map(|u| u.claimed.iter_ones()) {
+            self.bv.set(piece, false);
+        }
+        self.unread = unread.cloned();
+    }
+
+    fn settled(&mut self, piece: usize) {
+        if let Some(unread) = &mut self.unread {
+            unread.settled(piece);
+            self.changed = true;
+        }
+    }
+
     fn into_dyn(self) -> Box<dyn BitV> {
         Box::new(self)
     }
@@ -303,6 +346,14 @@ impl BitV for Box<dyn BitV> {
 
     fn flush_data_first(&mut self, flusher: DataFlusher) {
         (**self).flush_data_first(flusher)
+    }
+
+    fn set_unread(&mut self, unread: Option<&Unread>) {
+        (**self).set_unread(unread)
+    }
+
+    fn settled(&mut self, piece: usize) {
+        (**self).settled(piece)
     }
 
     fn into_dyn(self) -> Box<dyn BitV> {

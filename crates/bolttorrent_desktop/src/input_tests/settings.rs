@@ -266,3 +266,34 @@ fn number_boxes_keep_room_for_the_number_beside_any_unit(cx: &mut TestAppContext
     crate::i18n::set_lang(Lang::En);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Issue #37: a press on a mode of the read cache sets it, «Отменить» takes it back, and the
+/// memory and the longest read are lit only while there is a cache.
+#[gpui_kit::test]
+fn the_read_cache_is_chosen_and_taken_back(cx: &mut TestAppContext) {
+    use bolttorrent_core::ReadMode;
+    let mode = |m: &AppModel| m.engine_now().map(|s| s.behaviour.read_mode);
+    let mut w = open(cx, Look::Tablo);
+    w.section(SettingsSection::Advanced);
+    assert_eq!(w.read(mode), Some(ReadMode::Off), "off until someone turns it on");
+    w.scroll_to("set-read-mode-2");
+    w.click_at("set-read-mode-2");
+    w.tick_until("the mode is saved", |w| w.read(mode) == Some(ReadMode::Ahead));
+    assert!(w.drawn("set-num-ReadCacheMib") && w.drawn("set-num-LongestReadKib"));
+    w.undo_until("off again", |w| w.read(mode) == Some(ReadMode::Off));
+}
+
+/// Issue #37: «Сначала самые редкие» under «Раздавать одновременно» is off until pressed, says
+/// what it waits for while no limit is set, and «Отменить» takes it back.
+#[gpui_kit::test]
+fn the_rarest_first_is_turned_on_and_taken_back(cx: &mut TestAppContext) {
+    let on = |m: &AppModel| m.engine_now().map(|s| s.share.rotation.enabled);
+    let mut w = open(cx, Look::Tablo);
+    w.section(SettingsSection::Connections);
+    assert_eq!(w.read(on), Some(false));
+    w.scroll_to("set-rotation");
+    w.click_at("set-rotation");
+    w.tick_until("it is saved", |w| w.read(on) == Some(true));
+    assert!(w.drawn("set-num-RotationInterval") && w.drawn("set-num-RotationMinActive"));
+    w.undo_until("off again", |w| w.read(on) == Some(false));
+}

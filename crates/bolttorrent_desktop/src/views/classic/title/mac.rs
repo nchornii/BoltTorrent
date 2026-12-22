@@ -34,8 +34,9 @@ use super::{Line, Menu, Now, item, lines};
 use crate::{
     api::{AfterDone, SpeedMode},
     app::{
-        AddTorrent, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRss, OpenSearch,
-        OpenSettings, ShowAir, ShowIntake, ShowStats, ToggleHero, ToggleMini, ToggleQuiet,
+        AddTorrent, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRemote,
+        OpenRss, OpenSearch, OpenSettings, ShowAir, ShowIntake, ShowStats, ToggleHero, ToggleMini,
+        ToggleQuiet,
     },
     i18n::{L, Lang, lang},
     keys,
@@ -115,11 +116,12 @@ macro_rules! for_the_main_window {
     ($do:ident) => {
         $do!(
             AddTorrent, AddFromClipboard, AddLinks, OpenCreate, SaveTorrentFile, OpenRss,
-            OpenSearch, OpenSearchPlugins, FindTorrent, StartSelected, PauseSelected, ForceStart,
+            OpenSearch, OpenSearchPlugins, OpenRemote, FindTorrent, StartSelected, PauseSelected,
+            ForceStart,
             RemoveSelected, ResumeAll, PauseAll, ToggleSession, QueueUpSelected,
             QueueDownSelected, QueueTop, QueueBottom, SelectAll, InvertSelection, Recheck,
             Reannounce, EditTorrents, SetLocation, UseFolder, SuperSeed, AddPeersTo, OpenFolder,
-            PlayTorrent, CopyName, CopyHash, CopyHashV2, CopyMagnet, CopyComment,
+            ReplaceTrackerAddress, PlayTorrent, CopyName, CopyHash, CopyHashV2, CopyMagnet, CopyComment,
             CopyContentPath, ShowBothNets, ShowIntake, ShowAir, TogglePane, ToggleSide,
             AirSettings,
             ToggleHero, ShowStats, ShowEvents, OpenLog, CycleTheme, LookTablo, LookClassic,

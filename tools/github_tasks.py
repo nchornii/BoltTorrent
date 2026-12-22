@@ -10,12 +10,17 @@ before; each step posts at most one note per task.
     py -3.12 -I -X utf8 tools/github_tasks.py take 12 --note-file n12.md      # start on #12: In progress, milestone
     py -3.12 -I -X utf8 tools/github_tasks.py take 5 --note-file pr5.md       # a pull request: also fetched into pr/5
     py -3.12 -I -X utf8 tools/github_tasks.py ready 12 --note-file r12.md     # done in the code: In review
+    py -3.12 -I -X utf8 tools/github_tasks.py label 12 --add "area: window"   # its labels: read from the form, plus yours
+    py -3.12 -I -X utf8 tools/github_tasks.py labels                          # GitHub's labels as LABELS below has them
     py -3.12 -I -X utf8 tools/github_tasks.py trailers                        # Fixes/Co-authored-by of the release commit
     py -3.12 -I -X utf8 tools/github_tasks.py released 2.5.0 --notes n.json   # after Publish: {"12": "…{url}…", "5": "…"}
 
 Statuses as BoltTorrent uses them: Backlog (nobody has started), In progress (someone works on it),
 In review (done in the code, waits for a release), Done (the release with it is out).
-`--note TEXT` instead of a file; `--quiet` marks without a note; `--dry-run` changes nothing and still checks notes.
+Labels say what kind of task it is, which part of the app and which system (LABELS). The workflow "Labels" runs `label` on
+every new issue and pull request, and `take` does it again for one that came without the form.
+`--note TEXT` instead of a file; `--quiet` (take, ready, released) marks without a note, which is the owner's rule since
+2026-12-22; `--dry-run` changes nothing and still checks notes.
 """
 import argparse
 import difflib
@@ -25,6 +30,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = "Piwqust/BoltTorrent"
 MAINTAINER = "Piwqust"
@@ -35,6 +41,73 @@ MIN_WORDS = 12          # a note says something about this task, not just "Thank
 ALIKE = 0.75            # a note this close to an earlier one is a template: write it again
 DRY = False
 SOURCE = "main"
+
+# Every label of the repository: its colour and what it means. `labels` gives them to GitHub.
+LABELS = {
+    # what kind of task: one each
+    "bug": ("d73a4a", "Something is broken or does not do what it says"),
+    "enhancement": ("a2eeef", "Something new, or something that could work better"),
+    "translation": ("0e8a16", "A text is wrong or cut off, or another language"),
+    "documentation": ("0075ca", "The README, the guides, the release pages"),
+    # which part of the app: one or two
+    "area: window": ("c5def5", "Lists, menus, dialogs and settings, in both looks"),
+    "area: downloads": ("c5def5", "Adding torrents, RSS, search, folders, files, categories"),
+    "area: checking": ("c5def5", "Checking files, starting up, saved progress"),
+    "area: network": ("c5def5", "Trackers, peers, speed, limits, VPN"),
+    "area: import": ("c5def5", "Bringing torrents over from another client"),
+    "area: web": ("c5def5", "The Web UI, the Web API, remote control, running as a server"),
+    "area: install": ("c5def5", "Installing, updating, the downloads on the release page"),
+    # which system, when it is about one
+    "windows": ("d4c5f9", "Seen on Windows, or for Windows only"),
+    "macos": ("d4c5f9", "Seen on macOS, or for macOS only"),
+    "linux": ("d4c5f9", "Seen on Linux, or for Linux only"),
+    "accessibility": ("d4c5f9", "Screen readers, keyboard, contrast, text size"),
+    # what it waits for, or why it is closed
+    "needs info": ("fbca04", "Waits for an answer from the person who opened it"),
+    "help wanted": ("008672", "Free to take: say in a comment that you start"),
+    "good first issue": ("7057ff", "Small, and a good way into the code"),
+    "duplicate": ("cfd3d7", "There is an issue or a pull request about it already"),
+    "wontfix": ("ffffff", "Not planned; the reason is in the comments"),
+    "invalid": ("ffffff", "Not about BoltTorrent"),
+}
+KINDS = ("bug", "enhancement", "translation", "documentation")
+RENAMED = {"question": "needs info"}    # an old label keeps its issues under the new name
+
+# What the forms in .github/ISSUE_TEMPLATE ask, and the label an answer means. An issue sent through the API has the
+# headings of the form but not its labels, so the headings tell the kind.
+HEADINGS = {"What happened": "bug", "What are you trying to do?": "enhancement",
+            "What it says now, and what it should say": "translation"}
+ANSWERS = {
+    "Which part of BoltTorrent": {
+        "The window (lists, menus, dialogs, settings)": "area: window",
+        "Adding torrents, RSS, search, folders, files, categories": "area: downloads",
+        "Checking files and starting up": "area: checking",
+        "Trackers, peers, speed, VPN": "area: network",
+        "Import from another client": "area: import",
+        "Web UI, Web API, remote control": "area: web",
+        "Installing and updating": "area: install"},
+    "System": {"Windows 11": "windows", "Windows 10": "windows",
+               "macOS on Apple silicon": "macos", "macOS on Intel": "macos"},
+    "Is it for one system only?": {"Windows": "windows", "macOS": "macos", "Linux": "linux"},
+}
+# Where a changed file belongs; the first line that matches counts. No label: files every change touches.
+FILES = [(re.compile(p), l) for p, l in [
+    (r"^CHANGELOG|^Cargo\.|(^|/)(tests|input_tests)/|tests?\.rs$|/demo", None),
+    (r"\.md$|^docs/", "documentation"),
+    (r"^tools/mac/AppIcon|/assets/brand/|^tools/(brand|icons)/", "area: window"),
+    (r"qb_import", "area: import"),
+    (r"^crates/bolttorrent_services/src/(webui|remote)|/server\.rs$|/headless\.rs$", "area: web"),
+    (r"^crates/bolttorrent_(setup|winint)/|/update/|^tools/(mac/|make-setup|update-test|release)|^\.github/workflows/release",
+     "area: install"),
+    (r"/(check_queue|checking|trust|load|read_only_check)\.rs$|/initializing", "area: checking"),
+    (r"/(adding|category|placing|relocate|moves|drop_files|qb_disk|rss\w*|search|watch|automation)(\.rs|/)|"
+     r"^crates/librqbit/src/storage/", "area: downloads"),
+    (r"^crates/(dht|dualstack_sockets|i2p_sam|librqbit_lsd|peer_binary_protocol|tracker_comms|upnp)/|^vendor/librqbit-utp/|"
+     r"/(adapter|netx|route|i2p|blocklist|tracker_server|speed_rules)\.rs$", "area: network"),
+    (r"^crates/bolttorrent(_desktop)?/", "area: window"),
+]]
+SYSTEM_FILES = {"macos": re.compile(r"^tools/mac/|/mac/|/mac(_\w+)?\.rs$"),
+                "windows": re.compile(r"^crates/bolttorrent_(setup|winint)/|/windows(_\w+)?\.rs$|\.ps1$")}
 
 
 def run(args, data=None, check=True):
@@ -169,6 +242,54 @@ def mark_taken(item):
         print(f"   assigned {MAINTAINER}, milestone '{MILESTONE}', 👀")
 
 
+def answers(body):
+    """The form's headings with what stands under each."""
+    parts = re.split(r"(?m)^### +(.+?)\s*$", (body or "").replace("\r\n", "\n"))
+    return {h.strip(): text.strip() for h, text in zip(parts[1::2], parts[2::2])}
+
+
+def labels_of_issue(item):
+    form = answers(item.get("body"))
+    found = [l for h in ANSWERS for option, l in ANSWERS[h].items() if option in form.get(h, "")]   # one answer or several
+    if not {l["name"] for l in item["labels"]} & set(KINDS):
+        found += [kind for h, kind in HEADINGS.items() if h in form or h.rstrip("?") + "?" in form][:1]
+    return set(found)
+
+
+def labels_of_pull(files):
+    """The parts of the app that hold a quarter of the changed lines or more; a system, when most lines are its own."""
+    lines, systems, total = {}, {}, 0
+    for f in files:
+        label = next((l for p, l in FILES if p.search(f["filename"])), None)
+        if not label:
+            continue
+        n = max(f["changes"], 1)        # a picture has no lines
+        total += n
+        lines[label] = lines.get(label, 0) + n
+        for system, p in SYSTEM_FILES.items():
+            if p.search(f["filename"]):
+                systems[system] = systems.get(system, 0) + n
+    found = {l for l, n in lines.items() if n * 4 >= total}
+    if found != {"documentation"}:      # a kind: only for a change that is nothing else
+        found.discard("documentation")
+    return found | {s for s, n in systems.items() if n * 2 > total}
+
+
+def add_labels(item, more=()):
+    """Adds what the form or the changed files say, and `more`. Takes nothing away."""
+    if "pull_request" in item:
+        found = labels_of_pull(api_list(f"repos/{REPO}/pulls/{item['number']}/files"))
+    else:
+        found = labels_of_issue(item)
+    if set(more) & set(KINDS):
+        found -= set(KINDS)             # the kind you chose, not the one the form suggests
+    new = sorted((found | set(more)) - {l["name"] for l in item["labels"]})
+    if new:
+        api(f"repos/{REPO}/issues/{item['number']}/labels", "POST", {"labels": new})
+    if not DRY:
+        print(f"   labels: {', '.join(new) or 'nothing to add'}")
+
+
 def check_account():
     login = api("user").get("login")
     if login != MAINTAINER:
@@ -192,6 +313,43 @@ def cmd_list(_):
               f"{','.join(l['name'] for l in i['labels']) or '-':<22} {','.join(mine) or '-':<24} {i['title'][:60]}")
 
 
+def cmd_label(a):
+    unknown = [l for l in a.add if l not in LABELS]
+    if unknown:
+        sys.exit(f"no such label: {', '.join(unknown)} (LABELS in tools/github_tasks.py has them all)")
+    item = api(f"repos/{REPO}/issues/{a.number}")
+    print(f"#{a.number} {item['title']}")
+    add_labels(item, a.add)
+
+
+def cmd_labels(_):
+    """LABELS to GitHub. First the forms: an answer they no longer offer would silently label nothing."""
+    forms = "\n".join(f.read_text(encoding="utf-8") for f in sorted((ROOT / ".github/ISSUE_TEMPLATE").glob("*.yml")))
+    options = {h: None for h in HEADINGS} | {h: a for h, a in ANSWERS.items()}
+    lost = [h for h in options if f"label: {h}\n" not in forms]
+    lost += [o for a in ANSWERS.values() for o in a if not re.search(rf'(- |"){re.escape(o)}("|\n)', forms)]
+    lost += [l for line in re.findall(r"(?m)^labels: \[(.*)\]$", forms) for l in re.findall(r'"([^"]+)"', line) if l not in LABELS]
+    if lost:
+        sys.exit("the forms and this script do not agree about: " + "; ".join(lost))
+    check_account()
+    there = {l["name"]: l for l in api_list(f"repos/{REPO}/labels")}
+    for old, new in RENAMED.items():
+        if old in there and new not in there:
+            print(f"{old} -> {new}")
+            api(f"repos/{REPO}/labels/{old}", "PATCH", {"new_name": new})
+            there[new] = there.pop(old)
+    for name, (color, text) in LABELS.items():
+        has = there.get(name)
+        if not has:
+            print(f"new: {name}")
+            api(f"repos/{REPO}/labels", "POST", {"name": name, "color": color, "description": text})
+        elif (has["color"].lower(), has["description"]) != (color, text):
+            print(f"changed: {name}")
+            api(f"repos/{REPO}/labels/{quote(name)}", "PATCH", {"color": color, "description": text})
+    extra = sorted(set(there) - set(LABELS))
+    print(f"{len(LABELS)} labels; only on GitHub, left alone: {', '.join(extra) or 'none'}")
+
+
 def cmd_take(a):
     check_account()
     item = api(f"repos/{REPO}/issues/{a.number}")
@@ -200,6 +358,7 @@ def cmd_take(a):
     print(f"#{a.number} {item['title']}")
     text = read_note(a)
     mark_taken(item)
+    add_labels(item)
     if "pull_request" in item:
         branch = f"pr/{a.number}"
         if DRY:
@@ -276,11 +435,14 @@ def cmd_released(a):
     left = [i["number"] for i in items if i not in shipped]
     notes = json.loads(Path(a.notes).read_text(encoding="utf-8")) if a.notes else {}
     missing = [i["number"] for i in shipped if not (notes.get(str(i["number"])) or "").strip()]
-    if missing:
+    if missing and not a.quiet:
         sys.exit(f"write a note for each of {', '.join(f'#{n}' for n in missing)} in --notes ({{\"N\": \"text\"}}; "
-                 "{url} becomes the release link)")
+                 "{url} becomes the release link), or pass --quiet to close them without one")
     texts = {}
     for i in shipped:
+        if i["number"] in missing:
+            texts[i["number"]] = ""
+            continue
         text = notes[str(i["number"])].replace("{url}", url).replace("{version}", a.version).strip()
         print(f"#{i['number']} {i['title'][:60]}")
         check_note(text, a.no_lint)
@@ -299,7 +461,8 @@ def cmd_released(a):
             if i["state"] == "open" or status_of(i) != "Done":
                 set_status(n, "Done")
             post(n, f"released-{a.version}", texts[n])
-    api(f"repos/{REPO}/milestones/{m}", "PATCH", {"title": a.version, "state": "closed"})
+    api(f"repos/{REPO}/milestones/{m}", "PATCH", {
+        "title": a.version, "state": "closed", "description": f"What BoltTorrent {a.version} brought: {url}"})
     print(f"milestone '{MILESTONE}' {'would become' if DRY else 'is now'} '{a.version}', closed")
     new = milestone()
     for n in left:
@@ -320,17 +483,25 @@ def main():
         s.add_argument("--quiet", action="store_true", help="mark the task without a note")
         s.add_argument("--no-lint", action="store_true", help="for a note written by hand, without the unslop lint")
         s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("label")
+    s.add_argument("number", type=int)
+    s.add_argument("--add", action="append", default=[], metavar="LABEL", help="a label you choose yourself; repeat for more")
+    s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("labels")
+    s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("trailers")
     s.add_argument("--source", default="main", help="the branch the release is made from")
     s = sub.add_parser("released")
     s.add_argument("version")
     s.add_argument("--notes", help='JSON {"12": "note for #12", ...} for every issue and pull request that shipped')
+    s.add_argument("--quiet", action="store_true", help="no note where --notes has none")
     s.add_argument("--no-lint", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     DRY = getattr(a, "dry_run", False)
     SOURCE = getattr(a, "source", "main")
-    {"list": cmd_list, "take": cmd_take, "ready": cmd_ready, "trailers": cmd_trailers, "released": cmd_released}[a.cmd](a)
+    {"list": cmd_list, "label": cmd_label, "labels": cmd_labels, "take": cmd_take, "ready": cmd_ready,
+     "trailers": cmd_trailers, "released": cmd_released}[a.cmd](a)
 
 
 if __name__ == "__main__":

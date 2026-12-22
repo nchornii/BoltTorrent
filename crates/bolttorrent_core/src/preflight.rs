@@ -2,7 +2,10 @@
 //! right sizes? This costs a few `stat` calls, no hashing, so the UI can show the answer
 //! while the user is still choosing.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, anyhow, bail};
 use crate::rq::{NameRules, torrent_from_bytes};
@@ -101,6 +104,21 @@ pub(crate) struct Metainfo {
     /// A name in the .torrent that Windows does not allow, the first one. `name` and `files`
     /// have it as it can be on disk (`names_on_disk`).
     pub unfit_name: Option<String>,
+    /// The endings of its unfinished files on disk (Intake): qBittorrent's as read, the
+    /// download's own (`Seed::endings`) once it is in the list.
+    pub endings: crate::disk::Endings,
+    /// Files of a torrent in the list deleted from the disk (issue #34, `disk::apply_deleted`),
+    /// by file index. Their path in `files` is the one of the small file with what is kept of
+    /// them, so whatever looks for, moves or removes the torrent's files does that with it.
+    pub deleted: BTreeMap<usize, DeletedFile>,
+}
+
+/// A file deleted from the disk, in `Metainfo::deleted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeletedFile {
+    /// Its own path in the torrent's folder: what it is called, and where it comes back to.
+    pub path: Vec<String>,
+    pub kept: crate::rq::KeptEnds,
 }
 
 impl Metainfo {
@@ -243,7 +261,14 @@ impl Metainfo {
             web_seed_urls,
             http_seed_urls,
             unfit_name,
+            deleted: BTreeMap::new(),
+            endings: Default::default(),
         })
+    }
+
+    /// The path of `file` as the user knows it: its own one, deleted from the disk or not.
+    pub fn own_path<'a>(&'a self, file: &'a PreviewFile) -> &'a [String] {
+        self.deleted.get(&file.index).map_or(&file.path, |d| &d.path)
     }
 
     /// For Air, which seeds files under the names the .torrent has: no file on Windows can have

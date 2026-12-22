@@ -18,6 +18,7 @@ pub enum Term {
     Slot,
     Requests,
     Slow,
+    Rotation,
     Ratio,
     Miles,
     SeedTime,
@@ -208,6 +209,21 @@ pub fn help(t: Term) -> Help {
                 "Качать одновременно — 3. Одна из трёх застряла на 1 КБ/с, и начинает качаться четвёртая.",
             )),
             None,
+        ),
+        Rotation => h(
+            L("Rarest downloads first", "Сначала самые редкие"),
+            L(
+                "BoltTorrent asks the trackers how many seeds each finished download has and how many peers want it. Those short of seeds go first. One that uploads nothing for half an hour makes room. Downloads without an answer take turns in a quarter of the places.",
+                "BoltTorrent спрашивает у трекеров, сколько сидов и желающих у каждой готовой загрузки. Первыми идут те, где сидов не хватает. Кто полчаса ничего не отдал, уступает место. Те, о ком трекеры молчат, по очереди занимают четверть мест.",
+            ),
+            Some(L(
+                "Seed at once: 5. Out of 300 finished downloads, the five that almost nobody else seeds are running.",
+                "Раздавать одновременно — 5. Из 300 готовых загрузок идут те пять, которые, кроме вас, почти никто не раздаёт.",
+            )),
+            Some(L(
+                "Turn it on if you keep more finished downloads than you seed at once.",
+                "Включите, если готовых загрузок у вас больше, чем раздаётся сразу.",
+            )),
         ),
         Seed => h(
             L("What a seed is", "Что такое сид"),
@@ -543,10 +559,10 @@ pub fn help(t: Term) -> Help {
             )),
         ),
         QbExt => h(
-            L("The .!qB ending", "Окончание .!qB"),
+            L("The ending of unfinished files", "Окончание недокачанных файлов"),
             L(
-                "An ending added to a file until it is complete, as qBittorrent does, so a player or an archiver doesn't open it by mistake.",
-                "Временное окончание недокачанного файла, как в qBittorrent: плеер или архиватор не откроет такой файл по ошибке.",
+                "A file has it until it is complete, so a player or an archiver doesn't open it by mistake. qBittorrent uses .!qB; you can type another one.",
+                "Файл носит его, пока не докачан: плеер или архиватор не откроет его по ошибке. В qBittorrent это .!qB, а здесь можно вписать своё.",
             ),
             None,
             None,
@@ -928,7 +944,7 @@ mod tests {
         let _g = crate::i18n::TEST_LOCK.lock();
         use Term::*;
         let all = [
-            Peer, Seed, Piece, Availability, Slot, Requests, Slow, Ratio, Miles, SeedTime, SuperSeed, Tracker, Tiers, Announce,
+            Peer, Seed, Piece, Availability, Slot, Requests, Slow, Rotation, Ratio, Miles, SeedTime, SuperSeed, Tracker, Tiers, Announce,
             AnnounceAddr, Dht, Pex, DhtNodes, Lsd, Utp, LanPeers, Overhead, Port, Upnp,
             Encryption, Adapter, Networks, Reach, Anonymous, Proxy, SystemProxy, Blocklist, Cidr,
             Prealloc, QbExt, Watch, Torznab, Jackett, ApiKey, Plugins, RssRules, Repack, EpisodeFilter,

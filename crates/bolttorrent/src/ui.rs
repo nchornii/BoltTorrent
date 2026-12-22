@@ -370,7 +370,7 @@ impl Group {
             Group::Checking => "Checking files",
             Group::Seeding => "Seeding",
             Group::Waiting => "Waiting",
-            Group::Paused => "Paused",
+            Group::Paused => "Stopped",
         }
     }
 }
@@ -411,6 +411,19 @@ fn tracker_refuses(error: &str) -> bool {
     .any(|w| e.contains(w))
 }
 
+/// Why a torrent stands, in the words of the main window's list (issue #39).
+fn stop_word(t: &TorrentRow) -> &'static str {
+    use bolttorrent_core::PauseReason as P;
+    match t.pause_reason {
+        Some(P::Ratio) => "Limit reached",
+        Some(P::DiskGuard) => "Low disk space",
+        Some(P::Session) => "Session paused",
+        _ if t.found_part.is_some() => "Not all files",
+        _ if t.paused_with_all => "All paused",
+        _ => "Paused",
+    }
+}
+
 struct Status {
     glyph: char,
     color: Hsla,
@@ -427,7 +440,6 @@ fn status_of(f: &Fluent, t: &TorrentRow) -> Status {
         SeedState::Seeding => (glyph::UPLOAD, f.success, "Seeding".to_owned()),
         SeedState::Downloading => (glyph::CLOCK, f.attention, "Downloading".to_owned()),
         SeedState::Queued => (glyph::CLOCK, f.caution, "Queued".to_owned()),
-        SeedState::Done => (glyph::PAUSE, f.neutral, "Complete".to_owned()),
         SeedState::Checking { fraction } => (
             glyph::REFRESH,
             f.attention,
@@ -440,7 +452,9 @@ fn status_of(f: &Fluent, t: &TorrentRow) -> Status {
             format!("Moving files · {}", fmt::percent(*fraction)),
         ),
         SeedState::Error => (glyph::ERROR, f.critical, "Seeding error".to_owned()),
-        SeedState::Paused => (glyph::PAUSE, f.neutral, "Paused".to_owned()),
+        SeedState::Paused | SeedState::Done => {
+            (glyph::PAUSE, f.neutral, stop_word(t).to_owned())
+        }
         SeedState::WaitingAdapter => (glyph::CLOCK, f.caution, "Waiting for adapter".to_owned()),
         SeedState::WaitingNetwork => (glyph::CLOCK, f.caution, "Waiting for Intake".to_owned()),
         SeedState::LoadWaiting => (glyph::CLOCK, f.neutral, "Waiting to load".to_owned()),
@@ -491,17 +505,28 @@ fn row_line(t: &TorrentRow) -> String {
             format!("Moving to another folder · {}", fmt::bytes(t.selected_bytes))
         }
         SeedState::Error => t.error.clone().unwrap_or_else(|| "Error".to_owned()),
-        SeedState::Paused => format!("Paused · {}", uploaded_text(t)),
+        SeedState::Paused | SeedState::Done => {
+            format!("{} · {}", stop_word(t), uploaded_text(t))
+        }
         SeedState::WaitingAdapter => format!("Waiting for adapter · {}", uploaded_text(t)),
         SeedState::WaitingNetwork => "Waiting for the Intake session".to_owned(),
         SeedState::LoadWaiting => "Waiting to load · the list loads in steps".to_owned(),
-        SeedState::Downloading => format!(
-            "{} of {}",
-            fmt::bytes(t.progress_bytes),
-            fmt::bytes(t.selected_bytes)
-        ),
+        SeedState::Downloading => {
+            let here = format!(
+                "{} of {}",
+                fmt::bytes(t.progress_bytes),
+                fmt::bytes(t.selected_bytes)
+            );
+            // Issue #32: its files on the disk are not checked yet.
+            match t.rest {
+                Some(rest) => match rest.fraction {
+                    Some(f) => format!("{here} · checking files, {}", fmt::percent(f)),
+                    None => format!("{here} · {} waiting for check", fmt::bytes(rest.bytes)),
+                },
+                None => here,
+            }
+        }
         SeedState::Queued => "Queued".to_owned(),
-        SeedState::Done => format!("Ratio limit reached · {}", uploaded_text(t)),
     }
 }
 

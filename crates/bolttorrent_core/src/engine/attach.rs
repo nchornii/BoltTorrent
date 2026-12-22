@@ -94,6 +94,10 @@ fn look_at(
             saved_bitfield: false,
         });
     }
+    if !meta.deleted.is_empty() {
+        // A move made the folder anew, without the attribute.
+        crate::disk::hide_kept_folder(&seed.folder);
+    }
     let home = look.files(&seed.folder, &meta)?;
     let apart = match &seed.split {
         Some(split) => look.files(&split.folder, &paths::only_files(&meta, &split.files))?,

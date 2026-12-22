@@ -772,10 +772,12 @@ impl RssView {
             }),
             self.menus.open == Some("rr-layout"),
         );
+        // The layout goes under the tags where their box would have no room (a Mac's small window).
         ed = ed.child(
             div()
                 .flex()
-                .gap(px(12.))
+                .flex_wrap()
+                .gap_x(px(12.))
                 .child(
                     ed_field(
                         L("Tags", "Метки"),
@@ -783,7 +785,7 @@ impl RssView {
                         p,
                     )
                     .flex_1()
-                    .min_w_0(),
+                    .min_w(px(160.)),
                 )
                 .child(ed_field(
                     L("Content layout", "Раскладка файлов"),

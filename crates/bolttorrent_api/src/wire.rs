@@ -23,10 +23,13 @@ macro_rules! calls {
             preview(source[Source], air_folder[Option<String>], kind[Kind]) -> [Preview];
             add(req[AddRequest]) -> [String];
             set_paused(hashes[Vec<String>], paused[bool]) -> [Batch];
+            seed_past_limits(hashes[Vec<String>]) -> [Batch];
             pause_all(kind[Option<Kind>], paused[bool]) -> [Batch];
             recheck(hash[&str]) -> [()];
             recheck_many(hashes[Vec<String>]) -> [Batch];
             check_first(hashes[Vec<String>]) -> [()];
+            completion_report(hashes[Vec<String>]) -> [Vec<CompleteReport>];
+            mark_complete(hashes[Vec<String>]) -> [Batch];
             remove_many(hashes[Vec<String>], delete_files[bool]) -> [Batch];
             set_files(hash[&str], files[Vec<u32>]) -> [()];
             move_in_queue(hash[&str], pos[u32]) -> [()];
@@ -48,14 +51,20 @@ macro_rules! calls {
             set_app_settings(s[AppSettings]) -> [()];
             edit_app_settings(base[AppSettings], next[AppSettings]) -> [()];
             free_space(path[&str]) -> [Option<u64>];
+            already_there(folder[String], files[Vec<(u32, Vec<String>)>], ending[String]) -> [Vec<(u32, u64)>];
             cancel_after_done() -> [()];
             set_torrent_limits(hash[&str], up_kib[Option<u32>], down_kib[Option<u32>], peer_limit[Option<u32>]) -> [()];
             set_file_priority(hash[&str], indices[Vec<u32>], priority[Priority]) -> [()];
+            file_deletion(hash[&str], indices[Vec<u32>]) -> [FileDeletion];
+            delete_files(hash[&str], indices[Vec<u32>]) -> [DeletedFiles];
             trackers(hash[&str]) -> [Vec<TrackerRow>];
             add_trackers(hash[&str], urls[Vec<String>]) -> [()];
             remove_tracker(hash[&str], id[u64]) -> [RemovedTracker];
             restore_tracker(hash[&str], tracker[RemovedTracker]) -> [()];
+            replace_trackers(hashes[Vec<String>], from[String], to[String]) -> [TrackerReplace];
             reannounce(hash[&str]) -> [()];
+            search_dht(hash[&str]) -> [DhtSearch];
+            torrent_log(hash[&str], peer[Option<String>], after[Option<u64>]) -> [Vec<JournalLine>];
             move_storage(hash[&str], folder[String]) -> [()];
             look_at_folder(hash[&str], folder[String]) -> [FolderLook];
             use_folder(hash[&str], folder[String]) -> [FoundFiles];
@@ -79,6 +88,9 @@ macro_rules! calls {
             unban_peer(ip[&str]) -> [()];
             qb_look() -> [QbLook];
             qb_import(stopped[bool]) -> [QbImported];
+            backup_export(to[PathBuf], parts[BackupParts], secrets[bool]) -> [BackupMade];
+            backup_look(file[PathBuf], folders[Vec<(String, PathBuf)>]) -> [BackupLook];
+            backup_import(file[PathBuf], fingerprint[String], take[BackupTake]) -> [BackupDone];
             rss_feeds() -> [Vec<RssFeed>];
             rss_add_feed(url[String], name[Option<String>]) -> [String];
             rss_remove_feed(id[&str]) -> [()];
@@ -104,6 +116,7 @@ macro_rules! calls {
             set_first_last_pieces(hash[&str], on[bool]) -> [()];
             rename_path(hash[&str], from[Vec<String>], new_name[String]) -> [()];
             set_disk_options(preallocate[bool], incomplete_folder[Option<String>], incomplete_ext[bool], move_completed_files[bool]) -> [()];
+            set_incomplete_suffix(suffix[String]) -> [()];
             set_share_settings(share[ShareSettings]) -> [()];
             would_remove(limits[ShareTry]) -> [Vec<(String, bool)>];
             keep_at_limit(hashes[Vec<String>]) -> [()];
@@ -256,6 +269,8 @@ pub struct News {
     pub events: Vec<BackendEvent>,
     /// The app's settings were changed by somebody else.
     pub settings_changed: bool,
+    /// The settings of a file were brought in: `window.json` changed too.
+    pub settings_imported: bool,
     pub snapshot: Option<SnapshotStep>,
     pub now: Now,
 }

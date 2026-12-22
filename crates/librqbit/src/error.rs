@@ -30,6 +30,9 @@ pub enum Error {
     WrongInfoHash,
     #[error("connecting to ourselves")]
     ConnectingToOurselves,
+    /// BoltTorrent: a piece this peer sent the whole of failed its check, or it had a part in it.
+    #[error("the peer sent bad data")]
+    BadData,
 
     #[error("error writing handshake: {0:#}")]
     WriteHandshake(#[source] std::io::Error),

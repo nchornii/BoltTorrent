@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag like v2.1.0: the tests run, the exes are built and packed (installer and portable zip),
-# a Mac builds the disk image with BoltTorrent.app (Apple silicon and Intel in one), the update file for the app's own updates is signed, and everything is attached to a DRAFT release.
+# a Mac builds separate disk images for Apple silicon and Intel, the update file for the app's own
+# updates is signed, and everything is attached to a DRAFT release.
 # Nobody gets anything until a maintainer opens the draft and presses Publish: from then on BoltTorrent
 # finds the version by itself (it reads releases/latest/download/bolttorrent-update.json).
 #
@@ -163,13 +164,51 @@ jobs:
 
       # Signed ad hoc: there is no Apple Developer ID behind it, so nothing secret is needed here and
       # macOS asks before the first start (the release page says what to press).
-      - name: BoltTorrent.app and the disk image
+      - name: Build disk images for Apple silicon and Intel
         run: |
-          tools/mac/build.sh --universal --dmg --sign -
           mkdir out
-          # One name for every version, like bolttorrent-setup.exe: the README's button links
-          # releases/latest/download/bolttorrent-macos-universal.dmg.
-          mv dist/mac/bolttorrent-*-macos-universal.dmg out/bolttorrent-macos-universal.dmg
+          for arch in arm64 x86_64; do
+            tools/mac/build.sh --arch "$arch" --dmg --sign - --out "dist/mac/$arch"
+            # Keep the README's releases/latest/download links stable across versions.
+            mv "dist/mac/$arch"/bolttorrent-*-macos-"$arch".dmg "out/bolttorrent-macos-$arch.dmg"
+          done
+          # Both programs are built now, so the app for both processors is only lipo away. Releases up
+          # to 2.5 offered nothing else, and links to releases/latest/download/bolttorrent-macos-universal.dmg
+          # are out there: they keep working.
+          tools/mac/build.sh --universal --no-build --dmg --sign - --out dist/mac/universal
+          mv dist/mac/universal/bolttorrent-*-macos-universal.dmg out/bolttorrent-macos-universal.dmg
+
+      # Exercise each signed package before publishing it (#18). Some hosted VMs lack Metal: on those,
+      # still check dyld and the entry point, and report the missing UI test. The Intel image runs under
+      # Rosetta; where Rosetta cannot be installed its start is skipped with a warning.
+      - name: Start the app in each disk image
+        timeout-minutes: 15
+        run: |
+          options=()
+          metal=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "absent" : "available")')
+          if [[ "$metal" == absent ]]; then
+            echo "::warning::No Metal device. Testing the signed executable up to main only."
+            options+=(--entry-only)
+          fi
+          images=(arm64)
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            images+=(x86_64)
+          else
+            echo "::warning::No Rosetta. The Intel disk image is built and its architecture checked, but not started."
+          fi
+          for arch in "${images[@]}"; do
+            bash tools/mac/launch-check.sh --dmg "out/bolttorrent-macos-$arch.dmg" --arch "$arch" --timeout 120 \
+              --out "launch-check/$arch" "${options[@]}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mac-launch-check
+          path: launch-check
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -278,13 +317,15 @@ jobs:
           name: next
           path: next
 
-      - name: Add the disk image to the checksums
+      - name: Add the disk images to the checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $dmg = Get-Item "out\bolttorrent-macos-universal.dmg"
-          "{0}  {1}" -f (Get-FileHash $dmg -Algorithm SHA256).Hash.ToLower(), $dmg.Name |
-            Add-Content -Encoding ascii out\SHA256SUMS.txt
+          foreach ($arch in "arm64", "x86_64", "universal") {
+            $dmg = Get-Item "out\bolttorrent-macos-$arch.dmg"
+            "{0}  {1}" -f (Get-FileHash $dmg -Algorithm SHA256).Hash.ToLower(), $dmg.Name |
+              Add-Content -Encoding ascii out\SHA256SUMS.txt
+          }
           Get-Content out\SHA256SUMS.txt
 
       # `gh attestation verify bolttorrent-setup.exe --repo <this repository>` shows that the file was
@@ -296,6 +337,8 @@ jobs:
           subject-path: |
             out/bolttorrent-setup.exe
             out/bolttorrent-${{ env.VERSION }}-windows-x64.zip
+            out/bolttorrent-macos-arm64.dmg
+            out/bolttorrent-macos-x86_64.dmg
             out/bolttorrent-macos-universal.dmg
 
       - name: Draft the release

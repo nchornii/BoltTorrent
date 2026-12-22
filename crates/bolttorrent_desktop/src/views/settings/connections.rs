@@ -1,6 +1,7 @@
 //! «Соединения» (Connections): peers and upload slots, Intake's download queue, how finished
 //! Intake downloads seed, and what the peer list shows. Its rows are in `limits.rs`
-//! (`slot_rows`, `queue_extras`, `share_rows`) and `peerlist.rs`; the page is built here.
+//! (`slot_rows`, `queue_extras`, `share_rows`), `rotation.rs` and `peerlist.rs`; the page is
+//! built here.
 
 use gpui_kit::{
     Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
@@ -159,6 +160,7 @@ impl SettingsView {
             .row(ratio)
             .row(seed_time)
             .row(seeds)
+            .rows(self.rotation_rows(s, p, window, cx))
             .rows(self.share_rows(s, p, window, cx));
 
         let peer_list = ui::Group::new(L("Peer list", "Список пиров"))

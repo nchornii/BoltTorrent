@@ -28,12 +28,13 @@ use crate::{
     miles::{self, Place, Rank, left_to, mile},
     model::{DetailsTab, UiEvent},
     present::copies,
+    stops::Stop,
     theme::{self, Palette, glyph},
     views::explain::{Explain, Term},
     views::tablo::{
         anim,
         figure::{figure, split_sign, with_unit},
-        meters,
+        figures_width, meters,
     },
 };
 
@@ -100,23 +101,12 @@ fn status(t: &Torrent, place: Option<u32>, p: &Palette) -> (Hsla, bool, String, 
         return (p.text_3, false, word.into(), rest.into());
     }
     match t.state {
-        // Its share is the big figure right under the line.
-        StateName::Paused => (
-            p.text_3,
-            false,
-            L("Paused", "На паузе").into(),
-            if air || t.finished {
-                L("not announced to the trackers", "трекерам не сообщает").into()
-            } else {
-                String::new()
-            },
-        ),
-        StateName::Done => (
-            p.text_3,
-            false,
-            L("Done", "Готово").into(),
-            L("seeded to its limit", "роздано до предела").into(),
-        ),
+        // The cause and what goes with it (issue #39). Its share is the big figure right under
+        // the line.
+        StateName::Paused | StateName::Done => {
+            let stop = Stop::of(t).unwrap_or(Stop::ByHand);
+            (p.text_3, false, stop.word().into(), stop.aside(t))
+        }
         // Issue #9: the file it reads now and how far into it (the big figure is the percent).
         StateName::Checking => match crate::present::check_now(t) {
             Some((word, what)) => (p.text_2, false, word.into(), what),
@@ -162,6 +152,11 @@ fn status(t: &Torrent, place: Option<u32>, p: &Palette) -> (Hsla, bool, String, 
         ),
         StateName::Downloading => {
             let mut rest = format!("↓ {}", speed(t.down_bps));
+            // Issue #32: its files on the disk are not checked yet. Before the time left, which a
+            // narrow panel cuts.
+            if let Some(unread) = crate::present::rest_words(t) {
+                rest += &format!(" · {unread}");
+            }
             if let Some(eta) = t.eta_secs.filter(|_| t.down_bps > 0) {
                 rest += &l2(
                     format!(" · {} left", crate::format::eta(eta)),
@@ -262,6 +257,12 @@ fn row(label: &str, value: impl IntoElement, p: &Palette) -> Div {
 }
 
 /// [`row`] with a «?» after its label.
+/// The width of the labels' column, in the user's text size: «Доступность» with its «?» at 125 %
+/// lay over its value.
+fn label_w() -> f32 {
+    (LABEL_W * text_scale()).round()
+}
+
 fn row_with(
     label: &str,
     help: Option<Explain>,
@@ -280,7 +281,7 @@ fn row_with(
         .line_height(theme::fs(17.))
         .child(
             div()
-                .w(px(LABEL_W))
+                .w(px(label_w()))
                 .flex_shrink_0()
                 .flex()
                 .items_start()
@@ -306,7 +307,7 @@ fn val(main: String, tail: Option<String>, p: &Palette) -> Div {
         .flex_wrap()
         .gap_x(px(4.))
         .child(main)
-        .when_some(tail, |d, t| d.child(div().text_color(p.text_3).child(t)))
+        .when_some(tail, |d, t| d.child(div().max_w_full().text_color(p.text_3).child(t)))
 }
 
 /// A 28 px icon button with an icon of the set.
@@ -538,6 +539,10 @@ impl DetailsView {
     pub(super) fn turn_to(&mut self, tab: DetailsTab, cx: &mut Context<Self>) {
         if self.panel {
             self.panel_to(tab, cx);
+        } else if self.docked {
+            // Classic's pane and the details' own window show the model's tab.
+            let tab = crate::model::PaneTab::of(tab);
+            self.model.update(cx, |m, cx| m.set_pane_tab(tab, cx));
         } else {
             self.set_tab(tab, cx);
         }
@@ -589,7 +594,7 @@ impl DetailsView {
 
         let body = match self.tab {
             DetailsTab::Overview => self.panel_overview(&t, &p, window, cx),
-            DetailsTab::Journal => self.render_journal(&t, &p, cx),
+            DetailsTab::Journal => self.render_log(&t, &p, window, cx),
             DetailsTab::Files => self.render_files(&t, window, &p, cx),
             DetailsTab::Peers => self.panel_peers(&t, window, &p, cx),
             DetailsTab::Trackers => self.render_trackers(&t, window, &p, cx),
@@ -599,6 +604,7 @@ impl DetailsView {
         let files_apply = (self.tab == DetailsTab::Files)
             .then(|| self.render_files_apply(&t, &p, cx))
             .flatten();
+        let head = self.log_head(&p, window, cx);
         let turn = window.use_keyed_state("panel-tab-turn", cx, |_, _| {
             (t.info_hash.clone(), self.tab, 0usize, false)
         });
@@ -684,6 +690,7 @@ impl DetailsView {
                     cx.notify();
                 } else if !this.close_peer_menu(cx)
                     && !this.close_comment_menu(cx)
+                    && !this.close_file_menu(cx)
                     && !this.esc_in_field(window, cx)
                 {
                     cx.propagate();
@@ -691,6 +698,7 @@ impl DetailsView {
             }))
             .child(self.panel_top(&t, &p, window, cx))
             .child(self.panel_tabs(&t, &tabs, files_n, window, &p, cx))
+            .children(head)
             .child(
                 div()
                     .relative()
@@ -709,7 +717,8 @@ impl DetailsView {
                             .pb(px(22.))
                             .child(body),
                     )
-                    .children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2)),
+                    .children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2))
+                    .children(self.log_newest(&p, cx)),
             )
             .children(files_apply)
             .child(self.panel_foot(&t, &p, window, cx))
@@ -756,7 +765,7 @@ impl DetailsView {
             let size = theme::fs(12.5);
             let one_line = STATUS_DOT + 2. * STATUS_GAP
                 + text_width(window, &word, size, FontWeight::SEMIBOLD)
-                + text_width(window, &format!("· {rest}"), size, FontWeight::NORMAL);
+                + figures_width(window, &format!("· {rest}"), size, FontWeight::NORMAL);
             let split = !rest.is_empty() && one_line > room;
             if split {
                 self.status_split = Some(key);
@@ -768,7 +777,7 @@ impl DetailsView {
         // files are checked or moved. A dash for a share that waits for a check: the one it had
         // would read as found, 0 % as lost.
         let unknown = crate::present::share_unknown(t);
-        let checking = t.state.on_files() && !unknown;
+        let checking = t.share_is_of_files() && !unknown;
         let share_view = checking || (!air && !t.finished);
         let (digits, unit) = if share_view && unknown {
             ("—".to_owned(), String::new())
@@ -824,13 +833,13 @@ impl DetailsView {
         ];
         // The figures beside the big one go from the right when the column has no room for
         // them (125 % text in a 300 px column ran them together): the peers first, then the size.
-        let fig_w = text_width(window, &digits, theme::fs(BIG), FontWeight::SEMIBOLD)
+        let fig_w = figures_width(window, &digits, theme::fs(BIG), FontWeight::SEMIBOLD)
             + 4.
             + text_width(window, &unit, theme::fs(UNIT), FontWeight::MEDIUM);
         let mut used = fig_w + 6.;
         let mut keep = 0;
         for (v, label) in &facts {
-            let w = text_width(window, v, theme::fs(14.), FontWeight::SEMIBOLD).max(text_width(
+            let w = figures_width(window, v, theme::fs(14.), FontWeight::SEMIBOLD).max(figures_width(
                 window,
                 label,
                 theme::fs(11.5),
@@ -931,14 +940,16 @@ impl DetailsView {
                             .whitespace_nowrap()
                             .child(word),
                     );
+                // On a line of its own it may take two: words, not only figures, stand here.
                 let rest_el = (!rest.is_empty()).then(|| {
                     div()
                         .debug_selector(|| "panel-status-rest".to_owned())
                         .min_w_0()
-                        .truncate()
+                        .map(|d| if split { d.line_clamp(2).text_ellipsis() } else { d.truncate() })
                         .font_features(theme::tnum())
                         .child(rest.clone())
                 });
+                let tip = crate::stops::hint(t).unwrap_or_else(|| rest.clone());
                 div()
                     .id("panel-status")
                     .flex()
@@ -966,7 +977,7 @@ impl DetailsView {
                             }))
                         }
                     })
-                    .tooltip(ui::tip(rest.clone()))
+                    .when(!tip.is_empty(), |d| d.tooltip(ui::tip(tip)))
             })
             .child(
                 div()
@@ -1013,7 +1024,7 @@ impl DetailsView {
         let compact_names: Vec<f32> = tabs
             .iter()
             .map(|k| {
-                text_width(
+                figures_width(
                     window,
                     super::panel_tab_name(*k),
                     compact_size,
@@ -1024,7 +1035,7 @@ impl DetailsView {
         let mark_w = |k: DetailsTab, window: &mut Window| -> f32 {
             mark(k)
                 .0
-                .map(|s| 5. + text_width(window, &s, mark_size, FontWeight::NORMAL))
+                .map(|s| 5. + figures_width(window, &s, mark_size, FontWeight::NORMAL))
                 .unwrap_or(0.)
         };
         let marks: Vec<f32> = tabs.iter().map(|k| mark_w(*k, window)).collect();
@@ -1226,12 +1237,18 @@ impl DetailsView {
             });
         }
 
-        let label = match act {
+        let whole = match act {
             MainAct::Pause => L("Pause", "Пауза"),
             MainAct::Resume => L("Resume", "Продолжить"),
             MainAct::OpenFolder => L("Open folder", "Открыть папку"),
             MainAct::Mend => Self::mend_label(t),
             MainAct::Rest => crate::views::dialogs::use_folder::rest_label(),
+        };
+        // The same in fewer words, for a column too narrow for all of them.
+        let short = match act {
+            MainAct::Mend => super::mend_short(t),
+            MainAct::Rest => crate::views::dialogs::use_folder::short_rest_label(),
+            _ => whole,
         };
         // Its sign, gap and padding beside the words; 46 px a round button.
         let face = if matches!(act, MainAct::Pause | MainAct::Resume) {
@@ -1239,8 +1256,10 @@ impl DetailsView {
         } else {
             16. + 7. + 24.
         };
-        let words = text_width(window, label, theme::fs(13.), FontWeight::BOLD) + face;
         let room = self.room.unwrap_or(f32::MAX);
+        let wide = |s: &str| text_width(window, s, theme::fs(13.), FontWeight::BOLD) + face;
+        let label = if wide(whole) + 4. > room - 46. { short } else { whole };
+        let words = wide(label);
         while !rounds.is_empty() && words > room - 46. * (rounds.len() + 1) as f32 {
             rounds.pop();
         }
@@ -1253,10 +1272,11 @@ impl DetailsView {
         let tail = (act == MainAct::Pause && now.0 > 0)
             .then(|| format!("{} {}", now.1, speed(now.0)))
             .filter(|s| {
-                let w = text_width(window, s, theme::fs(12.), FontWeight::MEDIUM) + 12.;
+                let w = figures_width(window, s, theme::fs(12.), FontWeight::MEDIUM) + 12.;
                 words + w <= room - 46. * (rounds.len() + 1) as f32
             });
-        let wide = main_button(format!("panel-pause-{h}"), act, label, tail, p);
+        let wide = main_button(format!("panel-pause-{h}"), act, label, tail, p)
+            .when(label != whole, |d| d.tooltip(ui::tip(whole)));
         let wide = match act {
             MainAct::Mend => {
                 let t2 = t.clone();
@@ -1334,6 +1354,11 @@ impl DetailsView {
 
     // ---- Peers -------------------------------------------------------------------------------
 
+    /// The column at its narrowest (a window near its smallest size).
+    pub(super) fn tight(&self) -> bool {
+        self.room.is_some_and(|r| r < 270. * text_scale())
+    }
+
     /// The peers in the column's width: who (the client, the address under it), how much it
     /// has, the speed both ways, and a ban.
     fn panel_peers(
@@ -1356,6 +1381,9 @@ impl DetailsView {
         let k = p.k;
         // A narrow column: the share is a number without its bar, so the peer keeps its room.
         let narrow = self.room.is_some_and(|r| r < 330. * text_scale());
+        // Narrower still, the address has the row's second line to itself and the bin's column
+        // goes (a right click bans too): "46…" said nothing of who it is.
+        let tight = self.tight();
         let head = div()
             .flex()
             .items_center()
@@ -1369,7 +1397,9 @@ impl DetailsView {
                     .truncate()
                     .text_color(p.text_3)
                     .font_features(theme::tnum())
-                    .child(if narrow {
+                    .child(if tight {
+                        l2(format!("{live} of {known}"), format!("{live} из {known}"))
+                    } else if narrow {
                         l2(
                             format!("{live} of {known} connected"),
                             format!("на связи {live} из {known}"),
@@ -1460,7 +1490,7 @@ impl DetailsView {
                     },
                     Some(76.),
                 ))
-                .child(div().w(px(24.)).flex_shrink_0()),
+                .when(!tight, |d| d.child(div().w(px(24.)).flex_shrink_0())),
         );
         let rows = self.peer_list(&shown, 46., window, cx, |i, x, cx| {
             let live = x.state == "live";
@@ -1525,10 +1555,11 @@ impl DetailsView {
             // the contribution and the files are in the address's tooltip.
             let who = match &x.client {
                 Some(c) => div().truncate().text_color(p.text).child(c.clone()),
-                None => div()
-                    .truncate()
-                    .text_color(p.text_3)
-                    .child(L("client didn't say", "клиент не назвался")),
+                None => div().truncate().text_color(p.text_3).child(if tight {
+                    L("no name", "без имени")
+                } else {
+                    L("client didn't say", "клиент не назвался")
+                }),
             };
             let has = x.progress.unwrap_or(0.).clamp(0., 1.);
             let (now, total) = if intake {
@@ -1539,123 +1570,137 @@ impl DetailsView {
             let addr = x.addr.clone();
             let (ban_hover, ban_fg) = (p.raise_2, p.red);
             let menu_peer = x.clone();
+            let total = div()
+                .flex_shrink_0()
+                .text_size(theme::fs(11.))
+                .text_color(p.text_3)
+                .child(if total > 0 { bytes(total) } else { String::new() });
+            let (beside, under) = if tight {
+                let line = div().flex().items_center().gap(px(8.)).font_features(theme::tnum());
+                (None, Some(line.child(second.flex_1()).child(total)))
+            } else {
+                (Some((second, total)), None)
+            };
+            let (second, total) = beside.unzip();
+            let ban = (!tight).then(|| {
                 div()
-                    .id(SharedString::from(format!("panel-peer-{i}")))
-                    .debug_selector(move || format!("panel-peer-{i}"))
-                    .group(SharedString::from(format!("panel-peer-{i}")))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.open_peer_menu(ev.position, &menu_peer, cx)
-                        }),
-                    )
+                    .id(SharedString::from(format!("panel-ban-{i}")))
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .rounded(theme::r(6.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .py(px(6.))
-                    .border_b_1()
-                    .border_color(p.line)
-                    .text_size(theme::fs(12.5))
-                    .line_height(theme::fs(16.))
-                    .when(!live, |d| d.opacity(0.6))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(who)
-                            .child(second),
-                    )
-                    .child(
-                        div()
-                            .w(px(has_w))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(5.))
-                            .text_size(theme::fs(11.5))
-                            .font_features(theme::tnum())
-                            .text_color(p.text_2)
-                            .when(!narrow, |d| {
-                                d.child(
-                                    meters::meter(has, 4., p.text, p.piece_miss)
-                                        .w(px(24.))
-                                        .flex_shrink_0(),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .flex()
-                                    .justify_end()
-                                    .child(percent(f64::from(has))),
+                    .justify_center()
+                    .text_color(p.text_3)
+                    .opacity(0.)
+                    // An I2P peer has no IP address to ban: the place stays empty.
+                    .when(!addr.ends_with(".b32.i2p"), |d| d
+                    .group_hover(SharedString::from(format!("panel-peer-{i}")), |s| {
+                        s.opacity(1.)
+                    })
+                    .hover(move |s| s.bg(ban_hover).text_color(ban_fg))
+                    .cursor_pointer()
+                    .child(theme::icon_inherit(glyph::BAN_PEER, 12.))
+                    .tooltip(ui::tip(l2(
+                        format!("Ban {addr}"),
+                        format!("Заблокировать {addr}"),
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let a = addr.clone();
+                        let ok = l2(
+                            format!("Banned {a}. Unban it in Settings → Privacy."),
+                            format!(
+                                "{a} заблокирован. Снять блокировку — в настройках, «Приватность»."
                             ),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .font_features(theme::tnum())
-                            .child(if now > 0 {
-                                speed(now)
-                            } else {
-                                "—".to_owned()
-                            })
-                            .child(
-                                div()
-                                    .text_size(theme::fs(11.))
-                                    .text_color(p.text_3)
-                                    .child(if total > 0 { bytes(total) } else { String::new() }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("panel-ban-{i}")))
-                            .w(px(24.))
-                            .h(px(24.))
-                            .flex_shrink_0()
-                            .rounded(theme::r(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(p.text_3)
-                            .opacity(0.)
-                            // An I2P peer has no IP address to ban: the place stays empty.
-                            .when(!addr.ends_with(".b32.i2p"), |d| d
-                            .group_hover(SharedString::from(format!("panel-peer-{i}")), |s| {
-                                s.opacity(1.)
-                            })
-                            .hover(move |s| s.bg(ban_hover).text_color(ban_fg))
-                            .cursor_pointer()
-                            .child(theme::icon_inherit(glyph::BAN_PEER, 12.))
-                            .tooltip(ui::tip(l2(
-                                format!("Ban {addr}"),
-                                format!("Заблокировать {addr}"),
-                            )))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let a = addr.clone();
-                                let ok = l2(
-                                    format!("Banned {a}. Unban it in Settings → Privacy."),
-                                    format!(
-                                        "{a} заблокирован. Снять блокировку — в настройках, «Приватность»."
-                                    ),
-                                );
-                                this.fire_then_toast(
-                                    L("Couldn't ban the peer", "Не удалось заблокировать пира"),
-                                    move |b| b.ban_peer(&a),
-                                    ok,
-                                    cx,
-                                );
-                            }))),
-                    )
-                    .into_any_element()
+                        );
+                        this.fire_then_toast(
+                            L("Couldn't ban the peer", "Не удалось заблокировать пира"),
+                            move |b| b.ban_peer(&a),
+                            ok,
+                            cx,
+                        );
+                    })))
+            });
+            let line = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(who)
+                        .children(second),
+                )
+                .child(
+                    div()
+                        .w(px(has_w))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(5.))
+                        .text_size(theme::fs(11.5))
+                        .font_features(theme::tnum())
+                        .text_color(p.text_2)
+                        .when(!narrow, |d| {
+                            d.child(
+                                meters::meter(has, 4., p.text, p.piece_miss)
+                                    .w(px(24.))
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .flex()
+                                .justify_end()
+                                .child(percent(f64::from(has))),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .font_features(theme::tnum())
+                        .child(if now > 0 {
+                            speed(now)
+                        } else {
+                            "—".to_owned()
+                        })
+                        .children(total),
+                )
+                .children(ban);
+            div()
+                .id(SharedString::from(format!("panel-peer-{i}")))
+                .debug_selector(move || format!("panel-peer-{i}"))
+                .group(SharedString::from(format!("panel-peer-{i}")))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.open_peer_menu(ev.position, &menu_peer, cx)
+                    }),
+                )
+                .py(px(6.))
+                .border_b_1()
+                .border_color(p.line)
+                .text_size(theme::fs(12.5))
+                .line_height(theme::fs(16.))
+                .when(!live, |d| d.opacity(0.6))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(line)
+                .children(under)
+                .into_any_element()
         });
         body.child(head)
             .child(table.child(rows))
@@ -1920,12 +1965,14 @@ impl DetailsView {
         let fresh = marks.iter().filter(|m| m.copies >= this).count();
         let older = &marks[fresh..];
         let open = self.miles_open || older.len() < 2;
+        let tight = self.tight();
         let shown = if open { marks.len() } else { fresh };
         let mut reached = div().flex().flex_col();
         for (i, m) in marks.iter().enumerate().take(shown) {
+            // The narrowest column has the day without its hour, and one unit of the time it took.
             let when = m.at_unix.map_or_else(
                 || L("earlier", "раньше").to_owned(),
-                |at| ago(at, now),
+                |at| if tight { crate::format::when(at, now) } else { ago(at, now) },
             );
             // How long the way from the milestone before it took, when both days are known.
             let before = marks.get(i + 1).map_or(Some(t.added_unix), |b| b.at_unix);
@@ -1935,7 +1982,13 @@ impl DetailsView {
                 .map(|(a, b)| a.saturating_sub(b))
                 .filter(|&s| s >= 60)
                 // After ten days the hours say nothing.
-                .map(|s| duration(if s < 10 * 86_400 { s } else { s / 86_400 * 86_400 }))
+                .map(|s| match s {
+                    0..3_600 => s,
+                    3_600..86_400 if tight => s / 3_600 * 3_600,
+                    86_400.. if tight || s >= 10 * 86_400 => s / 86_400 * 86_400,
+                    _ => s,
+                })
+                .map(duration)
                 .map(|s| l2(format!("in {s}"), format!("за {s}")));
             let what = match Rank::opened_by(m.copies) {
                 Some(r) => grows(r, true),
@@ -1977,7 +2030,7 @@ impl DetailsView {
                     .cursor_pointer()
                     .key_stop()
                     .hover(move |s| s.text_color(hover))
-                    .child(label)
+                    .child(div().min_w_0().child(label))
                     .child(theme::svg_icon_inherit(
                         if open { "chevron-up" } else { "chevron-down" },
                         12.,
@@ -2500,26 +2553,31 @@ impl DetailsView {
         top: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // In a column this narrow the label stands over its line: beside it two letters of the
+        // folder were left.
+        let tight = self.tight();
         let line = |label: &str, value: AnyElement, buttons: Vec<AnyElement>| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
+            let label = div().flex_shrink_0().text_color(p.text_2).child(label.to_owned());
+            let value = div().flex_1().min_w_0().child(value);
+            let line = div()
                 .min_h(px(36.))
                 .py(px(4.))
                 .border_b_1()
                 .border_color(p.line)
-                .text_size(theme::fs(12.5))
-                .child(
-                    div()
-                        .w(px(LABEL_W))
-                        .flex_shrink_0()
-                        .text_color(p.text_2)
-                        .child(label.to_owned()),
+                .text_size(theme::fs(12.5));
+            if tight {
+                line.flex().flex_col().child(label).child(
+                    div().flex().items_center().gap(px(10.)).child(value).children(buttons),
                 )
-                .child(div().flex_1().min_w_0().child(value))
-                .children(buttons)
-                .into_any_element()
+            } else {
+                line.flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(label.w(px(label_w())))
+                    .child(value)
+                    .children(buttons)
+            }
+            .into_any_element()
         };
         let mono = |id: &str, s: String| {
             div()
@@ -2620,10 +2678,7 @@ impl DetailsView {
             div()
                 .truncate()
                 .text_color(p.text_2)
-                .child(L(
-                    "magnet link and the .torrent file",
-                    "magnet-ссылка и файл .torrent",
-                ))
+                .child("magnet, .torrent")
                 .into_any_element(),
             vec![
                 ib(

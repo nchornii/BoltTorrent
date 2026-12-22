@@ -68,7 +68,7 @@ fn couldnt_change_air() -> &'static str {
 }
 
 fn now_unix() -> u64 {
-    web_time::SystemTime::now()
+    crate::clock::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)

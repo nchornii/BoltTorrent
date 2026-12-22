@@ -78,7 +78,7 @@ pub fn group_of(by: GroupBy, t: &Torrent, now: u64) -> (u8, String) {
                 S::WaitingAdapter | S::WaitingNetwork => (4, L("Waiting", "Ждут сеть")),
                 S::Loading => (4, L("Waiting to load", "Ещё не открыты")),
                 S::Paused => (5, L("Paused", "На паузе")),
-                S::Done => (6, L("Completed", "Завершены")),
+                S::Done => (6, crate::stops::Stop::Limit.word()),
                 S::Error => (7, L("Errors", "Ошибки")),
             };
             (i, name.to_owned())

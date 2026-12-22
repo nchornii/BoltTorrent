@@ -351,10 +351,7 @@ impl ClassicView {
                     .find(|c| c.to_lowercase() == text.to_lowercase());
                 let name = there.clone().unwrap_or(text);
                 if there.is_none() {
-                    let new = Category {
-                        name: name.clone(),
-                        folder: None,
-                    };
+                    let new = Category::new(name.clone(), None);
                     self.save_categories(|v| v.push(new), cx);
                 }
                 let list = self.torrents_by(&hashes, cx);

@@ -11,6 +11,7 @@ mod writer;
 
 use anyhow::Context;
 pub use crate::rq::EncryptionMode;
+use crate::rq::KeptEnds;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,12 +43,28 @@ pub enum SpeedMode {
 }
 
 /// A category a download can be filed under. With a folder, new downloads in it go there by
-/// default (the window passes that folder when adding).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// default (the window passes that folder when adding). Its other options (`rules`: the folder
+/// for incomplete downloads, share limits, speed limits, tags, masks that file new torrents
+/// under it) are kept beside the name and the folder; a category that keeps their defaults is
+/// written as before.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Category {
     pub name: String,
     #[serde(default)]
     pub folder: Option<PathBuf>,
+    #[serde(flatten)]
+    pub rules: crate::category::CategoryRules,
+}
+
+impl Category {
+    /// A category with only a name and maybe a folder; its other options follow the global ones.
+    pub fn new(name: impl Into<String>, folder: Option<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            folder,
+            rules: Default::default(),
+        }
+    }
 }
 
 /// A tracker of a torrent whose list was changed from the window. Trackers of one tier are
@@ -126,8 +143,13 @@ pub struct EngineSettings {
     pub preallocate: bool,
     /// Intake: new downloads go here until finished, then move to their own folder.
     pub incomplete_folder: Option<PathBuf>,
-    /// Intake: a file still downloading is named `<name>.!qB` (`disk::INCOMPLETE_EXT`).
+    /// Intake: a file still downloading is named `<name>` plus an ending (`incomplete_suffix`).
     pub incomplete_ext: bool,
+    /// The ending of unfinished files. Each download has the one its files have in its record
+    /// (`Seed::incomplete_suffix`) and takes this one when it can (`engine/endings.rs`). `.!qB`
+    /// (`disk::INCOMPLETE_EXT`) in a list from before it could be chosen.
+    #[serde(default = "qb_suffix", skip_serializing_if = "is_qb_suffix")]
+    pub incomplete_suffix: String,
     /// Intake: each finished file goes from the folder for incomplete downloads to the
     /// download's own folder at once, the rest downloads on (`engine/moves/files.rs`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -183,6 +205,7 @@ impl Default for EngineSettings {
             preallocate: false,
             incomplete_folder: None,
             incomplete_ext: false,
+            incomplete_suffix: qb_suffix(),
             move_completed_files: false,
             share: Default::default(),
             rules: Default::default(),
@@ -192,6 +215,14 @@ impl Default for EngineSettings {
             behaviour: crate::behaviour::Behaviour::default(),
         }
     }
+}
+
+fn qb_suffix() -> String {
+    crate::disk::INCOMPLETE_EXT.to_owned()
+}
+
+fn is_qb_suffix(s: &str) -> bool {
+    s == crate::disk::INCOMPLETE_EXT
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +611,10 @@ pub struct Seed {
     /// Intake: files renamed from the window, by file index: the new path inside `folder`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub renames: BTreeMap<usize, Vec<String>>,
+    /// Intake: files deleted from the disk while the rest is seeded (issue #34), by file index:
+    /// what is kept of each for the files it shares pieces with (`disk::kept_path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deleted_files: BTreeMap<usize, KeptEnds>,
     /// Intake, while it downloads into the folder for incomplete downloads: the folder it
     /// moves to when finished (multi-file torrents keep their own folder inside it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +644,10 @@ pub struct Seed {
     /// Paused by the session's pause (`pause_reason` is then saved as `manual`, see there).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_paused: bool,
+    /// Paused by hand together with all the others ("Pause all"), not alone: the list says so
+    /// (issue #39). `pause_reason` is `Manual` then, as for one paused by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_with_all: bool,
     /// Seconds an unfinished, running download has received nothing (`Telemetry`), since its
     /// last byte.
     #[serde(default, skip_serializing_if = "is_zero_secs")]
@@ -637,6 +676,22 @@ pub struct Seed {
     /// start is refused meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found_part: Option<crate::status::FoundFiles>,
+    /// Intake (issue #29): its saved bitfield was marked complete by hand ("Mark as complete"),
+    /// never checked. Until a full check reads its pieces, each one is hashed before its first
+    /// upload; the bitfield is never taken plainly or by a sample (a sample could miss a damaged
+    /// piece), and when it cannot be taken so, every piece is checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_complete: bool,
+    /// Intake: the ending its unfinished files get, so its files are always found under the name
+    /// they were given, whatever the settings say now. None: `.!qB`, as in every record from
+    /// before the ending could be chosen and every download brought over from qBittorrent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_suffix: Option<String>,
+    /// Intake: the endings some of its files may still have, from before `incomplete_suffix`
+    /// (issue #37). Saved before the first file is renamed and emptied when none has them any
+    /// more, so a crash in between, or a file another program holds, loses no file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suffixes_before: Vec<String>,
 }
 
 /// Files of a download kept apart from its folder: the new files of a finished download in the
@@ -663,6 +718,26 @@ fn pause_reason_compat<S: serde::Serializer>(
 }
 
 impl Seed {
+    /// The endings its unfinished files get and may have; one that is not valid counts as
+    /// `.!qB` (`disk::checked_suffix`).
+    pub(crate) fn endings(&self) -> crate::disk::Endings {
+        let mut endings =
+            crate::disk::Endings::only(crate::disk::checked_suffix(self.incomplete_suffix.as_deref()));
+        for s in &self.suffixes_before {
+            let s = crate::disk::checked_suffix(Some(s));
+            if !endings.all().any(|e| e == s) {
+                endings.before.push(s.to_owned());
+            }
+        }
+        endings
+    }
+
+    pub(crate) fn set_endings(&mut self, endings: &crate::disk::Endings) {
+        self.incomplete_suffix =
+            (endings.now != crate::disk::INCOMPLETE_EXT).then(|| endings.now.clone());
+        self.suffixes_before.clone_from(&endings.before);
+    }
+
     /// How its .torrent's names are read (`names`): every time the torrent is read again, at a
     /// start, by Air, for a rename, the Web API.
     pub fn name_rules(&self) -> crate::rq::NameRules {
@@ -720,6 +795,7 @@ impl Seed {
         self.pause_reason = reason;
         self.paused = reason.is_some();
         self.session_paused = reason == Some(PauseReason::Session);
+        self.paused_with_all = false;
     }
 
     /// The name shown in the list and the journal.
@@ -852,7 +928,9 @@ impl Store {
                 Some(PauseReason::Manual) if seed.session_paused => Some(PauseReason::Session),
                 reason => reason.or(seed.paused.then_some(PauseReason::Manual)),
             };
+            let with_all = seed.paused_with_all && reason == Some(PauseReason::Manual);
             seed.set_pause_reason(reason);
+            seed.paused_with_all = with_all;
         }
         store.trim_daily();
         Ok(store)
@@ -1244,10 +1322,7 @@ mod tests {
         };
         s.seeds.push(seed);
         s.settings.intake_encryption = EncryptionMode::Require;
-        s.settings.categories.push(Category {
-            name: "Films".into(),
-            folder: Some("D:\\Films".into()),
-        });
+        s.settings.categories.push(Category::new("Films", Some("D:\\Films".into())));
         s.settings.banned.push("10.0.0.1".into());
         s.save().unwrap();
         let s2 = Store::load(path).unwrap();

@@ -28,6 +28,10 @@ pub(crate) mod auth;
 #[cfg(not(target_family = "wasm"))]
 mod bencode;
 #[cfg(not(target_family = "wasm"))]
+mod complete;
+#[cfg(not(target_family = "wasm"))]
+mod delete_files;
+#[cfg(not(target_family = "wasm"))]
 mod dyndns;
 mod form;
 #[cfg(not(target_family = "wasm"))]
@@ -39,7 +43,7 @@ mod qb;
 mod search;
 mod settings;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     collections::HashMap,
@@ -51,6 +55,11 @@ use std::{
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use api::all_tags;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use settings::address_choices;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::state::AppState;
@@ -565,6 +574,20 @@ impl Change {
             });
         rt.spawn(fut);
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Puts `next` in place of the settings (a copy brought in, `backup`): refused like an edit when
+/// the listener would not work with them. It switches a moment later, as after a WebAPI call.
+pub(crate) async fn replace(state: &Arc<AppState>, next: WebUiSettings) -> anyhow::Result<()> {
+    let change = prepare(state, Origin::Api, |cur| {
+        *cur = next;
+        Ok(())
+    })
+    .await?;
+    change.save()?;
+    change.switch_later(Duration::from_millis(300));
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -277,8 +277,7 @@ pub fn status_line(s: &AwardState, w: f32, p: &Palette) -> Div {
                 .text_size(theme::fs(11.))
                 .line_height(theme::fs(14.))
                 .text_color(if hint.is_some() { p.text_2 } else { p.text_3 })
-                .whitespace_nowrap()
-                .overflow_hidden()
+                .line_clamp(2)
                 .text_ellipsis()
                 .child(hint.unwrap_or(L("Not yet", "Пока нет"))),
         );
@@ -840,13 +839,14 @@ impl Render for AchievementsView {
                                 .line_height(theme::fs(17.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if dim { p.text_2 } else { p.text })
-                                .child(copy::name(s)),
+                                .child(div().w_full().child(copy::name(s))),
                         )
                         // As high with a bar as without one: the cards of a row are even.
                         .child(
                             div()
                                 .w_full()
-                                .h(theme::fs(16.) + px(8.))
+                                // A hint in Russian and big text takes two lines.
+                                .h(theme::fs(28.))
                                 .child(status_line(s, card_w - 56., &p)),
                         )
                         .on_hover(cx.listener(move |this, over: &bool, _, cx| {

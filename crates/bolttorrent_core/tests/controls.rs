@@ -956,36 +956,18 @@ async fn names_categories_tags_and_engine_options_are_kept() {
     let films = tmp.path().join("Films");
     engine
         .set_categories(vec![
-            Category {
-                name: " Films ".into(),
-                folder: Some(films.clone()),
-            },
-            Category {
-                name: "Music".into(),
-                folder: None,
-            },
+            Category::new(" Films ", Some(films.clone())),
+            Category::new("Music", None),
         ])
         .await
         .unwrap();
     for bad in [
         vec![
-            Category {
-                name: "A".into(),
-                folder: None,
-            },
-            Category {
-                name: "a".into(),
-                folder: None,
-            },
+            Category::new("A", None),
+            Category::new("a", None),
         ],
-        vec![Category {
-            name: "Rel".into(),
-            folder: Some("relative\\folder".into()),
-        }],
-        vec![Category {
-            name: " ".into(),
-            folder: None,
-        }],
+        vec![Category::new("Rel", Some("relative\\folder".into()))],
+        vec![Category::new(" ", None)],
     ] {
         assert!(engine.set_categories(bad).await.is_err());
     }
@@ -1120,10 +1102,7 @@ async fn names_categories_tags_and_engine_options_are_kept() {
 
     // A category that is gone is taken off its torrents.
     engine
-        .set_categories(vec![Category {
-            name: "Music".into(),
-            folder: None,
-        }])
+        .set_categories(vec![Category::new("Music", None)])
         .await
         .unwrap();
     assert_eq!(row(&engine, &hash).category, None);

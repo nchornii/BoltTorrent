@@ -22,9 +22,19 @@ pub fn label() -> &'static str {
     L("Use existing folder…", "Указать папку с файлами…")
 }
 
+/// The same on a button in the details' narrowest column.
+pub fn short_label() -> &'static str {
+    L("Pick a folder…", "Указать папку…")
+}
+
 /// What lets a download that found a part of its files download the rest there.
 pub fn rest_label() -> &'static str {
     L("Download the rest here", "Докачать недостающее сюда")
+}
+
+/// The same on a button in the details' narrowest column.
+pub fn short_rest_label() -> &'static str {
+    L("Get the rest", "Докачать")
 }
 
 fn l2(en: String, ru: String) -> String {

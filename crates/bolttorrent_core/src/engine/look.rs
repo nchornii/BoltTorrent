@@ -1,8 +1,9 @@
 //! What a download's folders hold, read with one look at each folder instead of several looks
 //! at each file (issue #11, part D). A list of thousands of downloads on hard disks spent its
 //! start on questions about single names: whether each folder on the way is a real folder,
-//! whether each file is there with or without `.!qB`, where each name really leads (`path_key`)
-//! and, as the session opened the download, once more whether each file is there. The names of a
+//! whether each file is there with or without the ending of unfinished ones, where each name
+//! really leads (`path_key`) and, as the session opened the download, once more whether each
+//! file is there. The names of a
 //! folder come in one answer of the drive, read from the folder itself, without touching the
 //! files.
 //!
@@ -81,22 +82,25 @@ fn plain(name: &str) -> bool {
 /// One file of a download in one folder, as `Look::files` found it.
 pub(super) struct Placed {
     pub(super) index: usize,
-    /// Its own name, then the one with `.!qB`.
-    pub(super) paths: [PathBuf; 2],
+    /// Its own name, then those with the endings of unfinished files (`disk::names_of`).
+    pub(super) paths: Vec<PathBuf>,
     /// Whether each of them is there.
-    pub(super) there: [bool; 2],
+    pub(super) there: Vec<bool>,
     /// `path_key` of each, or why it could not be had.
-    pub(super) keys: [Result<PathBuf, String>; 2],
+    pub(super) keys: Vec<Result<PathBuf, String>>,
 }
 
 impl Placed {
-    /// Where the file is on disk, as `DiskLayout::find` would say: its `.!qB` name first.
+    /// Where the file is on disk, as `DiskLayout::find` would say: its unfinished name first.
     pub(super) fn on_disk(&self) -> Option<PathBuf> {
-        if self.there[1] {
-            Some(self.paths[1].clone())
-        } else {
-            self.there[0].then(|| self.paths[0].clone())
-        }
+        let marked = self.there.iter().skip(1).position(|t| *t).map(|i| i + 1);
+        let at = marked.or_else(|| self.there.first().is_some_and(|t| *t).then_some(0))?;
+        self.paths.get(at).cloned()
+    }
+
+    /// Two of its names are there: which of them is its file is not known.
+    pub(super) fn twice(&self) -> bool {
+        self.there.iter().filter(|t| **t).count() > 1
     }
 }
 
@@ -132,7 +136,7 @@ impl Look {
                 *self.want.entry(dir.clone()).or_default() += 1;
                 dir.push(part);
             }
-            // Its own name and the one with `.!qB`.
+            // Its own name and the one with the ending of unfinished files.
             *self.want.entry(dir).or_default() += 2;
         }
     }
@@ -240,7 +244,7 @@ impl Look {
         let mut placed = Vec::with_capacity(meta.files.len());
         for file in &meta.files {
             let rel: PathBuf = file.path.iter().collect();
-            for name in crate::disk::both_names(&rel) {
+            for name in crate::disk::names_of(&rel, &meta.endings) {
                 ensure!(
                     names.insert(normalize_path_case(name.as_os_str())),
                     "Two files in the torrent would use the same path: {}",
@@ -275,12 +279,14 @@ impl Look {
                 }
             }
             let own = OsStr::new(name.first().map(String::as_str).unwrap_or_default());
-            let mut marked = own.to_owned();
-            marked.push(crate::disk::INCOMPLETE_EXT);
-            let mut there = [false; 2];
-            let mut keys: [Result<PathBuf, String>; 2] = [Err(String::new()), Err(String::new())];
-            let paths = [dir.join(own), dir.join(&marked)];
-            for (k, name) in [own, marked.as_os_str()].into_iter().enumerate() {
+            let own_names: Vec<OsString> = crate::disk::names_of(Path::new(own), &meta.endings)
+                .into_iter()
+                .map(PathBuf::into_os_string)
+                .collect();
+            let paths: Vec<PathBuf> = own_names.iter().map(|n| dir.join(n)).collect();
+            let mut there = vec![false; own_names.len()];
+            let mut keys: Vec<Result<PathBuf, String>> = Vec::with_capacity(own_names.len());
+            for (k, name) in own_names.iter().enumerate() {
                 let mut name_exact = exact;
                 if !absent {
                     there[k] = match self.seen(&dir, name) {
@@ -297,26 +303,31 @@ impl Look {
                         },
                     };
                 }
-                keys[k] = match &real {
+                keys.push(match &real {
                     Ok(real) if name_exact => Ok(normalize_path_case(real.join(name).as_os_str())),
                     _ => {
                         self.reads += 1;
                         path_key(&paths[k]).map_err(|e| format!("{e:#}"))
                     }
-                };
+                });
             }
-            ensure!(
-                !(there[0] && there[1]),
-                "Both {} and {} exist. Move one of them away first",
-                paths[0].display(),
-                paths[1].display()
-            );
-            placed.push(Placed {
+            let found = Placed {
                 index: file.index,
                 paths,
                 there,
                 keys,
-            });
+            };
+            if found.twice() {
+                let mut two = found.paths.iter().zip(&found.there).filter(|(_, t)| **t);
+                if let (Some((a, _)), Some((b, _))) = (two.next(), two.next()) {
+                    bail!(
+                        "Both {} and {} exist. Move one of them away first",
+                        a.display(),
+                        b.display()
+                    );
+                }
+            }
+            placed.push(found);
         }
         Ok(placed)
     }
@@ -359,7 +370,7 @@ mod tests {
         );
         if let (Ok(read), Ok(asked)) = (&read, &asked) {
             for (a, b) in read.iter().zip(asked) {
-                assert_eq!((&a.paths, a.there, &a.keys), (&b.paths, b.there, &b.keys));
+                assert_eq!((&a.paths, &a.there, &a.keys), (&b.paths, &b.there, &b.keys));
             }
         }
         let seen = read;
@@ -375,7 +386,7 @@ mod tests {
         for placed in seen.unwrap() {
             let file = meta.files.iter().find(|f| f.index == placed.index).unwrap();
             let rel: PathBuf = file.path.iter().collect();
-            for (k, path) in crate::disk::both_names(&folder.join(&rel)).iter().enumerate() {
+            for (k, path) in crate::disk::names_of(&folder.join(&rel), &meta.endings).iter().enumerate() {
                 assert_eq!(placed.paths[k], *path);
                 assert_eq!(placed.there[k], path.try_exists().unwrap(), "{}", path.display());
                 assert_eq!(

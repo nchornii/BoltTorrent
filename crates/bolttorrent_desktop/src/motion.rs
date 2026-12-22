@@ -84,9 +84,18 @@ pub fn d(dur: Duration) -> Duration {
 
 // ---- reduced motion -------------------------------------------------------------------------------
 
+#[cfg(not(test))]
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+// The tests each have a window of their own, and run side by side.
+#[cfg(test)]
+thread_local! {
+    static REDUCE_MOTION: AtomicBool = const { AtomicBool::new(false) };
+}
 
 pub fn reduced() -> bool {
+    #[cfg(test)]
+    return REDUCE_MOTION.with(|r| r.load(Ordering::Relaxed));
+    #[cfg(not(test))]
     REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
@@ -98,6 +107,9 @@ pub fn sync_reduce(cx: &mut App, pref: crate::appearance::MotionPref) {
         MotionPref::Reduced => true,
         MotionPref::System => !crate::sys::animations_enabled(),
     };
+    #[cfg(test)]
+    REDUCE_MOTION.with(|r| r.store(reduce, Ordering::Relaxed));
+    #[cfg(not(test))]
     REDUCE_MOTION.store(reduce, Ordering::Relaxed);
     if cx.reduce_motion() != reduce {
         cx.set_reduce_motion(reduce);

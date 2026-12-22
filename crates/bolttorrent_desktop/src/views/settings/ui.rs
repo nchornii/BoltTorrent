@@ -2059,8 +2059,10 @@ pub fn segment(
 ) -> Stateful<Div> {
     let on_bg = if p.dark { p.raise_3 } else { gpui_kit::white() };
     let hover = p.text;
+    let id: SharedString = id.into();
     div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .flex_shrink_0()
         .min_h(px(26.))
         .py(px(4.))

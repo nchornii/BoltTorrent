@@ -108,6 +108,7 @@ impl State {
             next_announce_secs: Some(600),
             error: Some(NO_HOST.into()),
             contacted: true,
+            updating: false,
             warning: None,
         };
         for t in &mut self.torrents {

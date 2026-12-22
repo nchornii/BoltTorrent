@@ -204,6 +204,13 @@ impl TrackerCommsStats {
 pub trait TorrentStatsProvider: Send + Sync {
     fn get(&self) -> TrackerCommsStats;
 
+    /// An announce to `tracker` begins. It holds the token it gets until its result has gone to
+    /// `on_tracker_event`; a cancelled announce drops it with no result. A weak reference tells
+    /// whether the tracker is being asked now. The default hands out none.
+    fn tracker_request(&self, _tracker: &Url) -> Option<Arc<()>> {
+        None
+    }
+
     /// Called after every announce attempt. The default does nothing.
     fn on_tracker_event(&self, _tracker: &Url, _event: TrackerEvent) {}
 }
@@ -236,12 +243,12 @@ impl std::fmt::Debug for SupportedTracker {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum UdpTrackerResolveResult {
+pub(crate) enum UdpTrackerResolveResult {
     One(SocketAddr),
     Two(SocketAddrV4, SocketAddrV6),
 }
 
-async fn udp_tracker_to_socket_addrs(
+pub(crate) async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
     net: &dyn TrackerNet,
@@ -612,6 +619,7 @@ impl TrackerComms {
         if event == Some(AnnounceEvent::Completed) {
             self.set_completed(url, true);
         }
+        let request = self.stats.tracker_request(url);
         let result = self
             .request(tracker, client, event, &stats, &mut s.addrs)
             .await;
@@ -636,6 +644,8 @@ impl TrackerComms {
                         warning: a.warning,
                     },
                 );
+                // After the answer is written down: no moment shows the old state as current.
+                drop(request);
                 for peer in a.peers {
                     // Closed: the stream is over, and this future with it.
                     let _ = self.tx.send(peer).await;
@@ -655,6 +665,7 @@ impl TrackerComms {
                 debug!(?retry_in, "error calling tracker: {err:#}");
                 self.stats
                     .on_tracker_event(url, TrackerEvent::Failed(format!("{err:#}")));
+                drop(request);
                 Instant::now() + retry_in
             }
         }
@@ -986,7 +997,12 @@ mod tests {
         intervals: Mutex<HashMap<String, u64>>,
         /// The "min interval" every host answers with.
         min_interval: Mutex<Option<u64>>,
+        /// Every announce is answered this late (a "stopped" one after `stop_delay` too).
+        answer_delay: Mutex<Duration>,
     }
+
+    /// An announce handed a token: its tracker, and whether it still holds the token.
+    type Request = (Url, std::sync::Weak<()>);
 
     /// A torrent whose numbers a test sets, with what was heard of its trackers.
     #[derive(Clone, Default)]
@@ -996,9 +1012,25 @@ mod tests {
         complete: Arc<std::sync::atomic::AtomicBool>,
         errors: Arc<Mutex<Vec<String>>>,
         answers: Arc<AtomicUsize>,
+        /// The tokens handed to announces in flight (`tracker_request`).
+        requests: Arc<Mutex<Vec<Request>>>,
+        /// For each result: whether its announce still held its token when it was written.
+        held_at_result: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl FakeTorrent {
+        fn in_flight(&self) -> usize {
+            self.requests.lock().iter().filter(|(_, w)| w.strong_count() > 0).count()
+        }
     }
 
     impl TorrentStatsProvider for FakeTorrent {
+        fn tracker_request(&self, tracker: &Url) -> Option<Arc<()>> {
+            let token = Arc::new(());
+            self.requests.lock().push((tracker.clone(), Arc::downgrade(&token)));
+            Some(token)
+        }
+
         fn get(&self) -> TrackerCommsStats {
             let complete = self.complete.load(Ordering::SeqCst);
             TrackerCommsStats {
@@ -1011,7 +1043,13 @@ mod tests {
             }
         }
 
-        fn on_tracker_event(&self, _tracker: &Url, event: TrackerEvent) {
+        fn on_tracker_event(&self, tracker: &Url, event: TrackerEvent) {
+            let held = self
+                .requests
+                .lock()
+                .iter()
+                .any(|(u, w)| u == tracker && w.strong_count() > 0);
+            self.held_at_result.lock().push(held);
             match event {
                 TrackerEvent::Announced { .. } => {
                     self.answers.fetch_add(1, Ordering::SeqCst);
@@ -1030,6 +1068,7 @@ mod tests {
                 stop_delay: Mutex::new(Duration::ZERO),
                 intervals: Mutex::new(HashMap::new()),
                 min_interval: Mutex::new(None),
+                answer_delay: Mutex::new(Duration::ZERO),
             })
         }
 
@@ -1057,11 +1096,13 @@ mod tests {
             let interval = self.intervals.lock().get(&host).copied().unwrap_or(3600);
             let min = self.min_interval.lock();
             let min = min.map_or(String::new(), |m| format!("12:min intervali{m}e"));
+            let answer_delay = *self.answer_delay.lock();
             Box::pin(async move {
                 if let Some((log, asked)) = late {
                     tokio::time::sleep(delay).await;
                     log.lock().push(asked);
                 }
+                tokio::time::sleep(answer_delay).await;
                 if fail {
                     anyhow::bail!("down");
                 }
@@ -1497,6 +1538,52 @@ mod tests {
         let errors = torrent.errors.lock();
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].contains("nowhere.test"), "{errors:?}");
+    }
+
+    /// Issue #36: the torrent can tell an announce on its way ("Updating…") for as long as the
+    /// tracker takes to answer, including a retry after a failure, and the answer is written
+    /// down before the announce lets go.
+    #[tokio::test(start_paused = true)]
+    async fn an_announce_in_flight_holds_its_token_until_its_answer_is_written() {
+        let net = FakeNet::new(&["down"]);
+        *net.answer_delay.lock() = Duration::from_secs(5);
+        let torrent = FakeTorrent::default();
+        let now = Arc::new(tokio::sync::Notify::new());
+        let mut rx = start_for(
+            Box::new(torrent.clone()),
+            net.clone(),
+            urls(&["up", "down"]),
+            HashMap::new(),
+            TrackerOptions {
+                all_in_tier: true,
+                ..Default::default()
+            },
+            Some(now.clone()),
+            udp().await,
+        );
+        let poll = tokio::spawn(async move { while rx.next().await.is_some() {} });
+        let after = |secs| tokio::time::sleep(Duration::from_secs(secs));
+        after(1).await;
+        assert_eq!(torrent.in_flight(), 2, "both trackers are being asked");
+        after(5).await;
+        assert_eq!(torrent.in_flight(), 0, "both answered");
+        assert_eq!(torrent.answers.load(Ordering::SeqCst), 1);
+        assert_eq!(torrent.errors.lock().len(), 1);
+        // The failed one is asked again at once on "reannounce now": updating again.
+        now.notify_waiters();
+        after(1).await;
+        assert!(torrent.in_flight() >= 1);
+        after(5).await;
+        assert_eq!(torrent.in_flight(), 0);
+        let held = torrent.held_at_result.lock().clone();
+        assert!(held.len() >= 3 && held.iter().all(|h| *h), "{held:?}");
+        // A cancelled announce lets go of its token too.
+        now.notify_waiters();
+        after(1).await;
+        assert!(torrent.in_flight() >= 1);
+        poll.abort();
+        after(1).await;
+        assert_eq!(torrent.in_flight(), 0, "the stream is gone, and its requests with it");
     }
 
     #[tokio::test]

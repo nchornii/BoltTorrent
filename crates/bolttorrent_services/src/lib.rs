@@ -8,6 +8,7 @@ mod achievements;
 mod alerts;
 #[cfg(not(target_family = "wasm"))]
 mod automation;
+mod backup;
 pub mod behaviour;
 pub mod log_file;
 #[cfg(not(target_family = "wasm"))]
@@ -36,7 +37,8 @@ mod peerinfo;
 mod pieces;
 pub mod plugins;
 mod qb_import;
-#[cfg(not(target_family = "wasm"))]
+/// A qBittorrent on another computer, driven through its WebAPI (issue #16).
+mod remote;
 /// The way of BoltTorrent's own web requests: straight, or the system proxy when asked.
 mod route;
 #[cfg(any(windows, target_os = "macos"))]
@@ -76,6 +78,10 @@ pub use achievements::{
     Award, AwardGroup, AwardRule, AwardState, Book, Facts, Metric, Observed, RULES, Tier, Unit,
 };
 pub use alerts::{Alerts, Mail, MailSecurity};
+pub use backup::{
+    BackupChange, BackupDone, BackupLook, BackupMade, BackupNote, BackupPart, BackupParts,
+    BackupService, BackupSource, BackupTake, FolderGap, FolderOf, OWN_WINDOW,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use commands::TorrentExport;
 pub use logs::{LogLine, Logging};
@@ -85,11 +91,20 @@ pub use plugins::{
     SavedFilter, SavedTab, SearchPlugin, SearchSession,
 };
 pub use qb_import::{QbImported, QbLook, QbLost};
+pub use remote::{
+    CertTrouble, RemoteAct, RemoteAdd, RemoteAdded, RemoteAuth, RemoteCan, RemoteCategory,
+    RemoteCert, RemoteConnected, RemoteDetails, RemoteEdit, RemoteFault, RemoteFile, RemotePeer,
+    RemotePriority, RemoteProps, RemoteQueue, RemoteServer, RemoteServerAct, RemoteStatus,
+    RemoteTab, RemoteTorrent, RemoteTracker, RemoteTrackerState, RemoteTransfer, RemoteView,
+    RemoteWay, RemotesCarried, normalize_url as remote_url, remote_way,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use remote::Remote;
 pub use rss::{
     FOLDER_SEP, FeedOp, MAX_MAX_ARTICLES, PreviewItem, RssOptions, clean_folder, rule_preview,
     validate_expr,
 };
-pub use rss::{NO_FEEDS, RssFeed, RssItem, Rule, validate_pattern};
+pub use rss::{NO_FEEDS, RssCarried, RssFeed, RssItem, Rule, validate_pattern};
 pub use rss_match::{
     DEFAULT_SMART_FILTERS, matches_episode_filter, valid_episode_filter, validate_smart_filters,
 };
@@ -102,7 +117,7 @@ pub use state::{
     AfterDone, AppSettings, WindowKeys, merge_settings, saved_log_level, update_window_json,
 };
 #[cfg(target_family = "wasm")]
-pub use state::keep_window_json;
+pub use state::{keep_window_json, renew_window_json};
 #[cfg(not(target_family = "wasm"))]
 pub use webui::{SearchProvider, WindowDoor, WindowFile};
 pub use webui::{
@@ -135,6 +150,8 @@ pub enum ServiceEvent {
     },
     ShowRequested,
     AppSettingsChanged,
+    /// A copy of the settings was brought in: the window's own keys of `window.json` changed too.
+    SettingsImported,
     ExitRequested,
     /// Every achievement, when an unlock or a progress changed.
     Achievements(Vec<AwardState>),

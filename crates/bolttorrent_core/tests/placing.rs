@@ -137,14 +137,8 @@ async fn automatic_mode_follows_the_category_and_its_folder() {
     let (cat_a, cat_b) = (tmp.path().join("A"), tmp.path().join("B"));
     let cats = |b: &PathBuf| {
         vec![
-            Category {
-                name: "A".into(),
-                folder: Some(cat_a.clone()),
-            },
-            Category {
-                name: "B".into(),
-                folder: Some(b.clone()),
-            },
+            Category::new("A", Some(cat_a.clone())),
+            Category::new("B", Some(b.clone())),
         ]
     };
     engine.set_categories(cats(&cat_b)).await.unwrap();
@@ -473,8 +467,8 @@ async fn a_category_comes_back_with_its_torrents_and_takes_a_new_name() {
     engine.set_save_path(Some(tmp.path().join("downloads"))).await.unwrap();
     let films = tmp.path().join("Films");
     let list = vec![
-        Category { name: "Films".into(), folder: Some(films.clone()) },
-        Category { name: "Films/Old".into(), folder: None },
+        Category::new("Films", Some(films.clone())),
+        Category::new("Films/Old", None),
     ];
     engine.set_categories(list.clone()).await.unwrap();
     engine
@@ -522,6 +516,162 @@ async fn a_category_comes_back_with_its_torrents_and_takes_a_new_name() {
     assert!(engine.rename_category("Cinema", "").await.is_err());
     engine.shutdown().await;
     drop(source);
+}
+
+/// Issue #30: what qBittorrent has of a torrent comes over as its piece data. Brought over while
+/// Intake is not running, the map is on the disk before the torrent is first checked and stays
+/// there across restarts; the first check takes it after a sample, so a piece the map leaves out
+/// is not taken, though its bytes are on the disk. The list from before loses nothing, a torrent
+/// already in it keeps its own piece data, and an add that is refused writes none. Removed while
+/// Intake is not running, the piece data goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pieces_qbittorrent_has_come_over_and_stay() {
+    use bolttorrent_core::{
+        adding::Carried,
+        qb_import::{self, GlobalLimits},
+    };
+    use librqbit::{CreateTorrentOptions, create_torrent, spawn_utils::BlockingSpawner};
+    init_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let tracker = FakeTracker::start().await;
+    let cfg = test_config(tmp.path());
+    let saved = |hash: &str| {
+        let file = cfg.data_dir().join("session-intake").join(format!("{hash}.bitv"));
+        std::fs::read(file).ok()
+    };
+
+    // The list from before: one download, checked and seeding, in the folder the import puts
+    // its own into.
+    let mine = tmp.path().join("releases");
+    std::fs::create_dir_all(&mine).unwrap();
+    let old = make_single(&mine, 3, &tracker).await;
+    let engine = start(&cfg).await;
+    let old_hash = engine
+        .add_request(intake(Source::File(old.torrent_file.clone()), mine.clone()))
+        .await
+        .unwrap();
+    wait_until("seeding", 20, || row(&engine, &old_hash).state == SeedState::Seeding).await;
+    engine.shutdown().await;
+    let old_map = saved(&old_hash).expect("its own piece data");
+
+    // qBittorrent has every piece but the fourth (libtorrent 2's packed map); the files are
+    // whole on the disk.
+    let release = make_release(tmp.path(), &tracker.url()).await;
+    let hash = release.info_hash.clone();
+    let backup = tmp.path().join("BT_backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join(format!("{hash}.torrent")), &release.torrent).unwrap();
+    let write_resume = |pieces: &[u8]| {
+        let folder = release.parent.display().to_string();
+        let mut resume = format!(
+            "d10:added_timei1700000000e12:auto_managedi1e12:file-versioni2e6:pausedi0e6:pieces{}:",
+            pieces.len()
+        )
+        .into_bytes();
+        resume.extend(pieces);
+        resume.extend(format!("9:save_path{}:{folder}e", folder.len()).into_bytes());
+        std::fs::write(backup.join(format!("{hash}.fastresume")), resume).unwrap();
+    };
+    let file = write_torrent(tmp.path(), &release);
+    let request = || bolttorrent_core::AddRequest {
+        source: Source::File(file.clone()),
+        ..qb_import::read(&backup, &hash, GlobalLimits::default()).unwrap().request
+    };
+    write_resume(&[0xef]);
+
+    let engine = Engine::start_offline(
+        cfg.clone(),
+        FakeProbe::new(&cfg.interface, true),
+        Handle::current(),
+    )
+    .unwrap();
+    let mut refused = request();
+    refused.opts.category = Some("No such".into());
+    assert!(engine.add_request(refused).await.is_err());
+    assert_eq!(saved(&hash), None, "an add refused writes nothing");
+    engine.add_request(request()).await.unwrap();
+    assert_eq!(saved(&hash).as_deref(), Some(&[0xef][..]), "on the disk without a session");
+    assert_eq!(engine.snapshot().torrents.len(), 2);
+
+    // Brought over again with another map: the one in the list keeps its own.
+    write_resume(&[0xff]);
+    assert!(engine.add_request(request()).await.is_err());
+    assert_eq!(saved(&hash).as_deref(), Some(&[0xef][..]));
+    // Another torrent of the same files, with a map: refused, and nothing written for it.
+    let twin = create_torrent(
+        &release.parent.join("Release.2026"),
+        CreateTorrentOptions {
+            piece_length: Some(128 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(2),
+    )
+    .await
+    .unwrap();
+    let twin_hash = twin.as_info().info_hash.as_string();
+    let twin_file = tmp.path().join("twin.torrent");
+    std::fs::write(&twin_file, twin.as_bytes().unwrap()).unwrap();
+    let why = engine
+        .add_request(bolttorrent_core::AddRequest {
+            opts: AddOptions {
+                auto_tmm: Some(false),
+                files_chosen: true,
+                carried: Some(Box::new(Carried {
+                    have: Some(vec![0xff, 0xff].into()),
+                    ..Carried::default()
+                })),
+                ..AddOptions::default()
+            },
+            ..intake(Source::File(twin_file), release.parent.clone())
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{why:#}").contains("belongs to the download"), "{why:#}");
+    assert_eq!(saved(&twin_hash), None);
+    engine.shutdown().await;
+
+    // Intake runs: the first check takes the map after a sample, the fourth piece stays out.
+    let total: u64 = release.files.iter().map(|(_, data)| data.len() as u64).sum();
+    for _ in 0..2 {
+        let engine = start(&cfg).await;
+        wait_until("checked", 30, || {
+            matches!(
+                row(&engine, &hash).state,
+                SeedState::Downloading | SeedState::Seeding
+            )
+        })
+        .await;
+        let r = row(&engine, &hash);
+        assert!(!r.finished, "the piece qBittorrent did not have is not taken");
+        assert_eq!(r.progress_bytes, total - 256 * 1024);
+        wait_until("the one from before seeds", 20, || {
+            row(&engine, &old_hash).state == SeedState::Seeding
+        })
+        .await;
+        engine.shutdown().await;
+        assert_eq!(saved(&hash).as_deref(), Some(&[0xef][..]), "still there after a restart");
+        assert_eq!(saved(&old_hash), Some(old_map.clone()));
+    }
+
+    // Removed while Intake is not running, its piece data goes with it; added again without a
+    // map, it takes none left from before.
+    let engine = Engine::start_offline(
+        cfg.clone(),
+        FakeProbe::new(&cfg.interface, true),
+        Handle::current(),
+    )
+    .unwrap();
+    engine.remove(&hash, false).await.unwrap();
+    assert_eq!(saved(&hash), None, "removed with the download");
+    let stale = cfg.data_dir().join("session-intake").join(format!("{hash}.bitv"));
+    std::fs::write(&stale, [0xff]).unwrap();
+    engine
+        .add_request(intake(Source::File(file.clone()), release.parent.clone()))
+        .await
+        .unwrap();
+    assert_eq!(saved(&hash), None, "nothing of an earlier download is trusted");
+    assert_eq!(saved(&old_hash), Some(old_map), "the other one keeps its own");
+    engine.shutdown().await;
 }
 
 /// A torrent of qBittorrent's that was finished there goes on seeding from the same files: no

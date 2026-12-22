@@ -17,6 +17,7 @@ use crate::{
     i18n::{L, Lang, lang},
     model::SettingsSection,
     theme::Palette,
+    views::dialogs::settings_file,
 };
 
 /// The window's settings of a new install, as the services fill them in (they have no
@@ -367,6 +368,43 @@ impl SettingsView {
             // A Mac keeps no such page of its settings: the switches above are all there is.
             .rows((!cfg!(target_os = "macos")).then_some(default_apps));
 
+        // ---- The settings in a file
+        let words = "backup restore copy transfer move computer резервная копия перенос сохранить восстановить другой компьютер";
+        let settings_file = ui::Group::new(L("Settings file", "Файл настроек"))
+            .icon("save")
+            .about(L(
+                "A copy of your settings, to keep or to take to another computer",
+                "Копия настроек: про запас или для другого компьютера",
+            ))
+            .row(
+                ui::Row::new("set-export-row", L("Export settings", "Экспорт настроек"))
+                    .hint(L(
+                        "Settings, categories, tags, RSS and the schedule in one file. The torrent list can go in too.",
+                        "Настройки, категории, метки, RSS и\u{a0}расписание в\u{a0}одном файле. Можно добавить и\u{a0}список раздач",
+                    ))
+                    .keywords(words)
+                    .control(
+                        ui::button("set-export", None, L("Export settings…", "Экспорт настроек…"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                settings_file::open_export(&this.model, cx);
+                            })),
+                    ),
+            )
+            .row(
+                ui::Row::new("set-import-row", L("Import settings", "Импорт настроек"))
+                    .hint(L(
+                        "You see what will change and choose what to take before anything happens.",
+                        "Сначала покажет, что изменится, и\u{a0}даст выбрать, что взять",
+                    ))
+                    .keywords(words)
+                    .control(
+                        ui::button("set-import", None, L("Import settings…", "Импорт настроек…"), p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                settings_file::pick_import(this.model.clone(), cx);
+                            })),
+                    ),
+            );
+
         let page = div().flex().flex_col().child(interface.build(p));
         if cfg!(target_family = "wasm") {
             // The rest is about a program with a window on this computer; the server's new
@@ -383,6 +421,7 @@ impl SettingsView {
             .child(window_group.build(p))
             .child(power.build(p))
             .child(torrents.build(p))
+            .child(settings_file.build(p))
     }
 
     /// An on/off setting of the window's settings: the whole row switches it; changed against

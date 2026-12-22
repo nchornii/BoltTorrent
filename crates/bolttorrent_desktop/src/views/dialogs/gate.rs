@@ -31,12 +31,14 @@ use crate::{
         },
         explain::{Explain, Term},
         list::viewport::{Lines, line_key},
-        tree::{Node, TreeFile, build as build_tree},
+        tree::{Node, TreeFile, build as build_tree, build_whole},
     },
 };
 
 /// qBittorrent's add options of the dialog (layout, stop condition, automatic management…).
 pub(super) mod opts;
+/// The names of the files and folders in the tree, changed before the start (issue #40).
+mod names;
 /// «Имя папки»: the name of the download's own folder.
 mod root;
 
@@ -152,6 +154,9 @@ pub struct GateView {
     start_now: bool,
     ratio: Option<f32>,
     category: String,
+    /// The category was chosen in the dialog ("None" included): the names and files the
+    /// categories take (issue #19) do not change it any more.
+    cat_by_hand: bool,
     free: Option<u64>,
     busy: bool,
     /// The torrent whose files are on screen: switching Air/Intake keeps the choice.
@@ -177,6 +182,8 @@ pub struct GateView {
     opts_open: Option<bool>,
     /// The name «Имя папки» was last given (`root.rs`); None: fill it afresh.
     root_said: Option<String>,
+    /// The names of the files and folders (`names.rs`).
+    names: names::Names,
 }
 
 /// From this window height the options under «Ещё параметры» start open.
@@ -189,20 +196,23 @@ const ROWS_GROW: usize = 200;
 #[derive(Default)]
 struct Listed {
     files: Vec<TreeFile>,
-    /// The files by folders, a lone top folder unwrapped.
+    /// The files by folders; a lone top folder has a line of its own where it can be renamed.
     top: Option<Node>,
     /// For Air: what the check of the folder said of each.
     statuses: HashMap<u32, Status>,
 }
 
 impl Listed {
-    fn of(preview: &Preview) -> Self {
+    /// `names`: what the files are called now; None for Air, which never renames them.
+    fn of(preview: &Preview, names: Option<&names::Names>) -> Self {
         let files: Vec<TreeFile> = preview
             .files
             .iter()
             .map(|f| TreeFile {
                 index: f.index,
-                path: f.path.clone(),
+                path: names
+                    .and_then(|n| n.path(f.index))
+                    .map_or_else(|| f.path.clone(), <[String]>::to_vec),
                 length: f.length,
                 have: None,
             })
@@ -223,8 +233,9 @@ impl Listed {
                 statuses.insert(f.index, status);
             }
         }
+        let build = if names.is_some() { build_whole } else { build_tree };
         Self {
-            top: Some(build_tree(files.clone())),
+            top: Some(build(files.clone())),
             files,
             statuses,
         }
@@ -302,6 +313,7 @@ impl GateView {
             start_now: true,
             ratio: Some(2.0),
             category: String::new(),
+            cat_by_hand: false,
             free: None,
             busy: false,
             last_hash: None,
@@ -317,6 +329,7 @@ impl GateView {
             file_lines: Lines::default(),
             opts_open: None,
             root_said: None,
+            names: names::Names::new(cx),
         }
     }
 
@@ -326,14 +339,14 @@ impl GateView {
         }
         let link = cx.new(|cx| {
             InputState::new(window, cx).placeholder(L(
-                "magnet:?xt=urn:btih:… or https://…/file.torrent",
-                "magnet:?xt=urn:btih:… или https://…/file.torrent",
+                "magnet:?… or https://….torrent",
+                "magnet:?… или https://….torrent",
             ))
         });
         let mask = cx.new(|cx| {
             InputState::new(window, cx).placeholder(L(
                 "mask: *.mkv, episode 0?, or /regex/",
-                "маска: *.mkv, серия 0?, или /регулярное/",
+                "маска: *.mkv, серия 0? или /regex/",
             ))
         });
         let root = cx.new(|cx| InputState::new(window, cx));
@@ -380,9 +393,12 @@ impl GateView {
         self.error = None;
         self.src_error = None;
         self.air_folder = None;
-        self.folder = dir;
-        self.by_hand = false;
+        // `--folder`: chosen already, for pictures.
+        let given = self.model.update(cx, |m, _| m.gate_folder.take());
+        self.by_hand = given.is_some();
+        self.folder = given.unwrap_or(dir);
         self.category.clear();
+        self.cat_by_hand = false;
         self.start_now = !adding.start_paused;
         self.adding = opts::Choice::from_settings(&adding);
         self.excluded.clear();
@@ -394,6 +410,7 @@ impl GateView {
         self.menus = Menus::default();
         self.opts_open = None;
         self.root_said = None;
+        self.names.reset(None, "");
         if let Some(i) = &self.inputs {
             i.link.update(cx, |s, cx| s.set_value("", window, cx));
             i.mask.update(cx, |s, cx| s.set_value("", window, cx));
@@ -443,8 +460,12 @@ impl GateView {
                         let same = this.last_hash.as_deref() == Some(p.info_hash.as_str());
                         this.last_hash = Some(p.info_hash.clone());
                         if !same {
-                            // Another torrent: «Имя папки» takes its name.
+                            // Another torrent: «Имя папки» takes its name, the files theirs.
                             this.root_said = None;
+                            let ending = this.ending(cx);
+                            this.names.reset(Some(&p), &ending);
+                        } else {
+                            this.names.look_again();
                         }
                         // The excluded names of Settings → Downloads leave files unticked.
                         this.excluded = match this.model.read(cx).snap.as_deref() {
@@ -467,8 +488,9 @@ impl GateView {
                                 this.sel = offered.into_iter().collect();
                             }
                         }
-                        this.listed = Rc::new(Listed::of(&p));
+                        this.list_files(&p);
                         this.preview = Some(Rc::new(p));
+                        this.file_by_masks(cx);
                     }
                     Err(e) => this.error = Some(format!("{e:#}")),
                 }
@@ -478,6 +500,29 @@ impl GateView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// A torrent whose files are known takes the category whose names or files it matches
+    /// (issue #19), unless one was chosen here; its folder follows, unless that was chosen too.
+    fn file_by_masks(&mut self, cx: &mut Context<Self>) {
+        if self.cat_by_hand || self.kind != Kind::Intake {
+            return;
+        }
+        let (Some(p), Some(snap)) = (self.preview.clone(), self.model.read(cx).snap.clone()) else {
+            return;
+        };
+        let cats = &snap.settings.categories;
+        let picked = opts::auto_category(cats, &p, &self.sel).unwrap_or_default();
+        if picked == self.category {
+            return;
+        }
+        self.category = picked;
+        if !self.by_hand {
+            let auto = self.adding.auto_tmm;
+            let dir = self.model.read(cx).add_folder(auto);
+            self.folder = opts::folder_of(auto, cats, &self.category, &dir);
+            self.load_free(cx);
+        }
     }
 
     /// Free space in Intake's folder.
@@ -506,6 +551,8 @@ impl GateView {
             return;
         }
         self.kind = kind;
+        // The two show a lone folder differently: what was opened by hand is not the same line.
+        self.toggled.clear();
         self.load(cx);
         self.load_free(cx);
         cx.notify();
@@ -521,18 +568,28 @@ impl GateView {
         true
     }
 
+    /// What unfinished files end in (Settings → Downloads): no file can be named so.
+    fn ending(&self, cx: &App) -> String {
+        let snap = self.model.read(cx).snap.as_ref();
+        snap.map(|s| s.settings.incomplete_suffix.clone()).unwrap_or_default()
+    }
+
     fn set_source(&mut self, s: Source, cx: &mut Context<Self>) {
         self.source = Some(s);
         self.sel.clear();
         self.last_hash = None;
+        self.names.reset(None, "");
         self.toggled.clear();
         self.load(cx);
         cx.notify();
     }
 
-    fn close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menus.close() {
             cx.notify();
+            return;
+        }
+        if self.close_names(window, cx) {
             return;
         }
         self.model.update(cx, |m, cx| m.open_gate(None, cx));
@@ -632,7 +689,9 @@ impl GateView {
         if m.is_empty() {
             return;
         }
-        let Some(p) = &self.preview else { return };
+        if self.preview.is_none() {
+            return;
+        }
         let re = match mask_matcher(&m) {
             Ok(re) => re,
             Err(_) => {
@@ -647,7 +706,9 @@ impl GateView {
                 return;
             }
         };
-        let hit: BTreeSet<u32> = p
+        // By the names in the tree, those given here too.
+        let hit: BTreeSet<u32> = self
+            .listed
             .files
             .iter()
             .filter(|f| re.is_match(&f.path.join("/")))
@@ -725,16 +786,25 @@ impl GateView {
     }
 
     fn add_options(&self, cx: &App) -> crate::api::AddOptions {
-        let mut opts = self
-            .adding
-            .options((!self.category.is_empty()).then(|| self.category.clone()));
+        // Chosen here, or by the files the dialog showed: that holds ("" is none). Before the
+        // files are known, and for Air, whose dialog offers none, the engine files it by them
+        // (issue #19).
+        let chosen = self.cat_by_hand || (self.preview.is_some() && self.kind == Kind::Intake);
+        let mut opts = self.adding.options(
+            (chosen || !self.category.is_empty()).then(|| self.category.clone()),
+        );
         opts.folder_name = self.folder_name(cx);
+        opts.renames = self.names.chosen();
         opts
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.can_start_early() {
             return self.start_early(cx);
+        }
+        // A name still in its box counts; one that cannot be holds the start back.
+        if !self.take_name(cx) {
+            return;
         }
         let (Some(p), Some(source)) = (self.preview.clone(), self.source.clone()) else {
             return;
@@ -1074,11 +1144,13 @@ impl GateView {
                 ),
             ),
         };
+        let id = match kind {
+            Kind::Intake => "gc-intake",
+            Kind::Air => "gc-air",
+        };
         div()
-            .id(match kind {
-                Kind::Intake => "gc-intake",
-                Kind::Air => "gc-air",
-            })
+            .id(id)
+            .debug_selector(move || id.into())
             .flex_1()
             .min_w_0()
             .flex()
@@ -1284,6 +1356,7 @@ impl GateView {
         editable: bool,
         statuses: &HashMap<u32, Status>,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = p.raise;
@@ -1311,6 +1384,9 @@ impl GateView {
                 };
                 let open = self.is_open(d, depth);
                 let id = d.id.clone();
+                let path = names::folder_path(d);
+                let under = path.clone();
+                let naming = self.name_field(&path, window, p, cx);
                 let label = div()
                     .flex()
                     .items_center()
@@ -1324,7 +1400,8 @@ impl GateView {
                         )
                         .mr(px(2.)),
                     )
-                    .child(div().min_w_0().truncate().child(d.name.clone()));
+                    .child(div().min_w_0().truncate().child(d.name.clone()))
+                    .children(self.name_buttons(&path, None, p, cx));
                 let all_on = on.len() == files.len();
                 let twisty_hover = p.raise_2;
                 let row = div()
@@ -1362,6 +1439,7 @@ impl GateView {
                                 12.,
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.leave_names(&under);
                                 if !this.toggled.remove(&id) {
                                     this.toggled.insert(id.clone());
                                 }
@@ -1369,41 +1447,48 @@ impl GateView {
                             })),
                     )
                     .map(|this| {
-                        if editable {
+                        if let Some(field) = naming {
+                            this.child(named(theme::check_box(all_on, !on.is_empty(), p), field))
+                        } else if editable {
                             let files = files.clone();
+                            let tick = check(
+                                SharedString::from(format!("ft-ck-{}", d.id)),
+                                all_on,
+                                !on.is_empty(),
+                                label,
+                                p,
+                            );
                             this.child(
-                                check(
-                                    SharedString::from(format!("ft-ck-{}", d.id)),
-                                    all_on,
-                                    !on.is_empty(),
-                                    label,
-                                    p,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        for f in &files {
-                                            if all_on {
-                                                this.sel.remove(f);
-                                            } else {
-                                                this.sel.insert(*f);
+                                self.name_focus(tick, &path)
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            for f in &files {
+                                                if all_on {
+                                                    this.sel.remove(f);
+                                                } else {
+                                                    this.sel.insert(*f);
+                                                }
                                             }
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
+                                            cx.notify();
+                                        },
+                                    )),
                             )
                         } else {
                             this.child(label.flex_1())
                         }
                     })
                     .child(size_cell(bytes(size), p));
-                row.into_any_element()
+                let selector = format!("g-dir-{}", path.join("/"));
+                self.name_line(row, path, cx)
+                    .debug_selector(move || selector)
+                    .into_any_element()
             }
             Line::File(f, depth) => {
                 let name = f.path.last().cloned().unwrap_or_default();
                 let on = !editable || self.sel.contains(&f.index);
                 let index = f.index;
+                let naming = self.name_field(&f.path, window, p, cx);
                 let row = div()
                     .id(SharedString::from(format!("ft-f-{}", f.index)))
                     .flex()
@@ -1416,26 +1501,39 @@ impl GateView {
                     .text_size(theme::fs(13.))
                     .hover(move |s| s.bg(hover))
                     .map(|this| {
-                        if editable {
-                            this.child(
-                                check(
-                                    SharedString::from(format!("ft-fc-{}", f.index)),
-                                    on,
-                                    false,
+                        if let Some(field) = naming {
+                            this.child(named(theme::check_box(on, false, p), field))
+                        } else if editable {
+                            let label = div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .child(
                                     div()
+                                        .min_w_0()
                                         .text_color(if on { p.text } else { p.text_3 })
                                         .child(name.clone()),
-                                    p,
                                 )
-                                .flex_1()
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if !this.sel.remove(&index) {
-                                            this.sel.insert(index);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
+                                .children(self.name_buttons(&f.path, Some(index), p, cx));
+                            let tick = check(
+                                SharedString::from(format!("ft-fc-{}", f.index)),
+                                on,
+                                false,
+                                label,
+                                p,
+                            );
+                            this.child(
+                                self.name_focus(tick, &f.path)
+                                    .flex_1()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if !this.sel.remove(&index) {
+                                                this.sel.insert(index);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                             )
                         } else {
                             this.child(div().flex_1().min_w_0().truncate().child(name.clone()))
@@ -1472,12 +1570,26 @@ impl GateView {
                             )
                         },
                     )
+                    .children(self.there_tag(index, f.length, p))
                     .child(size_cell(bytes(f.length), p));
-                row.debug_selector(move || format!("g-file-{index}"))
+                self.name_line(row, f.path.clone(), cx)
+                    .debug_selector(move || format!("g-file-{index}"))
                     .into_any_element()
             }
         }
     }
+}
+
+/// A line whose name is being changed: its tick, still to be seen, and the box.
+fn named(tick: Div, field: Div) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(tick)
+        .child(field)
 }
 
 /// `.ft-sz`.
@@ -1502,6 +1614,8 @@ impl Render for GateView {
         let opened = self.focus.sync(gate.is_some(), window, cx);
         self.ensure_inputs(window, cx);
         self.sync_root(window, cx);
+        self.names_for_pictures(window, cx);
+        self.look_there(cx);
         let mut fresh = opened;
         if gate != self.seen {
             self.seen = gate.clone();
@@ -1600,7 +1714,10 @@ impl Render for GateView {
             } else if air {
                 air_ready
             } else {
-                !self.sel.is_empty() && !self.folder.is_empty() && self.root_problem(cx).is_none()
+                !self.sel.is_empty()
+                    && !self.folder.is_empty()
+                    && self.root_problem(cx).is_none()
+                    && !self.names.refused()
             };
 
         let n_files = |n: usize| count(n as u64, ["file", "files"], ["файл", "файла", "файлов"]);
@@ -1982,26 +2099,36 @@ impl Render for GateView {
                 // used to move the list one moment and the dialog the next). A very long list
                 // keeps a box of its own.
                 let grows = lines.len() <= ROWS_GROW;
+                self.names.in_a_box = !grows;
                 let rows = if grows {
                     div().children(
                         lines
                             .iter()
-                            .map(|l| self.tree_row(*l, !air, &listed.statuses, &p, cx)),
+                            .map(|l| self.tree_row(*l, !air, &listed.statuses, &p, window, cx)),
                     )
                 } else {
                     let scroll = &self.files_scroll;
+                    // The name being changed is drawn wherever its line is.
+                    let held = self.names.held(window).and_then(|path| {
+                        lines.iter().position(|l| match l {
+                            Line::Dir(d, _) => {
+                                path.last() == Some(&d.name) && names::folder_path(d) == path
+                            }
+                            Line::File(f, _) => f.path == path,
+                        })
+                    });
                     let part = self.file_lines.part(
                         scroll,
                         lines.len(),
                         30.,
                         |i| lines[i].key(),
-                        None,
+                        held,
                         window,
                     );
                     let drawn = lines[part.range.clone()]
                         .iter()
                         .map(|l| {
-                            let row = self.tree_row(*l, !air, &listed.statuses, &p, cx);
+                            let row = self.tree_row(*l, !air, &listed.statuses, &p, window, cx);
                             (l.key(), row)
                         })
                         .collect();
@@ -2088,6 +2215,7 @@ impl Render for GateView {
             .flex_col()
             .child(inner_body)
             .children(scroll_thumb(&self.body_scroll, p.line_2))
+            .children(self.names_menu(window, &p, cx))
             .into_any_element();
 
         let footer = self.source.as_ref().map(|source| {
@@ -2098,6 +2226,7 @@ impl Render for GateView {
                     .font_features(theme::tnum())
                     .text_color(p.text_2)
                     .child(summary.clone())
+                    .children(self.names_line(&p))
                     .into_any_element(),
             ];
             if preview.is_some() && !matches!(source, Source::File(_)) {
@@ -2391,6 +2520,7 @@ impl GateView {
                 cx,
                 |this: &mut Self| &mut this.menus,
                 Rc::new(move |this: &mut Self, i, _, cx| {
+                    this.cat_by_hand = true;
                     if i == 0 {
                         this.category.clear();
                     } else if let Some(c) = cats.get(i - 1) {

@@ -2,6 +2,7 @@
 # Builds BoltTorrent.app on a Mac, and with --dmg the disk image people download.
 #
 #   tools/mac/build.sh                 # dist/mac/BoltTorrent.app for this Mac's processor
+#   tools/mac/build.sh --arch arm64    # Apple silicon, or --arch x86_64 for Intel
 #   tools/mac/build.sh --universal     # for Apple silicon and Intel in one app
 #   tools/mac/build.sh --dmg           # and dist/mac/bolttorrent-<version>-macos-<arch>.dmg
 #   tools/mac/build.sh --dmg --lang ru # with Russian words in its window (tools/mac/dmg)
@@ -18,10 +19,20 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/tools/mac
 out=$root/dist/mac
-universal= dmg= build=1 sign= lang=en profile=release
+arch= dmg= build=1 sign= lang=en profile=release
 while [ $# -gt 0 ]; do
     case $1 in
-        --universal) universal=1 ;;
+        --universal|--arch)
+            [ -z "$arch" ] || { echo "build.sh: choose --universal or one --arch" >&2; exit 2; }
+            if [ "$1" = --universal ]; then
+                arch=universal
+            else
+                case ${2:-} in
+                    arm64|x86_64) arch=$2; shift ;;
+                    *) echo "build.sh: --arch expects arm64 or x86_64" >&2; exit 2 ;;
+                esac
+            fi
+            ;;
         --local) profile=local ;;
         --dmg) dmg=1 ;;
         --no-build) build= ;;
@@ -45,17 +56,16 @@ version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$root/crates/bolttorrent_d
 commit=$(cat "$root/.commit" 2>/dev/null || git -C "$root" rev-parse --short HEAD 2>/dev/null || true)
 
 # ---- the program ---------------------------------------------------------------------------------
-if [ -n "$universal" ]; then
-    arch=universal
-    triples="aarch64-apple-darwin x86_64-apple-darwin"
-else
-    arch=$(uname -m)
-    triples=
-fi
+case $arch in
+    arm64) triples=aarch64-apple-darwin ;;
+    x86_64) triples=x86_64-apple-darwin ;;
+    universal) triples="aarch64-apple-darwin x86_64-apple-darwin" ;;
+    '') arch=$(uname -m); triples= ;;
+esac
 if [ -n "$build" ]; then
     say "bolttorrent $version ($arch, $profile)"
     cd "$root"
-    if [ -n "$universal" ]; then
+    if [ -n "$triples" ]; then
         for t in $triples; do
             if command -v rustup >/dev/null; then rustup target add "$t" >/dev/null 2>&1 || true; fi
             cargo build --locked --profile "$profile" --target "$t" -p bolttorrent-desktop
@@ -69,12 +79,19 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app=$work/BoltTorrent.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-if [ -n "$universal" ]; then
+if [ "$arch" = universal ]; then
     set --
     for t in $triples; do set -- "$@" "$target/$t/$profile/bolttorrent"; done
     lipo -create "$@" -output "$app/Contents/MacOS/bolttorrent"
 else
-    cp "$target/$profile/bolttorrent" "$app/Contents/MacOS/bolttorrent"
+    program=$target/$profile/bolttorrent
+    if [ -n "$triples" ]; then program=$target/$triples/$profile/bolttorrent; fi
+    cp "$program" "$app/Contents/MacOS/bolttorrent"
+    actual=$(lipo -archs "$app/Contents/MacOS/bolttorrent")
+    if [ "$actual" != "$arch" ]; then
+        echo "build.sh: expected $arch, got $actual" >&2
+        exit 1
+    fi
 fi
 
 # ---- the bundle ----------------------------------------------------------------------------------

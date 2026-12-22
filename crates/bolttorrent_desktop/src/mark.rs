@@ -255,6 +255,7 @@ mod tests {
             next_announce_secs: None,
             error: error.map(str::to_owned),
             contacted: true,
+            updating: false,
             warning: None,
         }
     }

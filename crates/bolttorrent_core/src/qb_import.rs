@@ -70,12 +70,34 @@ pub struct Found {
     pub torrent: Vec<u8>,
     /// Its category there; the caller makes it when BoltTorrent has none of that name.
     pub category: Option<String>,
+    /// qBittorrent managed it automatically (its `qBt-savePath` is empty: `useAutoTMM =
+    /// savePath.isEmpty()` in `bencoderesumedatastorage.cpp`). `request` has it in manual mode:
+    /// the caller turns automatic mode on only where that leaves its files where they are.
+    pub auto_tmm: bool,
     /// `source` is empty: the caller writes `torrent` somewhere and names the file.
     pub request: AddRequest,
+    /// Which of its limits (ratio, seeding time, inactive time, action) were "Default" there:
+    /// its category's, else the global ones (`follow_category`).
+    defaults: [bool; 4],
     /// The files qBittorrent has in full, where they must be now. Empty for an unfinished one.
     files: Vec<(PathBuf, u64)>,
+    /// Every file of it with its place among the pieces, for `Carried::have`. Empty when the
+    /// places are not known.
+    spans: Vec<Span>,
+    piece_length: u64,
+    pieces: u32,
     /// The folder they are in: the torrent's own folder, else the save path.
     content: PathBuf,
+}
+
+/// A file of the torrent: where it must be now and where its bytes are in the torrent.
+#[derive(Debug)]
+struct Span {
+    path: PathBuf,
+    offset: u64,
+    length: u64,
+    /// Chosen in qBittorrent.
+    wanted: bool,
 }
 
 impl Found {
@@ -99,6 +121,179 @@ impl Found {
     pub fn beside(&self) -> Option<PathBuf> {
         beside(&self.content, &self.files)
     }
+
+    /// qBittorrent's map of the pieces it has, kept only as far as the disk agrees: every file
+    /// a piece of the map lies in must be there (by its name or with `.!qB`) and long enough
+    /// for it. A file it does not download that is not there takes its pieces out of the map;
+    /// one it downloads, the whole map: a drive not connected, a folder moved by hand. Then the
+    /// first check reads everything, as before. Nothing is written.
+    fn look_at_pieces(&mut self) {
+        let Some(carried) = self.request.opts.carried.as_deref_mut() else {
+            return;
+        };
+        let Some(map) = carried.have.as_deref_mut() else {
+            return;
+        };
+        if self.spans.is_empty() || !agrees(map, &self.spans, self.piece_length, self.pieces) {
+            carried.have = None;
+        }
+    }
+
+    /// Its limits that were "Default" in qBittorrent follow its category here where the
+    /// category has a value of its own (qBittorrent: torrent → category → global); the others
+    /// keep qBittorrent's global values as their own, as read.
+    pub fn follow_category(&mut self, share: &crate::share::CategoryShare) {
+        let [ratio, time, inactive, action] = self.defaults;
+        let Some(carried) = self.request.opts.carried.as_deref_mut() else {
+            return;
+        };
+        let limits = &mut carried.limits;
+        if ratio && !share.ratio.is_global() {
+            limits.ratio = LimitChoice::Global;
+        }
+        if time && !share.seed_time_mins.is_global() {
+            limits.seed_time_mins = LimitChoice::Global;
+        }
+        if inactive && !share.inactive_mins.is_global() {
+            limits.inactive_mins = LimitChoice::Global;
+        }
+        if action && share.action.is_some() {
+            limits.action = None;
+        }
+    }
+}
+
+/// `Found::look_at_pieces` for one map. False: the map is not to be taken.
+fn agrees(map: &mut [u8], spans: &[Span], piece_length: u64, pieces: u32) -> bool {
+    if piece_length == 0 || map.len() != (pieces as usize).div_ceil(8) {
+        return false;
+    }
+    for span in spans.iter().filter(|s| s.length > 0) {
+        let end = span.offset.saturating_add(span.length);
+        let (first, last) = (span.offset / piece_length, (end - 1) / piece_length);
+        if last >= u64::from(pieces) {
+            return false;
+        }
+        let Some(furthest) = (first..=last).rev().find(|&p| has_piece(map, p)) else {
+            continue;
+        };
+        // How far into the file the pieces of the map go.
+        let needed = ((furthest + 1) * piece_length).min(end) - span.offset;
+        let len = crate::disk::names_of(&span.path, &Default::default()).iter().find_map(|p| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            m.is_file().then_some(m.len())
+        });
+        if len.is_some_and(|len| len >= needed && len <= span.length) {
+            continue;
+        }
+        if span.wanted {
+            return false;
+        }
+        for p in first..=last {
+            map[(p / 8) as usize] &= !(0x80 >> (p % 8));
+        }
+    }
+    map.iter().any(|&b| b != 0)
+}
+
+/// Where each file of a .torrent begins among its bytes, by index, padding files counted.
+fn file_offsets(torrent: &[u8]) -> Option<Vec<u64>> {
+    let root = parse(torrent)?;
+    let info = root.get("info")?;
+    let Some(Node::List(files)) = info.get("files") else {
+        return Some(vec![0]);
+    };
+    let mut at = 0u64;
+    files
+        .iter()
+        .map(|f| {
+            let here = at;
+            at = at.checked_add(u64::try_from(f.number("length")?).ok()?)?;
+            Some(here)
+        })
+        .collect()
+}
+
+/// What a category of qBittorrent's `categories.json` becomes here, and what of it could not
+/// come over.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct QbCategory {
+    /// Its folder; None when it has none, or one relative to qBittorrent's default save path.
+    pub folder: Option<PathBuf>,
+    pub rules: crate::category::CategoryRules,
+    /// Its action removed torrents (with or without their files): it stops them here. Nothing
+    /// is removed on the word of another program's settings.
+    pub removal_stopped: bool,
+    /// Its folder for incomplete downloads could not be said here (one relative to
+    /// qBittorrent's own, while BoltTorrent has none to put it in): it follows the global one.
+    pub download_path_lost: bool,
+}
+
+/// A category of qBittorrent 5.x (`CategoryOptions::fromJSON`): `save_path`, `download_path`
+/// (null: the global one, false: none, true or a path: on), and the share limits (-2 or absent:
+/// the global value, -1: none), `share_limit_action` and `share_limits_mode`. `incomplete`:
+/// BoltTorrent's global folder for incomplete downloads, for a path relative to qBittorrent's.
+pub fn category(name: &str, one: &serde_json::Value, incomplete: Option<&Path>) -> QbCategory {
+    use crate::category::DownloadPath;
+    let mut out = QbCategory {
+        folder: one["save_path"]
+            .as_str()
+            .map(own_path)
+            .filter(|p| p.is_absolute()),
+        ..QbCategory::default()
+    };
+    let path = |p: &str| {
+        let p = own_path(p);
+        if p.as_os_str().is_empty() {
+            incomplete.map(|i| i.join(name))
+        } else if p.is_absolute() {
+            Some(p)
+        } else {
+            incomplete.map(|i| i.join(p))
+        }
+    };
+    let download = match &one["download_path"] {
+        serde_json::Value::Bool(false) => Some(Some(DownloadPath::Off)),
+        serde_json::Value::Bool(true) => Some(path("").map(DownloadPath::Folder)),
+        serde_json::Value::String(p) => Some(path(p).map(DownloadPath::Folder)),
+        _ => None,
+    };
+    match download {
+        Some(Some(d)) => out.rules.download_path = d,
+        Some(None) => out.download_path_lost = true,
+        None => {}
+    }
+    let share = &mut out.rules.share;
+    if let Some(r) = one["ratio_limit"].as_f64() {
+        share.ratio = match r {
+            r if r <= -2. => LimitChoice::Global,
+            r if r < 0. => LimitChoice::Unlimited,
+            r if r.is_finite() && r <= 9998. => LimitChoice::Own(r as f32),
+            _ => LimitChoice::Global,
+        };
+    }
+    let mins = |key: &str| match one[key].as_i64() {
+        Some(-1) => LimitChoice::Unlimited,
+        Some(n) if n >= 0 => u32::try_from(n).map_or(LimitChoice::Global, LimitChoice::Own),
+        _ => LimitChoice::Global,
+    };
+    share.seed_time_mins = mins("seeding_time_limit");
+    share.inactive_mins = mins("inactive_seeding_time_limit");
+    share.action = match one["share_limit_action"].as_str() {
+        Some("Stop") => Some(ShareAction::Stop),
+        Some("EnableSuperSeeding") => Some(ShareAction::SuperSeed),
+        Some("Remove" | "RemoveWithContent") => {
+            out.removal_stopped = true;
+            Some(ShareAction::Stop)
+        }
+        _ => None,
+    };
+    share.match_all = match one["share_limits_mode"].as_str() {
+        Some("MatchAll") => Some(true),
+        Some("MatchAny") => Some(false),
+        _ => None,
+    };
+    out
 }
 
 /// `Found::beside`: the folders next to `content` (links are not followed), each looked at for
@@ -173,7 +368,9 @@ pub fn read(backup: &Path, hash: &str, global: GlobalLimits) -> anyhow::Result<F
         "qBittorrent has only its magnet link yet, not its list of files"
     );
     let torrent = file("torrent")?;
-    take(&resume, &torrent, global)
+    let mut found = take(&resume, &torrent, global)?;
+    found.look_at_pieces();
+    Ok(found)
 }
 
 /// The same from the bytes of the two files.
@@ -214,7 +411,7 @@ fn take(resume: &[u8], torrent: &[u8], global: GlobalLimits) -> anyhow::Result<F
     let high_files = wanted.iter().copied().filter(|&i| priority(i) >= 6).collect();
     let all = wanted.len() == meta.files.len();
 
-    let complete = has_all_pieces(&r, meta.pieces);
+    let (map, complete) = pieces_had(&r, meta.pieces);
 
     let flag = |key: &str| r.number(key) == Some(1);
     let (paused, managed) = (flag("paused"), flag("auto_managed"));
@@ -235,6 +432,16 @@ fn take(resume: &[u8], torrent: &[u8], global: GlobalLimits) -> anyhow::Result<F
         Some(text) => text,
         None => r.number("qBt-ratioLimit").unwrap_or(-2000) as f64 / 1000.,
     };
+    let default_action = !matches!(
+        r.text("qBt-shareLimitAction").as_deref(),
+        Some("Stop" | "Remove" | "RemoveWithContent" | "EnableSuperSeeding")
+    );
+    let defaults = [
+        ratio <= -2.,
+        r.number("qBt-seedingTimeLimit").unwrap_or(-2) == -2,
+        r.number("qBt-inactiveSeedingTimeLimit").unwrap_or(-2) == -2,
+        default_action,
+    ];
     let limits = SeedLimits {
         ratio: if ratio <= -2. {
             own_or_none(global.ratio)
@@ -255,6 +462,7 @@ fn take(resume: &[u8], torrent: &[u8], global: GlobalLimits) -> anyhow::Result<F
         .text("qBt-savePath")
         .map(|p| own_path(&p))
         .filter(|p| !complete && p.is_absolute() && !crate::adding::same_folder(p, &base));
+    let auto_tmm = r.text("qBt-savePath").is_none_or(|p| p.trim().is_empty());
 
     let own_name = r.text("qBt-name").filter(|n| !n.trim().is_empty());
     let category = r.text("qBt-category").filter(|c| !c.trim().is_empty());
@@ -279,23 +487,49 @@ fn take(resume: &[u8], torrent: &[u8], global: GlobalLimits) -> anyhow::Result<F
         super_seeding: flag("super_seeding"),
         forced: !paused && !managed,
         final_folder,
+        // A v2-only torrent has pieces of every file apart: not this map.
+        have: map.filter(|_| !meta.v2_only),
+        // qBittorrent names unfinished files `.!qB`: they are found by that name here, and take
+        // the chosen ending once the download is in its session (`engine/endings.rs`).
+        incomplete_suffix: None,
+        suffixes_before: Vec::new(),
+    };
+    let on_disk = |f: &crate::engine::PreviewFile| {
+        let path = carried.renames.get(&f.index).unwrap_or(&f.path);
+        path.iter().fold(content.clone(), |p, c| p.join(c))
     };
     let files = meta
         .files
         .iter()
         .filter(|f| complete && priority(f.index) > 0)
-        .map(|f| {
-            let path = carried.renames.get(&f.index).unwrap_or(&f.path);
-            (path.iter().fold(content.clone(), |p, c| p.join(c)), f.length)
-        })
+        .map(|f| (on_disk(f), f.length))
         .collect();
+    let offsets = file_offsets(&torrent);
+    let spans = meta
+        .files
+        .iter()
+        .map(|f| {
+            Some(Span {
+                path: on_disk(f),
+                offset: *offsets.as_ref()?.get(f.index)?,
+                length: f.length,
+                wanted: priority(f.index) > 0,
+            })
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     Ok(Found {
         info_hash: meta.info_hash.clone(),
         files,
+        spans,
+        piece_length: u64::from(meta.piece_length),
+        pieces: meta.pieces,
         content,
         name: own_name.unwrap_or_else(|| meta.name.clone()),
         torrent,
         category: category.clone(),
+        auto_tmm,
+        defaults,
         request: AddRequest {
             source: Source::File(PathBuf::new()),
             kind: Kind::Intake,
@@ -306,47 +540,66 @@ fn take(resume: &[u8], torrent: &[u8], global: GlobalLimits) -> anyhow::Result<F
             opts: AddOptions {
                 layout: Some(layout),
                 auto_tmm: Some(false),
-                category,
+                // As it was there, none included: the masks of issue #19 do not file it.
+                category: Some(category.unwrap_or_default()),
                 stop_condition: Some(StopCondition::None),
                 add_to_top: Some(false),
                 skip_check: complete,
                 files_chosen: true,
                 carried: Some(Box::new(carried)),
                 folder_name: root,
+                ..AddOptions::default()
             },
         },
     })
 }
 
-/// Libtorrent resume data v1 has a byte of flags per piece (bit 0 = have), v2 a packed
-/// MSB-first map. Without a version the lengths distinguish them, except for one piece.
-fn has_all_pieces(resume: &Node<'_>, count: u32) -> bool {
+/// The pieces qBittorrent has, as a map packed the way a `.bitv` keeps it, and whether it has
+/// all of them. Libtorrent resume data v1 has a byte of flags per piece (bit 0 = have), v2 a
+/// packed MSB-first map (libtorrent 2.x). Without a version the lengths distinguish them,
+/// except for one piece. A map of another length or kind is none: the files are checked.
+fn pieces_had(resume: &Node<'_>, count: u32) -> (Option<Box<[u8]>>, bool) {
     let count = count as usize;
     if count == 0 {
-        return false;
+        return (None, false);
     }
     let pieces = match resume.get("pieces") {
         // Only fall back to the old flag if there is no map at all. A damaged or partial
         // map must trigger a check even if qBittorrent once called the torrent finished.
-        None => return resume.number("qBt-seedStatus") == Some(1),
+        None => return (None, resume.number("qBt-seedStatus") == Some(1)),
         Some(Node::Bytes(bytes)) => *bytes,
-        _ => return false,
+        _ => return (None, false),
     };
-    let flags = || pieces.len() == count && pieces.iter().all(|p| p & 1 != 0);
-    let packed = || {
-        if pieces.len() != count.div_ceil(8) {
-            return false;
-        }
-        let (whole, tail) = (count / 8, count % 8);
-        pieces[..whole].iter().all(|&b| b == 0xff)
-            && (tail == 0 || pieces[whole].leading_ones() >= tail as u32)
-    };
+    let (flags, packed) = (pieces.len() == count, pieces.len() == count.div_ceil(8));
+    let mut map = vec![0u8; count.div_ceil(8)];
     match resume.get("file-version") {
-        Some(Node::Int(1)) => flags(),
-        Some(Node::Int(2)) => packed(),
-        None => flags() || packed(),
-        _ => false,
+        // One piece, no version: bit 0 in the one layout, bit 7 in the other.
+        None if flags && packed => {
+            if pieces[0] & 0x81 != 0 {
+                map[0] = 0x80;
+            }
+        }
+        Some(Node::Int(1)) | None if flags => {
+            for (piece, _) in pieces.iter().enumerate().filter(|(_, p)| *p & 1 != 0) {
+                map[piece / 8] |= 0x80 >> (piece % 8);
+            }
+        }
+        Some(Node::Int(2)) | None if packed => {
+            map.copy_from_slice(pieces);
+            // The bits past the last piece mean nothing.
+            if !count.is_multiple_of(8) {
+                map[count / 8] &= 0xff << (8 - count % 8);
+            }
+        }
+        _ => return (None, false),
     }
+    let complete = (0..count as u64).all(|p| has_piece(&map, p));
+    (Some(map.into_boxed_slice()), complete)
+}
+
+/// Whether a packed map has `piece`.
+fn has_piece(map: &[u8], piece: u64) -> bool {
+    map[(piece / 8) as usize] & (0x80 >> (piece % 8)) != 0
 }
 
 fn own_or_none<T>(v: Option<T>) -> LimitChoice<T> {
@@ -700,6 +953,140 @@ mod tests {
     }
 
     #[test]
+    fn both_layouts_give_the_map_of_a_bitv() {
+        let map = |version: Option<i64>, count, pieces: &[u8]| {
+            let mut keys = vec![("pieces", string(pieces))];
+            keys.extend(version.map(|v| ("file-version", num(v))));
+            let r = resume(&keys);
+            pieces_had(&parse(&r).unwrap(), count).0.map(Vec::from)
+        };
+        // One byte a piece: bit 0 is "have", bit 1 "verified" alone is not.
+        assert_eq!(map(Some(1), 3, &[1, 2, 3]), Some(vec![0xa0]));
+        assert_eq!(map(None, 10, &[1; 10]), Some(vec![0xff, 0xc0]));
+        // Packed: as it is, without the bits past the last piece.
+        assert_eq!(map(Some(2), 13, &[0xf7, 0xb7]), Some(vec![0xf7, 0xb0]));
+        assert_eq!(map(None, 16, &[0x0f, 0x01]), Some(vec![0x0f, 0x01]));
+        assert_eq!(map(None, 1, &[0x80]), Some(vec![0x80]));
+        assert_eq!(map(None, 1, &[0x40]), Some(vec![0]));
+        // Of another length or version: none, and the files are checked.
+        assert_eq!(map(Some(2), 13, &[0xff; 13]), None);
+        assert_eq!(map(Some(1), 13, &[0xff; 2]), None);
+        assert_eq!(map(Some(3), 13, &[0xff; 2]), None);
+        assert_eq!(map(None, 13, &[0xff; 3]), None);
+        assert_eq!(map(None, 0, &[]), None);
+    }
+
+    const SHOW: &[u8] = include_bytes!("../tests/data/qb_import/show.torrent");
+    const COMPLETE: &[u8] = include_bytes!("../tests/data/qb_import/complete.fastresume");
+    const PARTIAL: &[u8] = include_bytes!("../tests/data/qb_import/partial.fastresume");
+
+    /// Resume data libtorrent wrote, with `keys` put in place of its own.
+    fn changed(raw: &[u8], keys: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let Some(Node::Dict(entries)) = parse(raw) else {
+            panic!("not a dictionary");
+        };
+        let mut all: BTreeMap<Vec<u8>, Vec<u8>> = entries
+            .iter()
+            .map(|(k, _, r)| (k.to_vec(), raw[r.clone()].to_vec()))
+            .collect();
+        for (k, v) in keys {
+            all.insert(k.as_bytes().to_vec(), v.clone());
+        }
+        let mut out = vec![b'd'];
+        for (k, v) in all {
+            out.extend(string(&k));
+            out.extend(v);
+        }
+        out.push(b'e');
+        out
+    }
+
+    /// Real resume data of libtorrent 2 (`tests/data/qb_import`): 13 pieces, the map packed.
+    #[test]
+    fn resume_data_of_libtorrent_2_brings_its_map() {
+        let take_real = |raw: &[u8]| {
+            let r = changed(raw, &[("save_path", text(FOLDER))]);
+            take(&r, SHOW, GlobalLimits::default()).unwrap()
+        };
+        let complete = take_real(COMPLETE);
+        assert!(complete.request.opts.skip_check);
+        assert_eq!(carried(&complete).have.as_deref(), Some(&[0xff, 0xf8][..]));
+        assert!(carried(&complete).finished_unix.is_some());
+        assert_eq!(complete.files.len(), 2);
+        let partial = take_real(PARTIAL);
+        assert!(!partial.request.opts.skip_check);
+        assert_eq!(carried(&partial).have.as_deref(), Some(&[0xf7, 0xb0][..]));
+        assert_eq!(carried(&partial).finished_unix, None);
+        assert!(partial.files.is_empty());
+        assert!(partial.request.start_paused, "stopped there, stopped here");
+        // The places of the files among the pieces.
+        let spans: Vec<(u64, u64)> = partial.spans.iter().map(|s| (s.offset, s.length)).collect();
+        assert_eq!(spans, [(0, 200_000), (200_000, 10_000)]);
+    }
+
+    /// The map comes over only as far as the files on the disk can hold it: a file it downloads
+    /// that is not there, or too short or too long for the pieces the map has of it, leaves the
+    /// whole map behind; one it does not download takes only its own pieces out.
+    #[test]
+    fn the_map_comes_over_only_where_the_files_are() {
+        let case = |raw: &[u8], keys: &[(&str, Vec<u8>)], files: &[(&str, u64)]| {
+            let tmp = tempfile::tempdir().unwrap();
+            let backup = tmp.path().join("BT_backup");
+            let show = tmp.path().join("Show");
+            std::fs::create_dir_all(&backup).unwrap();
+            std::fs::create_dir_all(&show).unwrap();
+            for (name, len) in files {
+                let file = std::fs::File::create(show.join(name)).unwrap();
+                file.set_len(*len).unwrap();
+            }
+            let folder = tmp.path().to_string_lossy().replace('\\', "/");
+            let mut keys = keys.to_vec();
+            keys.push(("save_path", text(&folder)));
+            let hash = info_hash(SHOW).unwrap();
+            std::fs::write(backup.join(format!("{hash}.torrent")), SHOW).unwrap();
+            std::fs::write(backup.join(format!("{hash}.fastresume")), changed(raw, &keys)).unwrap();
+            let found = read(&backup, &hash, GlobalLimits::default()).unwrap();
+            let have = carried(&found).have.as_deref().map(<[u8]>::to_vec);
+            // Looked at while the files are there.
+            let lost = found.files_lost();
+            (have, Seen { found, lost })
+        };
+        struct Seen {
+            found: Found,
+            lost: bool,
+        }
+        let partial = Some(vec![0xf7, 0xb0]);
+        // Partial: b.txt holds none of its pieces, so it need not be there.
+        assert_eq!(case(PARTIAL, &[], &[("a.bin", 200_000)]).0, partial);
+        assert_eq!(case(PARTIAL, &[], &[("a.bin.!qB", 200_000)]).0, partial, "unfinished");
+        assert_eq!(case(PARTIAL, &[], &[]).0, None, "a.bin is not there");
+        assert_eq!(case(PARTIAL, &[], &[("a.bin", 11 * 16_384)]).0, None, "too short");
+        assert_eq!(case(PARTIAL, &[], &[("a.bin", 200_001)]).0, None, "too long");
+        // Complete.
+        let both = [("a.bin", 200_000), ("b.txt", 10_000)];
+        let (have, seen) = case(COMPLETE, &[], &both);
+        assert_eq!(have, Some(vec![0xff, 0xf8]));
+        assert!(seen.found.request.opts.skip_check && !seen.lost);
+        let (have, seen) = case(COMPLETE, &[], &both[..1]);
+        assert_eq!(have, None, "b.txt is chosen and not there");
+        assert!(seen.lost);
+        // b.txt not chosen there and not here: its piece, shared with a.bin, is fetched again.
+        let priorities = ("file_priority", listed([num(4), num(0)].into_iter()));
+        let (have, seen) = case(COMPLETE, &[priorities], &both[..1]);
+        assert_eq!(have, Some(vec![0xff, 0xf0]));
+        assert_eq!(seen.found.request.only_files.as_deref(), Some(&[0][..]));
+        assert!(!seen.lost);
+        // A damaged map is no map.
+        let short = ("pieces", string(&[0xff]));
+        let (have, seen) = case(COMPLETE, &[short], &both);
+        assert_eq!(have, None);
+        assert!(!seen.found.request.opts.skip_check);
+        // One without a piece saves no reading.
+        let none = ("pieces", string(&[0, 0]));
+        assert_eq!(case(PARTIAL, &[none], &both).0, None);
+    }
+
+    #[test]
     fn a_bad_map_cannot_fall_back_to_seed_status() {
         for pieces in [string(&[]), num(1), listed([num(1)].into_iter())] {
             let f = found(&[("pieces", pieces), ("qBt-seedStatus", num(1))]);
@@ -917,6 +1304,94 @@ mod tests {
             ("qBt-shareLimitAction", text("RemoveWithContent")),
         ]);
         assert_eq!((l.ratio, l.action), (LimitChoice::Own(0.75), Some(ShareAction::Stop)));
+    }
+
+    /// Issue #27: "Default" limits follow the category where it has values of its own; the
+    /// rest keep qBittorrent's global values, and the torrent's own stay its own.
+    #[test]
+    fn default_limits_follow_the_category_that_has_them() {
+        use crate::share::CategoryShare;
+        let ini = "[BitTorrent]\r\nSession\\GlobalMaxRatio=1.5\r\nSession\\GlobalMaxSeedingMinutes=600\r\n";
+        let global = GlobalLimits::from_ini(ini);
+        let serials = CategoryShare {
+            ratio: LimitChoice::Own(3.0),
+            action: Some(ShareAction::SuperSeed),
+            ..CategoryShare::default()
+        };
+        let mut f = take(&resume(&[]), &folder_torrent(), global).unwrap();
+        f.follow_category(&serials);
+        let l = carried(&f).limits;
+        assert_eq!(
+            (l.ratio, l.seed_time_mins, l.action),
+            (LimitChoice::Global, LimitChoice::Own(600), None)
+        );
+        let own = [
+            ("qBt-ratioLimit", num(500)),
+            ("qBt-shareLimitAction", text("Stop")),
+        ];
+        let mut f = take(&resume(&own), &folder_torrent(), global).unwrap();
+        f.follow_category(&serials);
+        let l = carried(&f).limits;
+        assert_eq!((l.ratio, l.action), (LimitChoice::Own(0.5), Some(ShareAction::Stop)));
+        // A category that follows the global settings changes nothing.
+        let mut f = take(&resume(&[]), &folder_torrent(), global).unwrap();
+        f.follow_category(&CategoryShare::default());
+        let l = carried(&f).limits;
+        assert_eq!((l.ratio, l.action), (LimitChoice::Own(1.5), Some(ShareAction::Stop)));
+    }
+
+    #[test]
+    fn automatic_management_is_an_empty_save_path() {
+        assert!(!found(&[]).auto_tmm);
+        assert!(found(&[("qBt-savePath", text(""))]).auto_tmm);
+        assert_eq!(found(&[("qBt-savePath", text(""))]).request.opts.auto_tmm, Some(false));
+        assert_eq!(found(&[]).request.opts.category.as_deref(), Some(""));
+    }
+
+    /// The owner's `categories.json` of issue #27, and what qBittorrent 5.x can write besides.
+    #[test]
+    fn categories_of_qbittorrent_come_over_with_their_options() {
+        use crate::category::DownloadPath;
+        use serde_json::json;
+        let tmp = Path::new(if cfg!(windows) { "C:\\tmp" } else { "/tmp" });
+        let c = category(
+            "serials",
+            &json!({"save_path": "F:/serials", "ratio_limit": 3, "share_limit_action": "EnableSuperSeeding",
+                    "seeding_time_limit": -2, "download_path": null}),
+            None,
+        );
+        assert_eq!(c.rules.share.ratio, LimitChoice::Own(3.0));
+        assert_eq!(c.rules.share.seed_time_mins, LimitChoice::Global);
+        assert_eq!(c.rules.share.action, Some(ShareAction::SuperSeed));
+        assert_eq!(c.rules.download_path, DownloadPath::Global);
+        assert!(!c.removal_stopped && !c.download_path_lost);
+        if cfg!(windows) {
+            assert_eq!(c.folder.as_deref(), Some(Path::new("F:\\serials")));
+        }
+        let c = category(
+            "films",
+            &json!({"ratio_limit": -2, "share_limit_action": "RemoveWithContent",
+                    "share_limits_mode": "MatchAll", "inactive_seeding_time_limit": 30,
+                    "seeding_time_limit": -1, "download_path": false}),
+            None,
+        );
+        assert_eq!(c.rules.share.ratio, LimitChoice::Global);
+        assert_eq!(c.rules.share.action, Some(ShareAction::Stop), "never removes");
+        assert!(c.removal_stopped);
+        assert_eq!(c.rules.share.match_all, Some(true));
+        assert_eq!(c.rules.share.inactive_mins, LimitChoice::Own(30));
+        assert_eq!(c.rules.share.seed_time_mins, LimitChoice::Unlimited);
+        assert_eq!(c.rules.download_path, DownloadPath::Off);
+        // A download path relative to qBittorrent's: in ours, or lost without one.
+        let c = category("x", &json!({"download_path": "temp"}), Some(tmp));
+        assert_eq!(c.rules.download_path, DownloadPath::Folder(tmp.join("temp")));
+        let c = category("x", &json!({"download_path": true}), Some(tmp));
+        assert_eq!(c.rules.download_path, DownloadPath::Folder(tmp.join("x")));
+        let c = category("x", &json!({"download_path": "temp"}), None);
+        assert!(c.download_path_lost);
+        assert_eq!(c.rules.download_path, DownloadPath::Global);
+        let old = category("Old", &json!({"save_path": "Films"}), None);
+        assert_eq!(old, QbCategory::default(), "relative folder: none");
     }
 
     #[test]

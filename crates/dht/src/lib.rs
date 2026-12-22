@@ -4,6 +4,7 @@ mod error;
 mod peer_store;
 mod persistence;
 mod routing_table;
+mod search;
 mod utils;
 
 use std::sync::Arc;
@@ -12,6 +13,9 @@ use std::time::Duration;
 pub use error::{Error, Result};
 
 pub use crate::dht::DhtStats;
+pub use crate::search::{
+    FoundByHand, MANUAL_SEARCH_GAP, MANUAL_SEARCHES_AT_ONCE, RoundTold, SearchNow,
+};
 pub use crate::dht::{BootstrapResolver, DhtConfig, DhtState, RequestPeersStream};
 pub use librqbit_core::hash_id::Id20;
 pub use persistence::{DhtPersistenceConfig, PersistentDht, dht_listen_addr};

@@ -2,9 +2,9 @@
 //!
 //! * files and folders renamed inside a torrent (`Seed::renames`, applied to the metainfo so
 //!   every path check of the engine sees the names on disk);
-//! * the `.!qB` ending of files still downloading (`EngineSettings::incomplete_ext`): a file
-//!   gets its real name once all its pieces are here, and the ending back if a recheck finds it
-//!   incomplete;
+//! * the ending of files still downloading (`EngineSettings::incomplete_ext`), qBittorrent's
+//!   `.!qB` unless another is chosen (issue #37, `Endings`): a file gets its real name once all
+//!   its pieces are here, and the ending back if a recheck finds it incomplete;
 //! * preallocation (`EngineSettings::preallocate`): a wanted file gets its full size on disk,
 //!   not as a sparse file, once it has been checked. Skipped files are never preallocated.
 //!
@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -41,26 +41,244 @@ use librqbit::{
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 
-use crate::preflight::{Metainfo, validate_component};
+use crate::{
+    preflight::{DeletedFile, Metainfo, validate_component},
+    rq::{KEPT_FOLDER, KeptEnds},
+};
 
-/// What qBittorrent appends to the name of a file that is not complete yet.
+/// What qBittorrent appends to the name of a file that is not complete yet. Also the ending of
+/// every download added before another could be chosen, and of every one brought over from
+/// qBittorrent, until the chosen one takes its place (`engine/endings.rs`).
 pub const INCOMPLETE_EXT: &str = ".!qB";
 
-/// `path` with `.!qB` appended to its file name.
-pub(crate) fn with_incomplete_ext(path: &Path) -> PathBuf {
+/// The longest ending of unfinished files that can be chosen, in UTF-16 units (Windows counts
+/// those, 255 in a name, and the file's own name needs the rest).
+pub const MAX_SUFFIX_UTF16: usize = 24;
+/// The longest file name, in the same units.
+const MAX_NAME_UTF16: usize = 255;
+
+/// Endings that would let a double click run an unfinished file, or let a watched folder take
+/// it for a torrent to add. Compared without case, with what follows the ending's last dot.
+const RISKY_ENDINGS: &[&str] = &[
+    "app", "appref-ms", "application", "bat", "cmd", "com", "command", "cpl", "desktop", "dll",
+    "exe", "gadget", "hta", "inf", "ins", "isp", "jar", "js", "jse", "lnk", "magnet", "msc", "msi",
+    "msp", "mst", "pif", "pkg", "ps1", "ps1xml", "psc1", "psm1", "reg", "scf", "scr", "sct", "sh",
+    "shb", "sys", "torrent", "url", "vb", "vbe", "vbs", "website", "workflow", "ws", "wsc", "wsf",
+    "wsh",
+];
+
+/// Endings of files people have: with one of them an unfinished file would pass for a finished
+/// one, and would often be the name of another file next to it.
+const REAL_ENDINGS: &[&str] = &[
+    "7z", "aac", "ape", "apk", "ass", "avi", "bin", "bmp", "bz2", "cbr", "cbz", "cue", "deb",
+    "djvu", "dmg", "doc", "docx", "epub", "fb2", "flac", "flv", "gif", "gz", "htm", "html", "ico",
+    "idx", "img", "ini", "ipa", "iso", "jpeg", "jpg", "json", "log", "m2ts", "m4a", "m4b", "m4v",
+    "mds", "mdf", "mka", "mkv", "mobi", "mov", "mp3", "mp4", "mpeg", "mpg", "nfo", "nrg", "odt",
+    "ogg", "ogv", "opus", "pdf", "png", "psd", "py", "rar", "rpm", "rtf", "sfv", "srt", "ssa",
+    "sub", "sup", "tar", "tgz", "tif", "tiff", "ts", "txt", "vob", "wav", "webm", "webp", "wma",
+    "wmv", "wv", "xls", "xlsx", "xml", "xz", "zip", "zst",
+];
+
+/// Why `suffix` cannot be the ending of unfinished files: it must start with a dot, be short,
+/// be a valid end of a file name on Windows and on a Mac, and must not turn the file into one
+/// that runs, a shortcut, a torrent or what passes for a finished file. `.!qB`, `.!bt`, `.part`,
+/// `.incomplete` are all fine.
+pub fn validate_incomplete_suffix(suffix: &str) -> anyhow::Result<()> {
+    // No ": " in these messages: the window translates them link by link at ": ".
+    ensure!(
+        suffix.starts_with('.'),
+        "The ending of unfinished files must start with a dot"
+    );
+    let units = suffix.encode_utf16().count();
+    ensure!(units >= 2, "Type the ending after the dot");
+    ensure!(
+        units <= MAX_SUFFIX_UTF16,
+        "The ending of unfinished files can be {MAX_SUFFIX_UTF16} characters at most"
+    );
+    ensure!(
+        !suffix.chars().any(|c| "\\/:*?\"<>|".contains(c)),
+        "The ending cannot contain any of \\/:*?\"<>|"
+    );
+    ensure!(
+        !suffix.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "The ending cannot contain spaces or control characters"
+    );
+    ensure!(
+        !suffix.ends_with('.'),
+        "The ending cannot end with a dot"
+    );
+    let last = suffix.rsplit('.').next().unwrap_or_default().to_lowercase();
+    ensure!(
+        !RISKY_ENDINGS.contains(&last.as_str()),
+        "This ending would let an unfinished file run or open on a double click"
+    );
+    ensure!(
+        !REAL_ENDINGS.contains(&last.as_str()),
+        "Finished files have this ending. Choose one that no file has, such as .part"
+    );
+    Ok(())
+}
+
+/// `suffix` when it is a valid ending, `.!qB` otherwise (a record changed by hand must never
+/// lead a name astray).
+pub fn checked_suffix(suffix: Option<&str>) -> &str {
+    match suffix {
+        Some(s) if validate_incomplete_suffix(s).is_ok() => s,
+        _ => INCOMPLETE_EXT,
+    }
+}
+
+/// The endings of a download's unfinished files on disk (`Seed::endings`): the one they get, and
+/// the ones some of them may still have, from before another was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Endings {
+    pub now: String,
+    pub before: Vec<String>,
+}
+
+impl Default for Endings {
+    fn default() -> Self {
+        Self::only(INCOMPLETE_EXT)
+    }
+}
+
+impl Endings {
+    pub fn only(now: &str) -> Self {
+        Self {
+            now: now.to_owned(),
+            before: Vec::new(),
+        }
+    }
+
+    /// `next` from now on; the files may have any of the ones before until they are renamed.
+    pub fn then(&self, next: &str) -> Self {
+        let mut before = Vec::new();
+        for s in self.all().chain(self.before.iter().map(String::as_str)) {
+            if s != next && !before.iter().any(|b| b == s) {
+                before.push(s.to_owned());
+            }
+        }
+        Self {
+            now: next.to_owned(),
+            before,
+        }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.now.as_str()).chain(self.before.iter().map(String::as_str))
+    }
+}
+
+/// `path` with `suffix` appended to its file name.
+pub(crate) fn with_incomplete_ext(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(INCOMPLETE_EXT);
+    name.push(suffix);
     PathBuf::from(name)
 }
 
-/// Both names a download's file may have on disk: its own and the one with `.!qB`.
-pub(crate) fn both_names(path: &Path) -> [PathBuf; 2] {
-    [path.to_owned(), with_incomplete_ext(path)]
+/// The root of the drive `folder` is on, as far as its path tells: `D:\`, `\\server\share\`, a
+/// Mac's `/Volumes/<name>`, else `/`. While it is not there, nothing under it can be said to be
+/// missing.
+pub(crate) fn volume_root(folder: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts = folder.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) => {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            root
+        }
+        Some(Component::RootDir) => match (parts.next(), parts.next()) {
+            (Some(Component::Normal(top)), Some(Component::Normal(name))) if top == "Volumes" => {
+                Path::new("/Volumes").join(name)
+            }
+            _ => PathBuf::from("/"),
+        },
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Issue #32: a file under neither of its names is missing only if the folders above it answer.
+/// The nearest one that is there must be a folder, or a link (a junction, a folder a drive is
+/// mounted on) that leads to one. A link to a drive that is gone, or a folder that cannot be
+/// asked ("access denied"), is an error: the file may well be behind it.
+fn ensure_reachable(path: &Path) -> anyhow::Result<()> {
+    for dir in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.file_type().is_symlink() => {
+                ensure!(
+                    std::fs::metadata(dir).is_ok_and(|m| m.is_dir()),
+                    "Could not open {}. Is its drive connected?",
+                    dir.display()
+                );
+                return Ok(());
+            }
+            Ok(m) => {
+                ensure!(m.is_dir(), "{} is not a folder", dir.display());
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("Could not check {}", dir.display()));
+            }
+        }
+    }
+    bail!("Could not open {}. Is its drive connected?", path.display())
+}
+
+/// Every name a download's file may have on disk: its own first, then the one with the ending of
+/// unfinished files, then those with the endings before it.
+pub(crate) fn names_of(path: &Path, endings: &Endings) -> Vec<PathBuf> {
+    std::iter::once(path.to_owned())
+        .chain(endings.all().map(|e| with_incomplete_ext(path, e)))
+        .collect()
+}
+
+/// Whether the files of the torrent can have `suffix` while unfinished: no other file of it has
+/// that name (`a.mkv` and `a.mkv.part` with the ending `.part`; Windows ignores case), and none
+/// gets too long for a name. One deleted from the disk (issue #34) counts: it may come back.
+pub(crate) fn suffix_fits(meta: &Metainfo, suffix: &str) -> bool {
+    let (small, units) = (suffix.to_lowercase(), suffix.encode_utf16().count());
+    let last = |f: &crate::PreviewFile| meta.own_path(f).last().cloned().unwrap_or_default();
+    if meta
+        .files
+        .iter()
+        .any(|f| last(f).encode_utf16().count() + units > MAX_NAME_UTF16)
+    {
+        return false;
+    }
+    // Only a torrent with such a file needs a look at all the names.
+    if !meta.files.iter().any(|f| last(f).to_lowercase().ends_with(&small)) {
+        return true;
+    }
+    let names: HashSet<String> = meta
+        .files
+        .iter()
+        .map(|f| meta.own_path(f).join("/").to_lowercase())
+        .collect();
+    !names.iter().any(|n| names.contains(&format!("{n}{small}")))
+}
+
+/// The ending a new download gets: the one chosen in the settings when its files can have it
+/// (`suffix_fits`), else qBittorrent's.
+pub(crate) fn suffix_for_new(meta: &Metainfo, chosen: &str) -> String {
+    let chosen = checked_suffix(Some(chosen));
+    if suffix_fits(meta, chosen) || !suffix_fits(meta, INCOMPLETE_EXT) {
+        chosen.to_owned()
+    } else {
+        INCOMPLETE_EXT.to_owned()
+    }
 }
 
 /// Checks a new name for a file or folder of a torrent like qBittorrent 5.3: not empty, no
 /// path separators, no characters or device names Windows refuses, no trailing dot or space.
 pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
+    validate_file_name_with(name, INCOMPLETE_EXT)
+}
+
+/// `validate_file_name` for a download whose unfinished files end in `suffix`: a name cannot
+/// end in it either, and must leave room for it.
+pub fn validate_file_name_with(name: &str, suffix: &str) -> anyhow::Result<()> {
     ensure!(!name.trim().is_empty(), "Type a name");
     ensure!(
         name != "." && name != "..",
@@ -79,14 +297,17 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
         !name.ends_with(['.', ' ']),
         "A name cannot end with a dot or a space"
     );
-    ensure!(
-        !name.ends_with(INCOMPLETE_EXT),
-        "A name cannot end with {INCOMPLETE_EXT}, which marks unfinished files"
-    );
+    for ending in [INCOMPLETE_EXT, suffix] {
+        ensure!(
+            !name.to_lowercase().ends_with(&ending.to_lowercase()),
+            "A name cannot end with {ending}, which marks unfinished files"
+        );
+    }
     // Windows counts UTF-16 units, 255 of them in a name, and an unfinished file needs room for
     // its ending.
+    let room = INCOMPLETE_EXT.len().max(suffix.encode_utf16().count());
     ensure!(
-        name.encode_utf16().count() + INCOMPLETE_EXT.len() <= 255,
+        name.encode_utf16().count() + room <= MAX_NAME_UTF16,
         "The name is too long"
     );
     validate_component(name).map_err(|_| anyhow::anyhow!("\"{name}\" is reserved by Windows"))
@@ -108,74 +329,59 @@ pub(crate) fn apply_renames(meta: &mut Metainfo, renames: &BTreeMap<usize, Vec<S
     }
 }
 
-fn key(path: &[String]) -> Vec<String> {
-    path.iter().map(|c| c.to_lowercase()).collect()
+/// Where what is kept of the deleted file `index` of torrent `info_hash` is, in the folder the
+/// file was in. Two torrents may lie in one folder: the name tells them apart.
+pub(crate) fn kept_path(info_hash: &str, index: usize) -> Vec<String> {
+    let hash = info_hash.get(..16).unwrap_or(info_hash);
+    vec![KEPT_FOLDER.to_owned(), format!("{hash}-{index}.kept")]
+}
+
+/// Puts the small file of what is kept in the place of each file deleted from the disk
+/// (`Seed::deleted_files`): from here on that is the file of the torrent there. `meta.deleted`
+/// keeps its own path.
+pub(crate) fn apply_deleted(meta: &mut Metainfo, deleted: &BTreeMap<usize, KeptEnds>) {
+    for file in &mut meta.files {
+        if let Some(kept) = deleted.get(&file.index) {
+            let path = std::mem::replace(&mut file.path, kept_path(&meta.info_hash, file.index));
+            meta.deleted.insert(file.index, DeletedFile { path, kept: *kept });
+        }
+    }
+}
+
+/// Hides the folder with what is kept of deleted files, as the dot in its name does on a Mac.
+pub(crate) fn hide_kept_folder(folder: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+        let dir = folder.join(KEPT_FOLDER);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN == 0
+        {
+            // SAFETY: the path ends with a 0. A folder that stays visible does no harm.
+            unsafe {
+                SetFileAttributesW(
+                    wide(&dir).as_ptr(),
+                    meta.file_attributes() | FILE_ATTRIBUTE_HIDDEN,
+                )
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = folder;
 }
 
 /// What renaming `from` (a file's path, or a folder: the path shared by the files under it)
-/// to `new_name` changes: the new path of every file it moves. Refused when the name is not
-/// valid or when two files would end up with the same path (Windows ignores case), or a file
-/// where a folder is.
+/// to `new_name` changes: the new path of every file it moves (`names::plan`).
 pub(crate) fn plan_rename(
     meta: &Metainfo,
     from: &[String],
     new_name: &str,
 ) -> anyhow::Result<Vec<(usize, Vec<String>)>> {
-    validate_file_name(new_name)?;
-    ensure!(!from.is_empty(), "Choose a file or a folder to rename");
-    let depth = from.len();
-    let is_file = meta.files.iter().any(|f| f.path == from);
-    let moved: Vec<(usize, Vec<String>)> = meta
-        .files
-        .iter()
-        .filter(|f| {
-            if is_file {
-                f.path == from
-            } else {
-                f.path.len() > depth && f.path[..depth] == *from
-            }
-        })
-        .map(|f| {
-            let mut path = f.path.clone();
-            path[depth - 1] = new_name.to_owned();
-            (f.index, path)
-        })
-        .collect();
-    ensure!(!moved.is_empty(), "No such file or folder in the torrent");
-    if from[depth - 1] == new_name {
-        return Ok(Vec::new());
-    }
-    // The new set of paths: one name per file, no file where a folder is.
-    let mut paths: Vec<Vec<String>> = meta
-        .files
-        .iter()
-        .map(|f| {
-            moved
-                .iter()
-                .find(|(i, _)| *i == f.index)
-                .map_or_else(|| f.path.clone(), |(_, p)| p.clone())
-        })
-        .collect();
-    paths.sort_by_key(|p| key(p));
-    let mut seen = HashSet::new();
-    for path in &paths {
-        ensure!(
-            seen.insert(key(path)),
-            "The torrent already has a file named \"{}\"",
-            path.join("\\")
-        );
-    }
-    let files: HashSet<Vec<String>> = paths.iter().map(|p| key(p)).collect();
-    for path in &paths {
-        for depth in 1..path.len() {
-            ensure!(
-                !files.contains(&key(&path[..depth])),
-                "\"{}\" would be both a file and a folder",
-                path[..depth].join("\\")
-            );
-        }
-    }
-    Ok(moved)
+    let files: Vec<(usize, &[String])> =
+        meta.files.iter().map(|f| (f.index, f.path.as_slice())).collect();
+    crate::names::plan(&files, from, new_name, &meta.endings.now)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -187,6 +393,9 @@ struct Place {
     /// Its path inside that folder.
     rel: PathBuf,
     length: u64,
+    /// Deleted from the disk (issue #34): `rel` has only these ends of it. It has one name
+    /// whatever the option for unfinished files, and no pass over the files touches it.
+    kept: Option<KeptEnds>,
     /// Where the storage found or created it; None until then.
     on_disk: Option<PathBuf>,
     /// It got its full size on disk, so it must not become sparse.
@@ -231,10 +440,22 @@ pub(crate) struct DiskLayout {
     /// `settle` is at work.
     settling: AtomicBool,
     preallocate: bool,
+    /// The files deleted from the disk with what is kept of each, and their full length.
+    kept: BTreeMap<usize, (KeptEnds, u64)>,
     incomplete_ext: AtomicBool,
+    /// The endings its unfinished files get and may have (`Seed::endings`). Locked after
+    /// `places`, never before.
+    endings: Mutex<Endings>,
+    /// The ending chosen in the settings that this download did not take, for a file of that
+    /// name next to its own: not tried again in this run (`engine/endings.rs`).
+    refused: Mutex<Option<String>>,
     /// The engine has just found where the files are (`found_already`): the storage's `init`
     /// takes that instead of asking the disk again, once.
     found: AtomicBool,
+    /// Moves on every rename, move, copy, change of size or removal of a file: pieces taken on
+    /// trust are hashed again before their next upload (issue #21,
+    /// `TorrentStorage::files_changed`).
+    changed: AtomicU64,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -252,10 +473,16 @@ impl DiskLayout {
                 folder: folder.to_owned(),
                 rel: file.path.iter().collect(),
                 length: file.length,
+                kept: meta.deleted.get(&file.index).map(|d| d.kept),
                 on_disk: None,
                 preallocated: false,
             });
         }
+        let kept = meta
+            .files
+            .iter()
+            .filter_map(|f| Some((f.index, (meta.deleted.get(&f.index)?.kept, f.length))))
+            .collect();
         Arc::new(Self {
             folder: folder.to_owned(),
             places: Mutex::new(places),
@@ -264,9 +491,18 @@ impl DiskLayout {
             open: Mutex::new(Weak::new()),
             settling: AtomicBool::new(false),
             preallocate,
+            kept,
             incomplete_ext: AtomicBool::new(incomplete_ext),
+            endings: Mutex::new(meta.endings.clone()),
+            refused: Mutex::new(None),
             found: AtomicBool::new(false),
+            changed: AtomicU64::new(0),
         })
+    }
+
+    /// A file may hold other bytes now (see `changed`).
+    fn mark_changed(&self) {
+        self.changed.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Where each file is on disk now, as the engine found it a moment ago with one look at each
@@ -340,23 +576,69 @@ impl DiskLayout {
         slots
     }
 
-    /// Whichever of its two names the file has on disk, if any.
+    /// Where `len` bytes at `offset` of file `index` are in the file on disk: the same place,
+    /// but for a file deleted from the disk (issue #34). An error for bytes that are gone: a
+    /// read of them never gives others.
+    fn place_in_file(&self, index: usize, offset: u64, len: usize) -> anyhow::Result<u64> {
+        match self.kept.get(&index) {
+            None => Ok(offset),
+            Some((kept, length)) => kept
+                .place(*length, offset, len as u64)
+                .context("the file was deleted from the disk"),
+        }
+    }
+
+    /// Whichever of its names the file has on disk, if any. What is kept of a deleted one has one.
     fn find(&self, place: &Place) -> anyhow::Result<Option<PathBuf>> {
-        let full = place.full();
-        let marked = with_incomplete_ext(&full);
-        let has_full = full.try_exists()?;
-        let has_marked = marked.try_exists()?;
+        if place.kept.is_some() {
+            let full = place.full();
+            return Ok(full.try_exists()?.then_some(full));
+        }
+        let mut found: Option<PathBuf> = None;
+        for name in names_of(&place.full(), &self.endings.lock()) {
+            if !name.try_exists()? {
+                continue;
+            }
+            if let Some(first) = &found {
+                bail!(
+                    "Both {} and {} exist. Move one of them away first",
+                    first.display(),
+                    name.display()
+                );
+            }
+            found = Some(name);
+        }
+        Ok(found)
+    }
+
+    /// Issue #32: the length of file `index` on the disk now, under either of its names; None
+    /// when it is under neither. Where it is is noted, as `find` notes it for a read. A drive
+    /// that is not connected (or a share that does not answer) is an error, never a file that
+    /// is not there: its pieces would be forgotten.
+    fn length_on_disk(&self, index: usize) -> anyhow::Result<Option<u64>> {
+        let mut places = self.places.lock();
+        let place = places
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .context("no such file")?;
+        let volume = volume_root(&place.folder);
         ensure!(
-            !(has_full && has_marked),
-            "Both {} and {} exist. Move one of them away first",
-            full.display(),
-            marked.display()
+            volume.is_dir(),
+            "Could not open {}. Is its drive connected?",
+            place.folder.display()
         );
-        Ok(if has_marked {
-            Some(marked)
-        } else {
-            has_full.then_some(full)
-        })
+        place.on_disk = self.find(place)?;
+        let Some(path) = &place.on_disk else {
+            ensure_reachable(&place.full())?;
+            return Ok(None);
+        };
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("Could not check {}", path.display()))?;
+        ensure!(meta.is_file(), "{} is not a file", path.display());
+        Ok(Some(match place.kept {
+            Some(kept) => kept.whole_length(place.length, meta.len()),
+            None => meta.len(),
+        }))
     }
 
     fn open_for_reading(&self, index: usize) -> anyhow::Result<File> {
@@ -391,8 +673,8 @@ impl DiskLayout {
             None => {
                 // A new file gets the ending while the option is on.
                 let full = place.full();
-                if self.incomplete_ext.load(Ordering::SeqCst) {
-                    with_incomplete_ext(&full)
+                if place.kept.is_none() && self.incomplete_ext.load(Ordering::SeqCst) {
+                    with_incomplete_ext(&full, &self.endings.lock().now)
                 } else {
                     full
                 }
@@ -422,6 +704,15 @@ impl DiskLayout {
                 return Err(e).with_context(|| format!("Could not open {}", path.display()));
             }
         };
+        if let Some(kept) = place.kept {
+            // Both ends have their place in it from the start: `length_on_disk` goes by its size.
+            if file.metadata()?.len() < kept.stored() {
+                file.set_len(kept.stored())?;
+            }
+            hide_kept_folder(&place.folder);
+            place.on_disk = Some(path);
+            return Ok(file);
+        }
         #[cfg(windows)]
         if !place.preallocated {
             librqbit::storage::filesystem::mark_file_sparse(&file);
@@ -563,25 +854,38 @@ impl DiskLayout {
         self.settling.store(false, Ordering::Release);
     }
 
-    /// Gives every file the name it should have now: `<name>.!qB` while it is incomplete and
-    /// the option is on, its own name otherwise. `progress` is the bytes each file has.
-    /// Returns what could not be renamed.
+    /// Gives every file the name it should have now: its name and the ending (`Endings::now`)
+    /// while it is incomplete and the option is on, its own name otherwise. `progress` is the
+    /// bytes each file has. Returns what could not be renamed.
+    #[cfg(test)]
     pub(crate) fn sync_names(&self, progress: &[u64]) -> Vec<String> {
+        self.sync_names_but(progress, |_| false)
+    }
+
+    /// `sync_names`, the files `keep` names left with the name they have.
+    pub(crate) fn sync_names_but(
+        &self,
+        progress: &[u64],
+        keep: impl Fn(usize) -> bool,
+    ) -> Vec<String> {
         let ext = self.incomplete_ext.load(Ordering::SeqCst);
         let mut problems = Vec::new();
         let mut places = self.places.lock();
+        let suffix = self.endings.lock().now.clone();
         for (index, place) in places.iter_mut().enumerate() {
-            let Some(place) = place else { continue };
+            let Some(place) = place.as_mut().filter(|p| p.kept.is_none()) else {
+                continue;
+            };
             let Some(current) = &place.on_disk else {
                 continue;
             };
-            let Some(&have) = progress.get(index) else {
+            let Some(&have) = progress.get(index).filter(|_| !keep(index)) else {
                 continue;
             };
             // In its own folder: a file kept elsewhere for now is never pulled back by a rename.
             let full = place.full();
             let wanted = if ext && have < place.length {
-                with_incomplete_ext(&full)
+                with_incomplete_ext(&full, &suffix)
             } else {
                 full
             };
@@ -597,7 +901,10 @@ impl DiskLayout {
                 continue;
             }
             match rename_noreplace(current, &wanted) {
-                Ok(()) => place.on_disk = Some(wanted),
+                Ok(()) => {
+                    place.on_disk = Some(wanted);
+                    self.mark_changed();
+                }
                 Err(e) => problems.push(format!(
                     "Could not rename {} to {}: {e}",
                     current.display(),
@@ -608,8 +915,8 @@ impl DiskLayout {
         problems
     }
 
-    /// Moves file `index` to `rel` inside its folder, on disk too (keeping its `.!qB` ending,
-    /// if it has one). The storage may not have opened it yet (a paused or queued download
+    /// Moves file `index` to `rel` inside its folder, on disk too (keeping its ending, if it has
+    /// one). The storage may not have opened it yet (a paused or queued download
     /// after a restart): then whichever of its names is on disk moves. Returns the old and the
     /// new place on disk when a file was moved.
     pub(crate) fn rename(
@@ -618,17 +925,21 @@ impl DiskLayout {
         rel: &Path,
     ) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
         let mut places = self.places.lock();
+        let endings = self.endings.lock().clone();
         let place = places
             .get_mut(index)
             .and_then(Option::as_mut)
             .context("No such file in the torrent")?;
+        if place.kept.is_some() {
+            // What is kept of a deleted file is named by the torrent, not by the file.
+            return Ok(None);
+        }
         let moved = match place.on_disk.clone() {
             Some(current) => {
                 let full = place.folder.join(rel);
-                let target = if current == with_incomplete_ext(&place.full()) {
-                    with_incomplete_ext(&full)
-                } else {
-                    full
+                let target = match ending_of(&current, &place.full(), &endings) {
+                    Some(ending) => with_incomplete_ext(&full, ending),
+                    None => full,
                 };
                 rename_file(&current, &target)?;
                 place.on_disk = Some(target.clone());
@@ -636,9 +947,9 @@ impl DiskLayout {
             }
             None => {
                 let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-                for (from, to) in both_names(&place.full())
+                for (from, to) in names_of(&place.full(), &endings)
                     .into_iter()
-                    .zip(both_names(&place.folder.join(rel)))
+                    .zip(names_of(&place.folder.join(rel), &endings))
                 {
                     if std::fs::symlink_metadata(&from).is_err() {
                         continue;
@@ -655,7 +966,89 @@ impl DiskLayout {
             }
         };
         place.rel = rel.to_owned();
+        self.mark_changed();
         Ok(moved)
+    }
+}
+
+/// The ending of unfinished files `path` has, when it is one of the names of the file `full`.
+fn ending_of<'a>(path: &Path, full: &Path, endings: &'a Endings) -> Option<&'a str> {
+    endings.all().find(|e| path == with_incomplete_ext(full, e))
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Another ending of unfinished files (issue #37, `engine/endings.rs`).
+impl DiskLayout {
+    pub(crate) fn endings(&self) -> Endings {
+        self.endings.lock().clone()
+    }
+
+    /// Whether `chosen` is to be offered to this download: it has another ending, and did not
+    /// refuse this one.
+    pub(crate) fn wants_ending(&self, chosen: &str) -> bool {
+        self.endings.lock().now != chosen && self.refused.lock().as_deref() != Some(chosen)
+    }
+
+    /// It has files the ending is for. Of a `finished` download those are only skipped files
+    /// that are on the disk in part.
+    pub(crate) fn has_unfinished(&self, progress: &[u64], finished: bool) -> bool {
+        self.places.lock().iter().zip(progress).any(|(place, have)| {
+            place.as_ref().is_some_and(|p| {
+                p.kept.is_none() && *have < p.length && (!finished || p.on_disk.is_some())
+            })
+        })
+    }
+
+    pub(crate) fn refuse_ending(&self, chosen: &str) {
+        *self.refused.lock() = Some(chosen.to_owned());
+    }
+
+    /// The first file in the download's folders that has a name one of its own files would get
+    /// with `ending` and is not that file: with it there, the ending cannot be taken, for the
+    /// two would be one name.
+    pub(crate) fn in_the_way_of(&self, ending: &str) -> anyhow::Result<Option<PathBuf>> {
+        for place in self.places.lock().iter().flatten().filter(|p| p.kept.is_none()) {
+            let name = with_incomplete_ext(&place.full(), ending);
+            if place.on_disk.as_ref() == Some(&name) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&name) {
+                Ok(_) => return Ok(Some(name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Could not check {}", name.display()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The endings from now on. No file is renamed here: `sync_names` does it, and until then a
+    /// file is found by any of them.
+    pub(crate) fn set_endings(&self, endings: Endings) {
+        // Not while a name is looked for or a file is renamed.
+        let _places = self.places.lock();
+        *self.endings.lock() = endings;
+    }
+
+    /// No file of the download has an ending from before (`Endings::before`) any more. One deleted
+    /// from the disk (issue #34) may come back out of the Recycle Bin with the ending it had then.
+    pub(crate) fn past_endings_gone(&self) -> bool {
+        if !self.kept.is_empty() {
+            return false;
+        }
+        let places = self.places.lock();
+        let endings = self.endings.lock();
+        places.iter().flatten().all(|place| {
+            let full = place.full();
+            endings.before.iter().all(|e| {
+                let name = with_incomplete_ext(&full, e);
+                place.on_disk.as_ref() != Some(&name)
+                    && (place.on_disk.is_some()
+                        || std::fs::symlink_metadata(&name)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+            })
+        })
     }
 }
 
@@ -679,22 +1072,25 @@ impl DiskLayout {
         folder: &Path,
     ) -> anyhow::Result<bool> {
         let mut places = self.places.lock();
+        let endings = self.endings.lock().clone();
         let place = places
             .get_mut(index)
             .and_then(Option::as_mut)
             .context("No such file in the torrent")?;
         // By its own name, or by the name of a file not complete when nothing writes it.
         let full = place.full();
-        let unfinished = src != full;
+        let ending = ending_of(src, &full, &endings);
         ensure!(
-            place.on_disk.as_deref().is_none_or(|p| p == src)
-                && (!unfinished || src == with_incomplete_ext(&full)),
+            place.on_disk.as_deref().is_none_or(|p| p == src) && (src == full || ending.is_some()),
             "{} is not where the download has it",
             src.display()
         );
         let place_there = folder.join(&place.rel);
         ensure!(
-            dst == if unfinished { with_incomplete_ext(&place_there) } else { place_there },
+            dst == match ending {
+                Some(ending) => with_incomplete_ext(&place_there, ending),
+                None => place_there,
+            },
             "bug: {} is not the place of {}",
             dst.display(),
             src.display()
@@ -711,6 +1107,7 @@ impl DiskLayout {
             Ok(()) => {
                 place.folder = folder.to_owned();
                 place.on_disk = Some(dst.to_owned());
+                self.mark_changed();
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
@@ -724,6 +1121,9 @@ impl DiskLayout {
     /// File `index` is read from `dst` in `folder` from now on: a copy of the one it was. The
     /// handle of the old one is closed; the next read opens the copy.
     pub(crate) fn moved_to(&self, index: usize, dst: &Path, folder: &Path) {
+        // A copy: its bytes were never hashed (issue #21). Counted before the switch, and again
+        // with the old handle shut, so no read of the copy passes for one of the original.
+        self.mark_changed();
         {
             let mut places = self.places.lock();
             if let Some(place) = places.get_mut(index).and_then(Option::as_mut) {
@@ -738,6 +1138,9 @@ impl DiskLayout {
             if matches!(*slot, Slot::Open { .. }) {
                 *slot = Slot::Shut;
             }
+            self.mark_changed();
+        } else {
+            self.mark_changed();
         }
     }
 
@@ -752,6 +1155,7 @@ impl DiskLayout {
                 let place = place.as_ref()?;
                 let have = *progress.get(index)?;
                 (have >= place.length
+                    && place.kept.is_none()
                     && place.folder != home
                     && place.on_disk.as_ref() == Some(&place.full()))
                 .then(|| (index, place.folder.clone()))
@@ -774,6 +1178,7 @@ impl DiskLayout {
                 folder: folder.to_owned(),
                 rel: place.rel.clone(),
                 length: place.length,
+                kept: place.kept,
                 on_disk: None,
                 preallocated: false,
             };
@@ -790,6 +1195,7 @@ impl DiskLayout {
                 place.folder = folder.to_owned();
             }
         }
+        self.mark_changed();
         Ok(())
     }
 }
@@ -1195,6 +1601,31 @@ impl DiskStorage {
         self.slots.get(index).context("no such file")
     }
 
+    /// Runs `f` on the file, opened for reading if it is not open yet.
+    fn read<R>(
+        &self,
+        file_id: usize,
+        f: impl FnOnce(&File) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let lock = self.slot(file_id)?;
+        let mut slot = lock.read();
+        if matches!(*slot, Slot::Shut) {
+            drop(slot);
+            let mut open = lock.write();
+            if matches!(*open, Slot::Shut) {
+                *open = Slot::Open {
+                    file: self.layout.open_for_reading(file_id)?,
+                    writable: false,
+                };
+            }
+            slot = RwLockWriteGuard::downgrade(open);
+        }
+        let Slot::Open { file, .. } = &*slot else {
+            bail!("the file is closed");
+        };
+        f(file)
+    }
+
     /// Runs `f` on the file, opened for writing.
     fn write<R>(
         &self,
@@ -1267,30 +1698,16 @@ impl TorrentStorage for DiskStorage {
         if buf.is_empty() {
             return Ok(());
         }
-        let lock = self.slot(file_id)?;
-        let mut slot = lock.read();
-        if matches!(*slot, Slot::Shut) {
-            drop(slot);
-            let mut open = lock.write();
-            if matches!(*open, Slot::Shut) {
-                *open = Slot::Open {
-                    file: self.layout.open_for_reading(file_id)?,
-                    writable: false,
-                };
-            }
-            slot = RwLockWriteGuard::downgrade(open);
-        }
-        let Slot::Open { file, .. } = &*slot else {
-            bail!("the file is closed");
-        };
-        file.pread_exact(offset, buf)
+        let at = self.layout.place_in_file(file_id, offset, buf.len())?;
+        self.read(file_id, |file| file.pread_exact(at, buf))
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
-        self.write(file_id, |file| file.pwrite_all(offset, buf))?;
+        let at = self.layout.place_in_file(file_id, offset, buf.len())?;
+        self.write(file_id, |file| file.pwrite_all(at, buf))?;
         self.layout.written(file_id);
         Ok(())
     }
@@ -1304,7 +1721,9 @@ impl TorrentStorage for DiskStorage {
         if bufs.iter().all(|b| b.is_empty()) {
             return Ok(0);
         }
-        let written = self.write(file_id, |file| file.pwrite_all_vectored(offset, bufs))?;
+        let len = bufs.iter().map(|b| b.len()).sum();
+        let at = self.layout.place_in_file(file_id, offset, len)?;
+        let written = self.write(file_id, |file| file.pwrite_all_vectored(at, bufs))?;
         self.layout.written(file_id);
         Ok(written)
     }
@@ -1318,6 +1737,7 @@ impl TorrentStorage for DiskStorage {
             .and_then(Option::as_ref)
             .and_then(|p| p.on_disk.clone())
             .context("no such file")?;
+        self.layout.mark_changed();
         Ok(std::fs::remove_file(path)?)
     }
 
@@ -1335,6 +1755,10 @@ impl TorrentStorage for DiskStorage {
     /// Preallocated files get their clusters now; the others are sparse, as rqbit's own storage
     /// makes them.
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        if self.layout.kept.contains_key(&file_id) {
+            // Deleted: nobody downloads it, and what is kept of it has the size it needs.
+            return Ok(());
+        }
         {
             let mut places = self.layout.places.lock();
             let place = places
@@ -1350,19 +1774,53 @@ impl TorrentStorage for DiskStorage {
             }
         }
         let reserve = self.layout.preallocate;
-        self.write(file_id, |file| {
+        // Another size, other bytes (issue #21): counted before and after, so a hash that read
+        // the file meanwhile counts for nothing.
+        self.layout.mark_changed();
+        let sized = self.write(file_id, |file| {
             if reserve {
                 set_len_with_room(file, length)?;
             } else {
                 file.set_len(length)?;
             }
             Ok(())
-        })
+        });
+        self.layout.mark_changed();
+        sized
     }
 
     fn data_flusher(&self) -> Option<librqbit::storage::DataFlusher> {
         let layout = self.layout.clone();
         Some(Arc::new(move || layout.flush_data()))
+    }
+
+    fn length_on_disk(&self, file_id: usize) -> anyhow::Result<Option<u64>> {
+        let there = self.layout.length_on_disk(file_id)?;
+        if there.is_none() {
+            // Deleted by hand and still open here, it would take what is written next, and
+            // vanish with it (issue #32): the next write makes it anew.
+            let mut slot = self.slot(file_id)?.write();
+            if matches!(*slot, Slot::Open { .. }) {
+                *slot = Slot::Shut;
+            }
+        }
+        Ok(there)
+    }
+
+    fn gone_from_disk(&self, file_id: usize) -> Option<std::ops::Range<u64>> {
+        let (kept, length) = self.layout.kept.get(&file_id)?;
+        Some(kept.gone(*length))
+    }
+
+    /// Issue #37: by the open handle, which asks nothing of the disk.
+    fn file_stamp(&self, file_id: usize) -> Option<librqbit::storage::FileStamp> {
+        self.read(file_id, |file| Ok(librqbit::storage::FileStamp::of(file)))
+            .ok()?
+    }
+
+    /// Issue #21: the layout's count of renames, moves, copies, changes of size and removals.
+    fn files_changed(&self) -> u64 {
+        self.layout.changed.load(Ordering::Acquire)
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
@@ -1429,6 +1887,131 @@ mod tests {
         for long in ["ю".repeat(252), "a".repeat(252), "😀".repeat(126)] {
             assert!(validate_file_name(&long).is_err());
         }
+    }
+
+    /// Issue #37: the ending of unfinished files can be chosen, within safe bounds.
+    #[test]
+    fn endings_of_unfinished_files_are_checked() {
+        for ok in [".!qB", ".!bt", ".part", ".incomplete", ".!ut", ".crdownload", ".недокачан"] {
+            validate_incomplete_suffix(ok).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for bad in [
+            "", ".", "part", ".mkv", ".x.MP4", ".zip", ".txt", " .part", ".part ", ".pa rt", ".a/b", ".a\\b", "..\\x", ".a:b",
+            ".a*", ".a?", ".a\"", ".a<", ".a>", ".a|", ".a\u{1}", ".part.", ".exe", ".EXE",
+            ".x.bat", ".lnk", ".url", ".torrent", ".Torrent", ".ps1", ".scr", ".js",
+            ".this-ending-is-far-too-long",
+        ] {
+            assert!(validate_incomplete_suffix(bad).is_err(), "{bad:?} must be refused");
+        }
+        // A record changed by hand never leads a name astray.
+        assert_eq!(checked_suffix(None), INCOMPLETE_EXT);
+        assert_eq!(checked_suffix(Some("\\..\\x")), INCOMPLETE_EXT);
+        assert_eq!(checked_suffix(Some(".exe")), INCOMPLETE_EXT);
+        assert_eq!(checked_suffix(Some(".part")), ".part");
+    }
+
+    /// A name may not end in the download's own ending, and must leave room for it.
+    #[test]
+    fn names_leave_room_for_the_downloads_ending() {
+        validate_file_name_with("film.mkv", ".part").unwrap();
+        assert!(validate_file_name_with("film.part", ".part").is_err());
+        assert!(validate_file_name_with("film.PART", ".part").is_err());
+        assert!(validate_file_name_with("film.!qB", ".part").is_err());
+        let suffix = ".incomplete-file";
+        let fits = "ю".repeat(255 - suffix.len());
+        validate_file_name_with(&fits, suffix).unwrap();
+        assert!(validate_file_name_with(&format!("{fits}ю"), suffix).is_err());
+        let mut m = meta(&["a.bin"]);
+        m.endings = Endings::only(".part");
+        assert!(plan_rename(&m, &s(&["a.bin"]), "a.part").is_err());
+        assert!(plan_rename(&m, &s(&["a.bin"]), "a.mkv").is_ok());
+    }
+
+    /// Two files whose names could be one file on disk keep qBittorrent's ending, and so does a
+    /// torrent with a name that would get too long.
+    #[test]
+    fn an_ending_that_would_join_two_files_is_not_used() {
+        let m = meta(&["a.mkv", "A.MKV.part", "b.bin"]);
+        assert!(!suffix_fits(&m, ".part"));
+        assert!(suffix_fits(&m, ".!qB"));
+        assert_eq!(suffix_for_new(&m, ".part"), ".!qB");
+        assert_eq!(suffix_for_new(&m, ".!bt"), ".!bt");
+        assert_eq!(suffix_for_new(&meta(&["a.mkv"]), ".part"), ".part");
+        // A file that only ends so is no other file's name.
+        assert_eq!(suffix_for_new(&meta(&["a.part", "b.mkv"]), ".part"), ".part");
+        // A setting that is not valid falls back to qBittorrent's.
+        assert_eq!(suffix_for_new(&meta(&["a.mkv"]), "../x"), ".!qB");
+        let long = "ю".repeat(250);
+        assert_eq!(suffix_for_new(&meta(&[long.as_str()]), ".incomplete"), ".!qB");
+        assert_eq!(suffix_for_new(&meta(&[long.as_str()]), ".part"), ".part");
+    }
+
+    /// Another ending: the files of the one before are found and renamed, a stranger's file in
+    /// the way stops it, and a finished file only loses it.
+    #[test]
+    fn an_unfinished_file_takes_another_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = meta(&["a.bin", "sub/b.bin", "c.bin"]);
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.bin.!qB"), b"0123456789").unwrap();
+        std::fs::write(dir.path().join("sub/b.bin.!qB"), b"01234").unwrap();
+        let layout = DiskLayout::new(dir.path(), &m, false, true);
+        for i in 0..3 {
+            let _ = layout.length_on_disk(i).unwrap();
+        }
+        assert!(layout.wants_ending(".part") && !layout.wants_ending(".!qB"));
+        // Somebody's file: the ending is not taken.
+        std::fs::write(dir.path().join("sub/b.bin.part"), b"theirs").unwrap();
+        assert_eq!(
+            layout.in_the_way_of(".part").unwrap(),
+            Some(dir.path().join("sub").join("b.bin.part"))
+        );
+        std::fs::remove_file(dir.path().join("sub/b.bin.part")).unwrap();
+        assert_eq!(layout.in_the_way_of(".part").unwrap(), None);
+        layout.set_endings(layout.endings().then(".part"));
+        // Not renamed yet, and found all the same, by a layout made after a crash too.
+        assert!(!layout.past_endings_gone());
+        let mut after_crash = m.clone();
+        after_crash.endings = layout.endings();
+        let again = DiskLayout::new(dir.path(), &after_crash, false, true);
+        assert_eq!(again.length_on_disk(1).unwrap(), Some(5));
+        assert_eq!(again.on_disk(1), Some(dir.path().join("sub/b.bin.!qB")));
+        // a.bin is complete, sub/b.bin is not, c.bin is not there at all.
+        assert!(layout.sync_names(&[10, 5, 0]).is_empty());
+        assert!(dir.path().join("a.bin").exists());
+        assert_eq!(std::fs::read(dir.path().join("sub/b.bin.part")).unwrap(), b"01234");
+        assert!(!dir.path().join("sub/b.bin.!qB").exists());
+        assert!(layout.past_endings_gone());
+        // A chain of changes keeps every ending a file may have, once each.
+        let e = Endings::only(".!qB").then(".part").then(".!bt").then(".part");
+        assert_eq!(e.now, ".part");
+        assert_eq!(e.before, [".!bt", ".!qB"]);
+    }
+
+    /// A download with its own ending names, finds and renames its files by it, and never
+    /// touches a file with qBittorrent's ending next to them.
+    #[test]
+    fn a_download_keeps_its_own_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = meta(&["a.bin", "sub/b.bin"]);
+        m.endings = Endings::only(".part");
+        let layout = DiskLayout::new(dir.path(), &m, false, true);
+        // Somebody else's file with qBittorrent's ending stays as it is.
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.bin.!qB"), b"theirs").unwrap();
+        let file = layout.open_for_writing(0, false).unwrap();
+        drop(file);
+        assert_eq!(layout.on_disk(0).unwrap(), dir.path().join("a.bin.part"));
+        std::fs::write(dir.path().join("sub/b.bin.part"), b"0123456789").unwrap();
+        assert_eq!(
+            layout.find(layout.places.lock()[1].as_ref().unwrap()).unwrap(),
+            Some(dir.path().join("sub/b.bin.part"))
+        );
+        let moved = layout.rename(0, Path::new("c.bin")).unwrap().unwrap();
+        assert_eq!(moved.1, dir.path().join("c.bin.part"));
+        assert!(layout.sync_names(&[10, 0]).is_empty());
+        assert!(dir.path().join("c.bin").exists());
+        assert_eq!(std::fs::read(dir.path().join("a.bin.!qB")).unwrap(), b"theirs");
     }
 
     #[test]
@@ -1521,6 +2104,113 @@ mod tests {
         assert_eq!(layout.on_disk(0).unwrap(), dir.path().join("A.bin"));
     }
 
+    /// Issue #32: what the check asks of the disk before it reads: the length of each file under
+    /// either of its names, None only when it is under neither, in its own folder. A drive that
+    /// is not there is an error, never a missing file.
+    #[test]
+    fn the_length_on_the_disk_is_asked_under_both_names() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let m = meta(&["a.bin", "sub/b.bin", "c.bin", "d.bin"]);
+        let layout = DiskLayout::new(home.path(), &m, false, true);
+        layout.places.lock()[3].as_mut().unwrap().folder = other.path().to_owned();
+        std::fs::write(home.path().join("a.bin"), b"0123456789").unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        std::fs::write(home.path().join("sub/b.bin.!qB"), b"012").unwrap();
+        std::fs::write(other.path().join("d.bin.!qB"), b"0").unwrap();
+        // The engine's look a moment ago said a.bin is not there: the check looks again.
+        layout.found_already(&[(0, None)]);
+        let disk = storage(&layout, 4);
+        assert_eq!(disk.length_on_disk(0).unwrap(), Some(10));
+        assert_eq!(layout.on_disk(0).unwrap(), home.path().join("a.bin"), "noted for the read");
+        assert_eq!(disk.length_on_disk(1).unwrap(), Some(3));
+        assert_eq!(disk.length_on_disk(2).unwrap(), None);
+        assert_eq!(disk.length_on_disk(3).unwrap(), Some(1), "in its own folder");
+        // Gone since it was found: not there any more, not an error.
+        std::fs::remove_file(home.path().join("a.bin")).unwrap();
+        assert_eq!(disk.length_on_disk(0).unwrap(), None);
+        assert_eq!(layout.on_disk(0), None);
+        // Both names at once: the files cannot be told apart.
+        std::fs::write(home.path().join("sub/b.bin"), b"x").unwrap();
+        assert!(disk.length_on_disk(1).is_err());
+
+        assert_eq!(volume_root(home.path()).parent(), None, "a drive's root");
+        assert!(volume_root(home.path()).is_dir());
+        if cfg!(windows) {
+            assert_eq!(volume_root(Path::new(r"D:\a\b")), Path::new(r"D:\"));
+            assert_eq!(volume_root(Path::new(r"\\srv\share\a")), Path::new(r"\\srv\share\"));
+            // A drive letter that is not there: its files are not said to be missing.
+            let free = ('E'..='Z')
+                .map(|l| format!("{l}:\\"))
+                .find(|root| !Path::new(root).exists());
+            if let Some(free) = free {
+                let gone = DiskLayout::new(&Path::new(&free).join("Downloads"), &m, false, true);
+                let err = storage(&gone, 4).length_on_disk(0).unwrap_err();
+                assert!(format!("{err:#}").contains("Is its drive connected"), "{err:#}");
+            }
+        } else {
+            assert_eq!(volume_root(Path::new("/Volumes/Ext/a")), Path::new("/Volumes/Ext"));
+            assert_eq!(volume_root(Path::new("/Users/me/a")), Path::new("/"));
+            let gone = DiskLayout::new(Path::new("/Volumes/no-such-drive-32/in"), &m, false, true);
+            let err = storage(&gone, 4).length_on_disk(0).unwrap_err();
+            assert!(format!("{err:#}").contains("Is its drive connected"), "{err:#}");
+        }
+    }
+
+    /// Issue #32: a folder that is not there at all (a download moved away, or not begun) holds
+    /// no file; a link to a folder that is gone (a junction, a drive mounted on a folder, then
+    /// unplugged) or a folder that cannot be asked is an error, never an empty folder.
+    #[test]
+    fn a_folder_that_cannot_be_asked_is_not_an_empty_one() {
+        let root = tempfile::tempdir().unwrap();
+        let m = meta(&["a.bin", "sub/b.bin"]);
+        let length = |folder: &Path, index| {
+            let layout = DiskLayout::new(folder, &m, false, true);
+            storage(&layout, 2).length_on_disk(index)
+        };
+        // Not there, nor any folder of it: nothing to read.
+        let moved = root.path().join("moved/away");
+        assert_eq!(length(&moved, 0).unwrap(), None);
+        assert_eq!(length(&moved, 1).unwrap(), None);
+        // A link whose folder is gone.
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.path().join("link");
+        #[cfg(windows)]
+        {
+            // A junction needs no rights of an administrator, unlike a symbolic link.
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(length(&link, 1).unwrap(), None, "the link leads to a folder");
+        std::fs::remove_dir(&target).unwrap();
+        let err = length(&link, 0).unwrap_err();
+        assert!(format!("{err:#}").contains("Is its drive connected"), "{err:#}");
+        let err = length(&link.join("deeper"), 1).unwrap_err();
+        assert!(format!("{err:#}").contains("Is its drive connected"), "{err:#}");
+        // A folder that cannot be looked into: what is in it is not known.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = root.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads every folder: nothing to try then.
+            if std::fs::read_dir(&locked).is_err() {
+                assert!(length(&locked, 0).is_err());
+                assert!(length(&locked.join("in"), 0).is_err());
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     /// A storage over `layout`, as the session has it after the check.
     fn storage(layout: &Arc<DiskLayout>, files: usize) -> DiskStorage {
         DiskStorage {
@@ -1576,6 +2266,44 @@ mod tests {
         let err = next.pwrite_all(1, 6, b"6789").unwrap_err();
         assert!(format!("{err:#}").contains("gone from the disk"), "{err:#}");
         assert!(!dir.path().join("sub/b.bin.!qB").exists());
+    }
+
+    /// Issue #21: every rename, move, copy, change of size and removal moves the count that
+    /// makes pieces taken on trust wait for a new hash; reads and writes of pieces do not, nor a
+    /// size that is right already. A storage `take` makes shares it.
+    #[test]
+    fn changes_of_the_files_are_counted_for_the_upload_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let m = meta(&["a.bin", "b.bin"]);
+        let layout = DiskLayout::new(dir.path(), &m, false, true);
+        let disk = storage(&layout, 2);
+        let seen = std::cell::Cell::new(disk.files_changed());
+        let moved = |what: &str| {
+            let now = disk.files_changed();
+            assert!(now > seen.get(), "{what} was not counted");
+            seen.set(now);
+        };
+        disk.pwrite_all(0, 0, b"0123456789").unwrap();
+        disk.pwrite_all(1, 0, b"0123456789").unwrap();
+        let mut buf = [0u8; 10];
+        disk.pread_exact(0, 0, &mut buf).unwrap();
+        disk.ensure_file_length(0, 10).unwrap();
+        assert_eq!(disk.files_changed(), seen.get(), "writes, reads and a right size");
+
+        layout.sync_names(&[10, 10]);
+        moved("the .!qB ending dropped");
+        layout.rename(0, Path::new("A.bin")).unwrap();
+        moved("a rename");
+        disk.ensure_file_length(1, 12).unwrap();
+        moved("a change of size");
+        std::fs::copy(dir.path().join("b.bin"), other.path().join("b.bin")).unwrap();
+        layout.moved_to(1, &other.path().join("b.bin"), other.path());
+        moved("a copy to another folder");
+        disk.remove_file(0, Path::new("A.bin")).unwrap();
+        moved("a removal");
+        let next = disk.take().unwrap();
+        assert_eq!(next.files_changed(), seen.get(), "shared by the storage after a pause");
     }
 
     /// Files kept in another folder for a while (`Seed::split`): found, made, named and renamed

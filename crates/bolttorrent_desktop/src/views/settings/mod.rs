@@ -25,6 +25,7 @@ mod advanced;
 mod alerts;
 mod appearance;
 mod behaviour;
+mod category_rules;
 mod connections;
 mod defaults;
 mod disk;
@@ -41,6 +42,8 @@ mod peerlist;
 mod preview;
 mod privacy;
 mod qb_import;
+mod read_cache;
+mod rotation;
 mod search;
 mod search_plugins;
 mod speed;
@@ -131,6 +134,10 @@ pub(super) enum Key {
     Slots,
     SlotsTorrent,
     PeerRequests,
+    /// Issue #37: minutes between two looks at which seeds are needed most, and the least one
+    /// seeds for.
+    RotationInterval,
+    RotationMinActive,
     // Behaviour and Advanced (behaviour.rs): timeouts, refresh, quitting, the log file.
     ConnTimeout,
     RwTimeout,
@@ -140,10 +147,17 @@ pub(super) enum Key {
     LogKeep,
     /// Downloads whose files are checked at once.
     MaxChecking,
+    /// The read cache for uploading (issue #37): its RAM in MiB, and the longest read.
+    ReadCacheMib,
+    LongestReadKib,
     /// The first DHT nodes (text).
     DhtNodes,
     /// The lock's new password (Enter saves its hash).
     LockPw,
+    /// A box of the category whose options are open (`category_rules`).
+    Cat(category_rules::CatBox),
+    /// The ending of unfinished files (disk.rs).
+    IncompleteSuffix,
 }
 
 /// A text box and what it last showed of the saved value (React's `useEffect(…, [value])`: a
@@ -530,8 +544,8 @@ fn section_desc(s: SettingsSection) -> &'static str {
             "Language, startup, tray, sleep, confirmations, .torrent files",
             "Язык, запуск, трей, сон компьютера, подтверждения, .torrent",
         ),
-        // One line in the header even at 960 px and 125 % text (about 60 letters): longer ones
-        // are cut with an ellipsis.
+        // One line in the header at 960 px and 125 % text (about 60 letters); a Mac's smaller
+        // window gives them two.
         SettingsSection::Appearance => L(
             "Window look, themes, accent, fonts, text size and density",
             "Вид окна, темы, акцент, шрифты, размер текста и плотность",
@@ -590,7 +604,7 @@ fn section_desc(s: SettingsSection) -> &'static str {
 fn section_keywords(s: SettingsSection) -> &'static str {
     match s {
         SettingsSection::General => {
-            "update version release обновление версия language eta seconds time left tray startup launch notifications magnet associations window confirm exit remove lock password recheck speed title paused motw wake sleep защита экран сон язык папка секунды осталось трей автозапуск уведомления ссылки подтверждение выход удаление блокировка пароль заголовок"
+            "update version release export import backup обновление версия экспорт импорт копия language eta seconds time left tray startup launch notifications magnet associations window confirm exit remove lock password recheck speed title paused motw wake sleep защита экран сон язык папка секунды осталось трей автозапуск уведомления ссылки подтверждение выход удаление блокировка пароль заголовок"
         }
         SettingsSection::Appearance => {
             "theme dark light look tablo classic colors accent font size density corners motion mica тема тёмная светлая вид окна табло классика цвет акцент шрифт размер плотность углы анимация оформление"
@@ -771,6 +785,8 @@ pub struct SettingsView {
     web: webui::WebPage,
     /// «Загрузки»: the box of excluded file names.
     dl_page: downloads::Page,
+    /// «Загрузки»: the category whose options are open.
+    cat_page: category_rules::Page,
     /// «Загрузки»: what qBittorrent on this computer has to bring over.
     qb: qb_import::Page,
     /// «Уведомления» and «RSS».
@@ -833,6 +849,8 @@ pub struct SettingsView {
     part_held: Option<(usize, Pixels)>,
     /// `--settings-show tall`: the card as high as the window, for a picture of a whole page.
     tall: bool,
+    /// `AppModel::imported` as this page last saw it.
+    imported: u64,
 }
 
 impl SettingsView {
@@ -868,6 +886,7 @@ impl SettingsView {
             net: netx::NetPage::default(),
             web: webui::WebPage::default(),
             dl_page: downloads::Page::default(),
+            cat_page: category_rules::Page::default(),
             qb: qb_import::Page::default(),
             alerts: alerts::AlertsPage::default(),
             plug: search_plugins::Page::default(),
@@ -899,6 +918,7 @@ impl SettingsView {
             part_held: None,
             aside: None,
             tall: false,
+            imported: 0,
         }
     }
 
@@ -1372,7 +1392,9 @@ impl SettingsView {
             Key::LockPw => raw.chars().count() < 4,
             Key::DhtNodes => dht_nodes(t).is_err(),
             Key::RunOnDone => bolttorrent_services::check_program(t).is_err(),
+            Key::IncompleteSuffix => bolttorrent_core::disk::validate_incomplete_suffix(t).is_err(),
             Key::CatName | Key::CatRename | Key::TabName(_) => false,
+            Key::Cat(b) => category_rules::check(b, t).is_err(),
             _ => number_check(key, t).is_err(),
         };
         if !still {
@@ -1450,6 +1472,8 @@ impl SettingsView {
             Key::Blocklist | Key::Proxy | Key::RunOnDone => self.commit_text(key, cx),
             Key::TabName(t) => self.commit_tab_name(t, cx),
             Key::DhtNodes => self.commit_dht_nodes(cx),
+            Key::Cat(b) => self.commit_cat_box(b, cx),
+            Key::IncompleteSuffix => self.commit_suffix(cx),
             Key::LockPw => {
                 if enter {
                     self.commit_lock_password(window, cx);
@@ -2422,7 +2446,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let caps = crate::chrome::CAPTIONS;
+        let caps = crate::chrome::captions();
         let vp = window.viewport_size();
         let (card_w, card_h) = card_size(vp.width.as_f32(), vp.height.as_f32(), self.tall);
         let leaving = at.leaving;
@@ -2471,7 +2495,8 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .truncate()
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .mt(px(1.))
                             .text_size(theme::fs(12.5))
                             .line_height(theme::fs(17.))
@@ -2741,7 +2766,8 @@ impl SettingsView {
             .id("set-saved")
             .relative()
             .block_mouse_except_scroll()
-            .h(px(40.))
+            .min_h(px(40.))
+            .py(px(4.))
             .pl(px(14.))
             .pr(px(5.))
             .flex()
@@ -2755,7 +2781,10 @@ impl SettingsView {
             .line_height(theme::fs(16.))
             .text_color(p.text)
             .child(theme::svg_icon("circle-check", 16., p.text_2))
-            .child(div().max_w(px(420.)).truncate().child(text))
+            // The name of a long row takes a second line.
+            .child(
+                div().min_w_0().max_w(px(420.)).whitespace_normal().line_clamp(2).text_ellipsis().child(text),
+            )
             .child(
                 div()
                     .id("set-saved-undo")
@@ -3326,6 +3355,17 @@ impl Render for SettingsView {
             return div().into_any_element();
         };
         self.window_handle = Some(window.window_handle());
+        // Settings came from a file: every page reads its own again, as on opening, and a change
+        // made before is not offered to be taken back.
+        let imported = self.model.read(cx).imported;
+        if ready && std::mem::replace(&mut self.imported, imported) != imported {
+            self.shown = None;
+            self.saved = None;
+            self.changed_count = None;
+            self.load_net_extras(cx);
+            self.load_i2p(cx);
+            self.load_webui(cx);
+        }
         if !ready {
             self.menus.close();
         } else if self.shown != Some(section) {
@@ -3378,6 +3418,12 @@ impl Render for SettingsView {
                 self.help_open = Some(id);
             } else if let Some(id) = show.strip_prefix("jump:") {
                 self.jump = Some((SharedString::from(id.to_owned()), 0));
+            } else if let Some(name) = show.strip_prefix("cat:") {
+                // A category's options, open under its row (Classic's sidebar, pictures), from
+                // their first row or, after "@", the one named (`cat:Video@set-catrule-files-row`).
+                let (name, row) = name.split_once('@').unwrap_or((name, "set-catrule-part-row"));
+                self.cat_page.open = Some(name.to_owned());
+                self.jump = Some((SharedString::from(row.to_owned()), 0));
             } else {
                 self.tall = true;
             }

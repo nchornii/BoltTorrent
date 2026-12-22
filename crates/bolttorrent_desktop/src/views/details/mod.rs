@@ -8,9 +8,11 @@
 
 mod comment;
 mod copy_path;
+mod delete_files;
 mod file_sort;
 mod files;
 pub(crate) mod journal;
+mod log;
 mod long_chart;
 mod options;
 mod overview;
@@ -24,7 +26,8 @@ mod pieces;
 mod rename;
 mod share;
 mod trackers;
-mod ui;
+pub(crate) use trackers::tracker_sub;
+pub(crate) mod ui;
 mod v2;
 
 use crate::theme::KeyStop as _;
@@ -35,7 +38,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
@@ -80,6 +83,15 @@ pub fn mend_label(t: &Torrent) -> &'static str {
     }
 }
 
+/// The same in fewer words, for the column at its narrowest.
+fn mend_short(t: &Torrent) -> &'static str {
+    if files_astray(t) {
+        crate::views::dialogs::use_folder::short_label()
+    } else {
+        L("Move…", "Перенести…")
+    }
+}
+
 /// Asks for the folder and does what `mend_label` says.
 pub fn mend<V: 'static>(model: &Entity<AppModel>, t: &Torrent, cx: &mut Context<V>) {
     let (model, h) = (model.clone(), t.info_hash.clone());
@@ -109,6 +121,8 @@ enum Popup {
     ShareAction,
     /// What the file list is ordered by (Tablo's Files tab).
     FileOrder,
+    /// Which lines of the log are shown.
+    LogShow,
 }
 
 /// The text boxes of Options and the tracker editor; made on the first draw, which has the
@@ -149,6 +163,8 @@ pub struct DetailsView {
     scroll: ScrollHandle,
     /// The Journal's entry picked over the chart (`journal::Lit`).
     journal: journal::Lit,
+    /// The Log tab's whole log, or one peer's (`log`).
+    log: log::Log,
     /// The loads of the open tab; dropping the task stops them.
     poll: Option<Task<()>>,
     info_task: Option<Task<()>>,
@@ -252,7 +268,7 @@ pub struct DetailsView {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -265,7 +281,7 @@ fn tab_name(t: DetailsTab) -> &'static str {
         DetailsTab::Peers => L("Peers", "Пиры"),
         DetailsTab::Trackers => L("Trackers", "Трекеры"),
         DetailsTab::Options => L("Options", "Настройки"),
-        DetailsTab::Journal => L("Journal", "Журнал"),
+        DetailsTab::Journal => L("Log", "Журнал"),
         DetailsTab::Sources => L("HTTP sources", "HTTP-источники"),
     }
 }
@@ -400,6 +416,7 @@ impl DetailsView {
             popup_gone: Cell::new(None),
             scroll: ScrollHandle::new(),
             journal: journal::Lit::default(),
+            log: log::Log::new(cx.focus_handle()),
             poll: None,
             info_task: None,
             haves: None,
@@ -549,6 +566,8 @@ impl DetailsView {
     /// again (after they were put back by hand).
     fn mend_buttons(&self, t: &Torrent, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (t1, h) = (t.clone(), t.info_hash.clone());
+        let tight = self.tight();
+        let label = Self::mend_label(t);
         div()
             .flex()
             .flex_wrap()
@@ -559,10 +578,11 @@ impl DetailsView {
                     Variant::Ghost,
                     true,
                     Some(glyph::FOLDER_OPEN),
-                    Self::mend_label(t),
+                    if tight { mend_short(t) } else { label },
                     false,
                     p,
                 )
+                .when(tight, |d| d.tooltip(ui::tip(label)))
                 .debug_selector(|| "mend-folder".into())
                 .on_click(cx.listener(move |this, _, _, cx| this.mend(&t1, cx))),
             )
@@ -601,6 +621,7 @@ impl DetailsView {
     ) -> Option<AnyElement> {
         use crate::views::dialogs::use_folder;
         let found = t.found_part.as_ref()?;
+        let tight = self.tight();
         let (h1, h2) = (t.info_hash.clone(), t.info_hash.clone());
         let words = format!(
             "{}. {}",
@@ -620,10 +641,11 @@ impl DetailsView {
                     Variant::Primary,
                     true,
                     Some(glyph::DOWNLOAD),
-                    use_folder::rest_label(),
+                    if tight { use_folder::short_rest_label() } else { use_folder::rest_label() },
                     false,
                     p,
                 )
+                .when(tight, |d| d.tooltip(ui::tip(use_folder::rest_label())))
                 .debug_selector(|| "found-rest".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let h = h1.clone();
@@ -636,10 +658,11 @@ impl DetailsView {
                     Variant::Ghost,
                     true,
                     Some(glyph::FOLDER_OPEN),
-                    use_folder::label(),
+                    if tight { use_folder::short_label() } else { use_folder::label() },
                     false,
                     p,
                 )
+                .when(tight, |d| d.tooltip(ui::tip(use_folder::label())))
                 .debug_selector(|| "found-other".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let model = this.model.clone();
@@ -703,6 +726,7 @@ impl DetailsView {
         self.popup_gone.set(None);
         self.extra = Default::default();
         self.renaming = None;
+        self.log.forget();
     }
 
     /// The open select's choices go: they leave the way they came.
@@ -874,7 +898,7 @@ impl DetailsView {
                 self.reload_files(cx);
                 None
             }
-            DetailsTab::Journal => None,
+            DetailsTab::Journal => self.poll_log(hash, b, cx),
         };
     }
 
@@ -991,6 +1015,10 @@ impl DetailsView {
     fn set_tab(&mut self, tab: DetailsTab, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
+        }
+        if self.tab == DetailsTab::Journal {
+            // Asked for again by its tab, it is the torrent's and not the peer's of last time.
+            self.log.forget();
         }
         self.tab = tab;
         self.popup = None;
@@ -1280,6 +1308,7 @@ impl DetailsView {
         let h = if small { 24. } else { 30. };
         let mut wrap = div().relative().flex_shrink_0().w(px(width)).child(
             ui::select_box(SharedString::from(id.to_owned()), label, small, hi, open, p)
+                .debug_selector(|| id.to_owned())
                 .w(px(width))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.popup == Some(which) {
@@ -1332,6 +1361,7 @@ impl DetailsView {
                     open,
                     p,
                 )
+                .debug_selector(|| format!("{id}-pop-{i}"))
                 .text_size(theme::fs(if small { 12. } else { 13. }));
                 card = card.child(if open {
                     item.on_click(cx.listener(move |this, _, _, cx| {
@@ -1722,12 +1752,13 @@ impl Render for DetailsView {
             DetailsTab::Peers => self.render_peers(&t, window, &p, cx),
             DetailsTab::Trackers => self.render_trackers(&t, window, &p, cx),
             DetailsTab::Options => self.render_options(&t, window, &p, cx),
-            DetailsTab::Journal => self.render_journal(&t, &p, cx),
+            DetailsTab::Journal => self.render_log(&t, &p, window, cx),
             DetailsTab::Sources => self.render_sources(&t, window, &p, cx),
         };
         let footer = (self.tab == DetailsTab::Files)
             .then(|| self.render_files_apply(&t, &p, cx))
             .flatten();
+        let head = self.log_head(&p, window, cx);
 
         let drawer = div()
             .id("drawer")
@@ -1753,6 +1784,7 @@ impl Render for DetailsView {
                     cx.notify();
                 } else if !this.close_peer_menu(cx)
                     && !this.close_comment_menu(cx)
+                    && !this.close_file_menu(cx)
                     && !this.esc_in_field(window, cx)
                 {
                     cx.propagate();
@@ -1761,6 +1793,7 @@ impl Render for DetailsView {
             .child(self.render_header(&t, &p, cx))
             .child(self.render_tools(&t, &p, cx))
             .child(self.render_tabs(&t, window, &p, cx))
+            .children(head)
             .child(
                 div()
                     .relative()
@@ -1779,7 +1812,8 @@ impl Render for DetailsView {
                             .pb(px(16.))
                             .child(body),
                     )
-                    .children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2)),
+                    .children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2))
+                    .children(self.log_newest(&p, cx)),
             )
             .children(footer)
             // On its way out it is only a picture: a clear sheet over it takes the clicks.

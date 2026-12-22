@@ -544,20 +544,39 @@ impl ClassicView {
         };
         let cats = labels::categories(m);
         let any_cat = !cats.is_empty();
+        let in_settings: Vec<String> = (m.snap.as_deref())
+            .map(|s| s.settings.categories.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
         let mut cat_items: Vec<Item> = cats
             .into_iter()
             .map(|c| {
                 let (of, to, gone) = (c.clone(), c.clone(), c.clone());
+                let mut more = edit_lines(
+                    NameOf::RenameCategory(c.clone()),
+                    Rc::new(move |this, cx| this.remove_category(gone.clone(), cx)),
+                    ("Remove the category", "Удалить категорию"),
+                );
+                if in_settings.contains(&c) {
+                    // Its limits, folder for unfinished files and the names it takes, in
+                    // Settings → Downloads, open under its row (issue #33).
+                    let name = c.clone();
+                    more.insert(
+                        0,
+                        Pop::item(L("Options…", "Параметры…"), Some("settings-2"), move |this, _, cx| {
+                            let show = format!("cat:{name}");
+                            this.model.update(cx, |m, cx| {
+                                m.settings_start = Some(show);
+                                m.open_settings(true, Some(SettingsSection::Downloads), cx)
+                            });
+                        }),
+                    );
+                }
                 Item {
                     naming: naming == Some(&NameOf::RenameCategory(c.clone())),
                     pass: Some(Rc::new(move |t: &Torrent| {
                         t.category.as_deref() == Some(of.as_str())
                     })),
-                    more: edit_lines(
-                        NameOf::RenameCategory(c.clone()),
-                        Rc::new(move |this, cx| this.remove_category(gone.clone(), cx)),
-                        ("Remove the category", "Удалить категорию"),
-                    ),
+                    more,
                     rows: Some(Rc::new(move |this, list, cx| {
                         this.file_under(list, Some(&to), cx)
                     })),
@@ -691,7 +710,13 @@ impl ClassicView {
         .filter(|(tf, n)| !hide_empty || *n > 0 || self.tracker.as_ref() == Some(tf))
         .map(|(tf, count)| {
             let color = match &tf {
-                TrackerFilter::TrackerError | TrackerFilter::OtherError if count > 0 => p.red,
+                TrackerFilter::NotWorking
+                | TrackerFilter::TrackerError
+                | TrackerFilter::OtherError
+                    if count > 0 =>
+                {
+                    p.red
+                }
                 TrackerFilter::Warning if count > 0 => p.amber,
                 _ => p.text_3,
             };

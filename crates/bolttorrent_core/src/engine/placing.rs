@@ -33,6 +33,9 @@ pub(super) struct Plan {
     pub skip_check: bool,
     /// The name its own folder gets in place of the torrent's (`AddOptions::folder_name`).
     pub folder_name: Option<String>,
+    /// The pieces another client has of it (`Carried::have`), of the torrent's length and with
+    /// at least one piece. Intake only.
+    pub have: Option<Box<[u8]>>,
 }
 
 /// The files of a removed download, deleted once the engine's lock is free.
@@ -61,6 +64,16 @@ impl Deletion {
             files.extend(f);
             dirs.extend(d);
         }
+        // What was kept of files deleted before (issue #34) is no file of the user's: it goes for
+        // good, the Recycle Bin is not asked to keep it.
+        let small: Vec<PathBuf> = self
+            .meta
+            .deleted
+            .keys()
+            .map(|&index| drop_files::kept_file(&self.seed.folder, &self.meta.info_hash, index))
+            .collect();
+        let of_deleted: Vec<PathBuf> = files.extract_if(.., |p| small.contains(p)).collect();
+        adding::delete(&of_deleted);
         let kept = match self.mode {
             RemoveMode::Delete => adding::delete(&files),
             RemoveMode::RecycleBin => adding::recycle(&files, self.attended),
@@ -71,6 +84,16 @@ impl Deletion {
         }
         (kept, files.len())
     }
+}
+
+/// A map of `pieces` pieces with every one set, as a `.bitv` keeps it.
+fn every_piece(pieces: u32) -> Box<[u8]> {
+    let pieces = pieces as usize;
+    let mut map = vec![0xffu8; pieces.div_ceil(8)];
+    if let (Some(last), tail @ 1..) = (map.last_mut(), pieces % 8) {
+        *last = 0xff << (8 - tail);
+    }
+    map.into_boxed_slice()
 }
 
 /// The entry of `Shared::deleting` for the files a removed download kept apart.
@@ -135,7 +158,7 @@ impl Engine {
 }
 
 /// The options as typed, tidied and checked: folders must be full paths.
-fn clean_adding(mut a: AddingSettings) -> anyhow::Result<AddingSettings> {
+pub(super) fn clean_adding(mut a: AddingSettings) -> anyhow::Result<AddingSettings> {
     let folder = |p: Option<PathBuf>, what: &str| -> anyhow::Result<Option<PathBuf>> {
         let p = p.filter(|p| !p.as_os_str().is_empty());
         if let Some(p) = &p {
@@ -197,6 +220,34 @@ fn is_magnet(source: &Source) -> bool {
         .starts_with("magnet:")
 }
 
+/// The category whose masks a new torrent matches (issue #19), by its name and the files it
+/// downloads: those chosen, else all but the excluded names (Intake). Its metadata is known
+/// here, a magnet link's too: it is fetched before the add is planned.
+fn auto_category(req: &AddRequest, meta: &Metainfo, settings: &EngineSettings) -> Option<String> {
+    let a = &settings.adding;
+    let wanted = |index: usize, path: &[String]| match (&req.only_files, req.kind) {
+        (_, Kind::Air) => true,
+        (Some(only), _) => only.contains(&index),
+        (None, _) => {
+            req.opts.files_chosen
+                || !adding::is_excluded(path, &a.excluded_names, a.exclude_no_extension)
+        }
+    };
+    let files: Vec<&[String]> = meta
+        .files
+        .iter()
+        .filter(|f| wanted(f.index, &f.path))
+        .map(|f| f.path.as_slice())
+        .collect();
+    let picked =
+        crate::category::auto_category(&settings.categories, &meta.name, files.iter().copied())?;
+    tracing::info!(
+        "\"{}\" is filed under category \"{picked}\" by its masks",
+        meta.name
+    );
+    Some(picked)
+}
+
 /// The folder a download in automatic mode belongs in: its category's, else the download
 /// folder. None while neither is known.
 fn auto_folder(settings: &EngineSettings, category: Option<&str>) -> Option<PathBuf> {
@@ -214,15 +265,25 @@ impl Shared {
     /// Applies the adding options to a request before anything is checked: the category, the
     /// folder of automatic mode, the excluded names, the stop condition.
     pub(super) fn plan_add(&self, req: &mut AddRequest, meta: &Metainfo) -> anyhow::Result<Plan> {
+        // A map of another length is of another torrent; one without a piece saves no reading.
+        let have = req
+            .opts
+            .carried
+            .as_mut()
+            .and_then(|c| c.have.take())
+            .filter(|map| {
+                req.kind == Kind::Intake
+                    && map.len() == (meta.pieces as usize).div_ceil(8)
+                    && map.iter().any(|&b| b != 0)
+            });
         let settings = self.store.lock().settings.clone();
         let a = &settings.adding;
+        let category = match req.opts.category.as_deref().map(str::trim) {
+            // Chosen by whoever adds it ("" = none): that wins over the masks.
+            Some(c) => (!c.is_empty()).then(|| c.to_owned()),
+            None => auto_category(req, meta, &settings),
+        };
         let o = &req.opts;
-        let category = o
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned);
         if let Some(c) = &category {
             ensure!(
                 settings.categories.iter().any(|x| &x.name == c),
@@ -289,6 +350,7 @@ impl Shared {
             add_to_top: o.add_to_top.unwrap_or(a.add_to_top),
             skip_check: o.skip_check,
             folder_name,
+            have,
         })
     }
 
@@ -360,8 +422,9 @@ impl Shared {
         Ok(Some(hash))
     }
 
-    /// After a new torrent is in the list: the copy of its .torrent file and, for "skip hash
-    /// check", its pieces saved as verified before the session first checks it.
+    /// After a new torrent is in the list: the copy of its .torrent file and its pieces saved
+    /// as verified before the session first checks it: those another client had (`Plan::have`),
+    /// or all of them for "skip hash check". The first check then reads only a sample of them.
     pub(super) async fn after_add(
         &self,
         seed: &Seed,
@@ -380,18 +443,53 @@ impl Shared {
                 Err(e) => tracing::warn!("Could not copy the .torrent file: {e:#}"),
             });
         }
-        if plan.skip_check
-            && seed.kind == Kind::Intake
-            && let (Some(session), Ok(id)) = (session, Id20::from_str(&seed.info_hash))
-        {
-            match session.assume_complete(id, meta.pieces).await {
-                Ok(()) => tracing::info!(
-                    "\"{}\": hash check skipped, only a sample of the pieces is read",
-                    seed.shown_name()
-                ),
-                Err(e) => tracing::warn!("Could not skip the hash check: {e:#}"),
-            }
+        let have = plan
+            .have
+            .clone()
+            .or_else(|| plan.skip_check.then(|| every_piece(meta.pieces)));
+        let Ok(id) = Id20::from_str(&seed.info_hash) else {
+            return;
+        };
+        if seed.kind != Kind::Intake {
+            return;
         }
+        let Some(have) = have else {
+            // Piece data of an earlier download of it, removed while Intake was not running,
+            // says nothing of this one.
+            if let Err(e) = self.forget_pieces(Kind::Intake, &seed.info_hash).await {
+                tracing::warn!("\"{}\": {e:#}", seed.shown_name());
+            }
+            return;
+        };
+        let from = if plan.have.is_some() { "the pieces brought over" } else { "every piece" };
+        match self.save_pieces(session, id, have).await {
+            Ok(()) => tracing::info!(
+                "\"{}\": {from} taken as checked, only a sample of them is read",
+                seed.shown_name()
+            ),
+            Err(e) => tracing::warn!("Could not save {from} as checked: {e:#}"),
+        }
+    }
+
+    /// Saves `have` as the piece data of a download not checked yet: through Intake's session,
+    /// else straight into its folder, where the session finds it when it starts, after a
+    /// restart too. Flushed before it takes the name, like the list.
+    pub(super) async fn save_pieces(
+        &self,
+        session: Option<&Arc<Session>>,
+        id: Id20,
+        have: Box<[u8]>,
+    ) -> anyhow::Result<()> {
+        if let Some(session) = session {
+            return session.store_fastresume(id, have).await;
+        }
+        let folder = self.data_dir.join("session-intake");
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("Could not create {}", folder.display()))?;
+            crate::store::write_atomic(&folder.join(format!("{id:?}.bitv")), &have)
+        })
+        .await?
     }
 
     /// Called by `collect` for each torrent of the session: the stop condition "files

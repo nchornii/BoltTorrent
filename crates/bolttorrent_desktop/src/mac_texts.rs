@@ -163,8 +163,8 @@ const TEXTS: &[(&str, &str)] = &[
      "Enter an http(s):// address or the full path to a file, such as /Users/you/Lists/blocklist.p2p."),
     ("Нужен адрес http(s):// или полный путь к файлу, например C:\\Lists\\blocklist.p2p.",
      "Нужен адрес http(s):// или полный путь к файлу, например /Users/you/Lists/blocklist.p2p."),
-    ("https://… or C:\\Lists\\blocklist.p2p", "https://… or /Users/you/Lists/blocklist.p2p"),
-    ("https://… или C:\\Lists\\blocklist.p2p", "https://… или /Users/you/Lists/blocklist.p2p"),
+    ("https://… or C:\\Lists\\blocklist.p2p", "https://… or /Users/you/list.p2p"),
+    ("https://… или C:\\Lists\\blocklist.p2p", "https://… или /Users/you/list.p2p"),
     ("C:\\certs\\fullchain.pem", "/Users/you/certs/fullchain.pem"),
     ("C:\\certs\\privkey.pem", "/Users/you/certs/privkey.pem"),
     ("D:\\Downloads · 25e6438e…3a09", "~/Downloads · 25e6438e…3a09"),
@@ -290,7 +290,8 @@ mod tests {
         /// Files whose words are for Windows, or go through `i18n::here` or the engine's list.
         const OTHER: &[&str] = &[
             "sys.rs", "shell.rs", "tray.rs", "cli.rs", "engine_ru.rs", "present.rs", "demo.rs",
-            "demo_search.rs", "keys.rs", "theme.rs", "mac.rs", "web_texts.rs",
+            "demo_search.rs", "demo_settings_file.rs", "keys.rs", "theme.rs", "mac.rs",
+            "web_texts.rs",
         ];
         let literal = regex::Regex::new(r#""((?:[^"\\\n]|\\.)*)""#).unwrap();
         let word = regex::Regex::new(

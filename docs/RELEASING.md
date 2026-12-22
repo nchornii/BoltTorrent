@@ -34,17 +34,20 @@ For maintainers. A release is a tag; GitHub Actions builds it, signs it and leav
    changelogs agree, runs the tests on Windows and on a Mac, builds and packs both, signs, checks the signature with the keys
    built into the app, and makes a **draft** release. If a job fails for a reason outside the code,
    press **Re-run failed jobs**: what is built already stays.
-6. Open the draft, try `bolttorrent-setup.exe` from it (and the `.dmg` on a Mac), press **Publish release**. Keep **Set as the latest
+6. Open the draft, try `bolttorrent-setup.exe` from it (and each `.dmg` on a matching Mac), press **Publish release**. Keep **Set as the latest
    release** on: installed copies look only at the latest one.
-7. `py -3.12 -I -X utf8 tools/github_tasks.py released 2.2.0 --notes notes.json`: every issue done in the version
-   gets the status Done and its own note from `notes.json` (`{"12": "…"}`, where `{url}` becomes the release link), every
-   pull request it carries is closed with its own thank-you, the milestone "Next release" becomes "2.2.0", and a new
+7. `py -3.12 -I -X utf8 tools/github_tasks.py released 2.2.0 --quiet`: every issue done in the version gets the status
+   Done, every pull request it carries is closed, the milestone "Next release" becomes "2.2.0", and a new
    "Next release" takes what is still in work.
 
 Between releases, issues and pull requests move with the same script: `take N` when work on them starts (In progress),
-`ready N` when the change is in the code (In review). `list` shows where everything stands. Each note is written for
-that one issue or pull request: the script refuses a very short note, one that repeats an earlier note, and one
-that fails the unslop lint (its path in `UNSLOP_LINT`; `--no-lint` for a note written without it).
+`ready N` when the change is in the code (In review). `list` shows where everything stands. Labels come from the form's
+answers and from the changed files (the [Labels workflow](../.github/workflows/labels.yml) runs `label N` on everything
+new); `label N --add "area: window"` adds what they could not tell. The table of labels is `LABELS` in the script, and
+`labels` gives it to GitHub. With `--quiet` they only mark
+the task, and that is how they are used since 2026-12-22. When a note is wanted (`--note-file`, or `released … --notes
+notes.json` with `{"12": "…"}`, where `{url}` becomes the release link), it is written for that one issue or pull request:
+the script refuses a very short note, one that repeats an earlier note, and one that fails the unslop lint (its path in `UNSLOP_LINT`; `--no-lint` for a note written without it).
 
 Published files never change. If something is wrong with a version, release the next one: an app
 never goes back to a lower version by itself.
@@ -95,10 +98,16 @@ the tag, give `-Ref` the commit that has them.
 
 ## The Mac app
 
-The job `mac` runs `tools/mac/build.sh --universal --dmg --sign -`: one app for Apple silicon and Intel in
-`bolttorrent-macos-universal.dmg` (one name for every version, like the installer: the README's button links
-`releases/latest/download/` with it). It does not update itself: like a portable copy it reads the same
-signed file and says that a version is out.
+The `mac` job runs `tools/mac/build.sh --arch <arch> --dmg --sign -` for each processor. It publishes
+`bolttorrent-macos-arm64.dmg` for Apple silicon and `bolttorrent-macos-x86_64.dmg` for Intel. Both names stay
+the same across releases so the README can link to them under `releases/latest/download/`. Both apps read
+the same signed update file and tell you when a new version is available. You replace the app yourself.
+The job also joins the two programs into `bolttorrent-macos-universal.dmg` (`--universal --no-build`, no
+third build): up to 2.5 that was the only Mac download, and links to it under `releases/latest/download/`
+keep working. Before anything is uploaded, `tools/mac/launch-check.sh` starts the app of each processor's
+image (the Intel one under Rosetta).
+
+For a local build that runs on both processors, use `tools/mac/build.sh --universal --dmg`.
 
 The window of the disk image is drawn by `tools/mac/dmg/draw.py` (run it after a change; the pictures are in the
 repository) and laid out by `tools/mac/dmg/make.py`; both take the places from `layout.py`. A release has the English

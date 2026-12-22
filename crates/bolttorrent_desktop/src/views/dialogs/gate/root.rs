@@ -100,12 +100,11 @@ impl GateView {
 
     /// The box under the folder, and under it where the files go or what is wrong with the name.
     pub(super) fn render_root(&self, window: &Window, p: &Palette, cx: &App) -> Option<Div> {
-        let own = self.own_default()?;
+        self.own_default()?;
         let state = self.inputs.as_ref()?.root.clone();
         let focused = state.focus_handle(cx).contains_focused(window, cx);
         let problem = self.root_problem(cx);
-        let name = self.folder_name(cx).unwrap_or(own);
-        let path = std::path::Path::new(&self.folder).join(name);
+        let path = self.goes_to(cx);
         let path = path.display();
         let below = match problem {
             Some(problem) => {

@@ -38,6 +38,22 @@ impl Node {
             .or_else(|| self.files.first())
     }
 
+    /// The folder's path in the torrent: its id counts the folders down to it.
+    pub fn path(&self) -> Option<Vec<String>> {
+        let depth = self.id.matches('.').count();
+        self.first()
+            .and_then(|f| f.path.get(..depth))
+            .filter(|p| p.last() == Some(&self.name))
+            .map(<[String]>::to_vec)
+    }
+
+    /// The folder with this path below this one (`build_whole`'s top).
+    pub fn at(&self, path: &[String]) -> Option<&Node> {
+        let (first, rest) = path.split_first()?;
+        let dir = self.dirs.iter().find(|d| d.name == *first)?;
+        if rest.is_empty() { Some(dir) } else { dir.at(rest) }
+    }
+
     /// This folder or the one under it with this id.
     pub fn find(&self, id: &str) -> Option<&Node> {
         if self.id == id {
@@ -130,10 +146,15 @@ fn inner(name: String, id: String, list: Vec<TreeFile>, depth: usize) -> Node {
     }
 }
 
+/// The tree of the files with every folder in it, a single top one too: the add dialog renames it.
+pub fn build_whole(files: Vec<TreeFile>) -> Node {
+    inner(String::new(), "root".into(), files, 0)
+}
+
 /// The tree of the files; a single top folder is unwrapped, so a torrent with one folder does
 /// not start with a lone row.
 pub fn build(files: Vec<TreeFile>) -> Node {
-    let mut root = inner(String::new(), "root".into(), files, 0);
+    let mut root = build_whole(files);
     if root.files.is_empty() && root.dirs.len() == 1 {
         root.dirs.remove(0)
     } else {
@@ -179,5 +200,15 @@ mod tests {
         assert!(t.find("root.0.1").is_none() && t.find("root.00").is_none());
         let single = build(vec![f(0, &["one.iso"])]);
         assert_eq!(single.files.len(), 1);
+        assert_eq!(t.dirs[0].path(), Some(vec!["Show".into(), "Extras".into()]));
+        assert_eq!(single.path(), None);
+
+        // Whole, the lone folder is a line like any other, and each is found by its path.
+        let whole = build_whole(vec![f(0, &["Show", "a"]), f(1, &["Show", "Extras", "b"])]);
+        assert_eq!((whole.dirs.len(), whole.dirs[0].name.as_str()), (1, "Show"));
+        let path = ["Show".to_owned(), "Extras".to_owned()];
+        let extras = whole.at(&path).expect("the folder is there");
+        assert_eq!((extras.id.as_str(), extras.path().as_deref()), ("root.0.0", Some(&path[..])));
+        assert!(whole.at(&["Extras".to_owned()]).is_none() && whole.at(&[]).is_none());
     }
 }

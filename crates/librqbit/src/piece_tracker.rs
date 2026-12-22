@@ -183,8 +183,12 @@ impl PieceTracker {
 
         // 2. Try reserve from priority_pieces then queued pieces
         // First check priority pieces that aren't already downloaded or in-flight
+        // (nor waiting for their check: a stream waits for it too, issue #32)
         for piece in &mut req.priority_pieces {
-            if self.chunks.is_piece_have(piece) || !(req.peer_has_piece)(piece) {
+            if self.chunks.is_piece_have(piece)
+                || self.chunks.is_unread(piece)
+                || !(req.peer_has_piece)(piece)
+            {
                 continue;
             }
             match self.inflight.get(&piece) {
@@ -343,6 +347,29 @@ impl PieceTracker {
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
         self.chunks.mark_piece_broken_if_not_have(piece);
+    }
+
+    /// BoltTorrent (issue #21): a piece we had is damaged on disk. See
+    /// [`ChunkTracker::revoke_piece`].
+    pub(crate) fn revoke_piece(&mut self, piece: ValidPieceIndex, file_infos: &FileInfos) -> bool {
+        self.chunks.revoke_piece(piece, file_infos)
+    }
+
+    /// BoltTorrent (issue #32): the check has read a piece that waited for it. See
+    /// [`ChunkTracker::settle_unread`].
+    pub(crate) fn settle_unread(
+        &mut self,
+        piece: ValidPieceIndex,
+        there: bool,
+        file_infos: &FileInfos,
+    ) -> bool {
+        self.chunks.settle_unread(piece, there, file_infos)
+    }
+
+    /// BoltTorrent (issue #32): see [`ChunkTracker::claims_failed`].
+    pub(crate) fn claims_failed(&mut self) {
+        let inflight = &self.inflight;
+        self.chunks.claims_failed(|piece| inflight.contains_key(&piece));
     }
 
     /// Release all pieces owned by a peer (on peer death).

@@ -24,7 +24,7 @@ impl<'a> Query<'a> {
         let hash = text.rsplit_once("btmh:1220").or_else(|| text.rsplit_once("btih:"))
             .map_or(text, |(_, h)| h).split(['&', ' ']).next().unwrap_or_default();
         let prefix = (hash.len() >= 6 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash);
-        let now = web_time::SystemTime::now()
+        let now = crate::clock::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         Self { text, prefix, partial_hash: hash == text, parsed: query::parse(text), now }
@@ -62,6 +62,8 @@ fn search_matches(t: &Torrent, q: &str) -> bool { Query::new(q).matches(t) }
 pub enum TrackerFilter {
     /// Torrents without any tracker.
     Trackerless,
+    /// Torrents none of whose trackers works (issue #36): the column's «Not working».
+    NotWorking,
     /// A tracker answered with a failure reason (refused the torrent, the key, …).
     TrackerError,
     /// A tracker could not be reached or answered nonsense.
@@ -82,6 +84,10 @@ impl TrackerFilter {
     pub fn passes(&self, t: &Torrent) -> bool {
         match self {
             TrackerFilter::Trackerless => t.trackers.is_empty(),
+            TrackerFilter::NotWorking => {
+                crate::present::tracker_summary(&t.trackers).state
+                    == crate::present::TrackerState::NotWorking
+            }
             TrackerFilter::TrackerError => t
                 .trackers
                 .iter()
@@ -104,6 +110,7 @@ impl TrackerFilter {
     pub fn label(&self) -> String {
         match self {
             TrackerFilter::Trackerless => L("Trackerless", "Без трекера").to_owned(),
+            TrackerFilter::NotWorking => L("No tracker works", "Трекеры не работают").to_owned(),
             TrackerFilter::TrackerError => L("Tracker error", "Ошибка трекера").to_owned(),
             TrackerFilter::OtherError => L("Other error", "Другая ошибка").to_owned(),
             TrackerFilter::Warning => L("Warning", "Предупреждение").to_owned(),
@@ -115,6 +122,7 @@ impl TrackerFilter {
     pub fn icon(&self) -> &'static str {
         match self {
             TrackerFilter::Trackerless => "circle-dashed",
+            TrackerFilter::NotWorking => "unplug",
             TrackerFilter::TrackerError => "server-off",
             TrackerFilter::OtherError => "circle-alert",
             TrackerFilter::Warning => "octagon-alert",
@@ -123,8 +131,8 @@ impl TrackerFilter {
     }
 }
 
-/// The lines of the tracker filter with their counts: the four groups (always, as in
-/// qBittorrent), then the sites, the busiest first, at most `sites`, and the chosen one wherever
+/// The lines of the tracker filter with their counts: the groups (qBittorrent's four and «none
+/// works»), then the sites, the busiest first, at most `sites`, and the chosen one wherever
 /// it stands: a filter that works must be there to switch off.
 pub fn tracker_groups(
     all: &[&Torrent],
@@ -133,6 +141,7 @@ pub fn tracker_groups(
 ) -> Vec<(TrackerFilter, usize)> {
     let mut out: Vec<(TrackerFilter, usize)> = [
         TrackerFilter::Trackerless,
+        TrackerFilter::NotWorking,
         TrackerFilter::TrackerError,
         TrackerFilter::OtherError,
         TrackerFilter::Warning,
@@ -202,6 +211,7 @@ mod tests {
             next_announce_secs: None,
             error: error.map(Into::into),
             contacted: true,
+            updating: false,
             warning: warning.map(Into::into),
         }
     }
@@ -253,18 +263,26 @@ mod tests {
         assert_eq!(count(TrackerFilter::TrackerError), Some(1));
         assert_eq!(count(TrackerFilter::OtherError), Some(1));
         assert_eq!(count(TrackerFilter::Warning), Some(1));
+        // Issue #36: only b has no tracker that works; c has one that answers.
+        assert_eq!(count(TrackerFilter::NotWorking), Some(1));
+        assert!(TrackerFilter::NotWorking.passes(&b) && !TrackerFilter::NotWorking.passes(&c));
+        assert!(!TrackerFilter::NotWorking.passes(&d), "no tracker is not a broken one");
         // A torrent with two trackers of one site counts once; the busiest site comes first.
-        assert_eq!(g[4], (TrackerFilter::Site("example.net".into()), 2));
+        assert_eq!(g[5], (TrackerFilter::Site("example.net".into()), 2));
         assert_eq!(count(TrackerFilter::Site("opentrackr.org".into())), Some(1));
         assert_eq!(count(TrackerFilter::Site("demonii.com".into())), Some(1));
-        // The four groups stay even when the sites are cut short.
-        assert_eq!(tracker_groups(&all, 1, None).len(), 5);
+        // The five groups stay even when the sites are cut short.
+        assert_eq!(tracker_groups(&all, 1, None).len(), 6);
         // The chosen site stays in the list, also when no torrent has it any more.
         let gone = TrackerFilter::Site("gone.example".into());
         let g = tracker_groups(&all, 1, Some(&gone));
-        assert_eq!((g.len(), g.last()), (6, Some(&(gone.clone(), 0))));
-        let first = g[4].0.clone();
-        assert_eq!(tracker_groups(&all, 1, Some(&first)).len(), 5, "once");
+        assert_eq!((g.len(), g.last()), (7, Some(&(gone.clone(), 0))));
+        let first = g[5].0.clone();
+        assert_eq!(tracker_groups(&all, 1, Some(&first)).len(), 6, "once");
+        // A tracker asked again is not counted as broken while it waits for the answer.
+        let mut retry = b.clone();
+        retry.trackers[0].updating = true;
+        assert!(!TrackerFilter::NotWorking.passes(&retry));
         // A warning under an error is the error's.
         let mut e = torrent("e", Kind::Intake, StateName::Seeding);
         e.trackers = vec![tracker("x.org", Some("timed out"), Some("old"))];

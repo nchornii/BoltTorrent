@@ -91,7 +91,8 @@ impl Shared {
             {
                 // A failed resume must not silently start torrents at the next tick.
                 store.paused_sessions = before;
-                for (seed, reason) in store.seeds.iter_mut().zip(reasons) {
+                let changed = store.seeds.iter_mut().zip(reasons);
+                for (seed, reason) in changed.filter(|(s, was)| s.pause_reason != *was) {
                     seed.set_pause_reason(reason);
                 }
                 return Err(e);
@@ -118,6 +119,8 @@ impl Shared {
         settings: &EngineSettings,
     ) {
         let b = &settings.behaviour;
+        // Issue #37: both sessions read for peers into one cache, under one budget.
+        opts.read_cache = Some(self.read_cache.clone());
         let (connect, rw) = b.timeouts(kind, &self.cfg);
         if connect.is_some() || rw.is_some() {
             let conn = opts.connect.get_or_insert_with(ConnectionOptions::default);
@@ -175,7 +178,7 @@ impl Shared {
                 .iter()
                 .flat_map(|f| {
                     let rel: std::path::PathBuf = f.path.iter().collect();
-                    crate::disk::both_names(&seed.file_folder(f.index).join(rel))
+                    crate::disk::names_of(&seed.file_folder(f.index).join(rel), &meta.endings)
                 })
                 .collect();
             tokio::task::spawn_blocking(move || {

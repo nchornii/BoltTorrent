@@ -176,6 +176,25 @@ pub fn state_name(t: &TorrentRow) -> &'static str {
     }
 }
 
+/// BoltTorrent's own `stop_reason` (issue #39): why a torrent that stands does. qBittorrent's
+/// `stoppedUP` is both one its person stopped and one that reached its share limit. Empty while
+/// it runs, waits for its network or a check, or is in error (`state` and `error` say those).
+pub fn stop_reason(t: &TorrentRow) -> &'static str {
+    if !matches!(t.state, SeedState::Paused | SeedState::Done | SeedState::Queued) {
+        return "";
+    }
+    match t.pause_reason {
+        Some(PauseReason::Ratio) => "limit",
+        Some(PauseReason::Queue) => "queue",
+        Some(PauseReason::DiskGuard) => "low_disk",
+        Some(PauseReason::Session) => "session",
+        Some(PauseReason::Manual) if t.found_part.is_some() => "partial_files",
+        Some(PauseReason::Manual) if t.paused_with_all => "pause_all",
+        Some(PauseReason::Manual) => "user",
+        None => "",
+    }
+}
+
 fn limit_choice_f(c: LimitChoice<f32>) -> f64 {
     match c {
         LimitChoice::Global => -2.0,
@@ -277,6 +296,8 @@ pub fn seen_complete(t: &TorrentRow, last_activity: u64, now: u64) -> u64 {
 
 pub fn progress(t: &TorrentRow) -> f64 {
     match t.state {
+        // Issue #32: what came from the peers is here, whatever the check of the rest finds.
+        _ if t.rest.is_some() => {}
         // As qBittorrent: how far the check is while the files are checked; nothing read yet
         // while it waits for its turn. The engine's own figure then is a guess from before the
         // check (all of a finished one, none of the rest).
@@ -300,6 +321,7 @@ pub fn progress(t: &TorrentRow) -> f64 {
 /// checked, as much as the check has read of them ([`progress`]).
 fn done_bytes(t: &TorrentRow) -> u64 {
     match t.state {
+        _ if t.rest.is_some() => t.progress_bytes,
         SeedState::Checking { .. } | SeedState::CheckWaiting => {
             (t.selected_bytes as f64 * progress(t)) as u64
         }
@@ -366,35 +388,6 @@ pub fn paths(t: &TorrentRow, info: &StaticInfo) -> (String, String, String) {
     }
 }
 
-/// Use the announce results already in the snapshot. A working tracker takes precedence
-/// over failures. A torrent still waiting for its first announce is not a failure.
-fn tracker_summary(t: &TorrentRow, configured: usize) -> (&'static str, usize, &str, bool) {
-    let mut working = 0;
-    let mut warning = None;
-    let mut error = None;
-    let mut waiting = t.trackers.is_empty();
-    for tr in &t.trackers {
-        if let Some(msg) = tr.error.as_deref() {
-            error.get_or_insert(msg);
-        } else if tr.contacted {
-            working += 1;
-            warning = warning.or(tr.warning.as_deref());
-        } else {
-            waiting = true;
-        }
-    }
-    // Both messages are already masked when the engine builds its TrackerRows.
-    if working > 0 {
-        ("working", working, warning.unwrap_or_default(), warning.is_some())
-    } else if configured == 0 && t.trackers.is_empty() {
-        ("disabled", 0, "", false)
-    } else if waiting {
-        ("not_contacted", 0, "", false)
-    } else {
-        ("not_working", 0, error.unwrap_or_default(), false)
-    }
-}
-
 /// One torrent of `torrents/info` and `sync/maindata`.
 pub fn torrent_json(
     t: &TorrentRow,
@@ -428,7 +421,16 @@ pub fn torrent_json(
         })
         .cloned()
         .unwrap_or_default();
-    let (tracker_status, working, tracker_msg, warning) = tracker_summary(t, info.trackers.len());
+    use bolttorrent_core::status::{TrackerState, tracker_summary};
+    let summary = tracker_summary(&t.trackers);
+    let tracker_status = match summary.state {
+        TrackerState::Working => "working",
+        TrackerState::Updating => "updating",
+        TrackerState::NotWorking => "not_working",
+        TrackerState::NotContacted => "not_contacted",
+        TrackerState::Disabled if !info.trackers.is_empty() => "not_contacted",
+        TrackerState::Disabled => "disabled",
+    };
     let amount_left = t.selected_bytes.saturating_sub(done_bytes(t));
     let time_active = if t.finished || t.kind == Kind::Air {
         t.seeding_secs
@@ -467,8 +469,8 @@ pub fn torrent_json(
     put("force_start", json!(t.forced));
     put("has_metadata", json!(true));
     put("has_other_announce_error", json!(false));
-    put("has_tracker_error", json!(tracker_status == "not_working"));
-    put("has_tracker_warning", json!(warning));
+    put("has_tracker_error", json!(summary.state == TrackerState::NotWorking));
+    put("has_tracker_warning", json!(summary.state == TrackerState::Working && summary.message.is_some()));
     put("hash", json!(t.info_hash));
     put(
         "inactive_seeding_time_limit",
@@ -529,14 +531,15 @@ pub fn torrent_json(
         })),
     );
     put("state", json!(state));
+    put("stop_reason", json!(stop_reason(t)));
     put("super_seeding", json!(t.super_seeding));
     put("tags", json!(t.tags.join(", ")));
     put("time_active", json!(time_active));
     put("total_size", json!(t.total_bytes));
     put("tracker", json!(tracker));
     put("tracker_status", json!(tracker_status));
-    put("tracker_msg", json!(tracker_msg));
-    put("trackers_working", json!(working));
+    put("tracker_msg", json!(summary.message.unwrap_or_default()));
+    put("trackers_working", json!(summary.working));
     put("trackers_count", json!(info.trackers.len()));
     put("up_limit", json!(kib(t.up_limit_kib)));
     put("uploaded", json!(t.uploaded_bytes));
@@ -558,6 +561,13 @@ pub fn torrent_json(
             SeedState::CheckWaiting => json!("check"),
             _ => Value::Null,
         },
+    );
+    // Issue #32: a download that gets what is missing while its files on the disk are not checked
+    // yet: how much of them is not read, and how far their check is (null while it waits).
+    put("bolttorrent_unchecked", json!(t.rest.map_or(0, |r| r.bytes)));
+    put(
+        "bolttorrent_unchecked_progress",
+        json!(t.rest.and_then(|r| r.fraction)),
     );
     m
 }
@@ -691,7 +701,7 @@ mod tests {
         let pending = TrackerRow {
             host: "a.example".into(),
             seeders: None, leechers: None, last_ok_secs: None, next_announce_secs: None,
-            error: None, contacted: false, warning: None,
+            error: None, contacted: false, updating: false, warning: None,
         };
         let mut failed = pending.clone();
         failed.contacted = true;
@@ -706,6 +716,9 @@ mod tests {
         assert_eq!(all_failed["has_tracker_error"], true);
         assert_eq!(all_failed["has_tracker_warning"], false);
         assert_eq!(all_failed["trackers_working"], 0);
+        t.trackers[1].updating = true;
+        assert_eq!(json(&t, &info)["tracker_status"], "updating");
+        t.trackers[1].updating = false;
         t.trackers[1].error = None;
         t.trackers[1].warning = Some("Low ratio".into());
         let one_ok = json(&t, &info);
@@ -757,6 +770,37 @@ mod tests {
         assert_eq!(state_name(&e), "error");
     }
 
+    /// Issue #39: `stop_reason` says why a torrent stands, a word of its own for each cause;
+    /// qBittorrent's `state` stays what it was (`stoppedUP` for all of these).
+    #[test]
+    fn a_stopped_torrent_says_why_beside_its_state() {
+        let info = StaticInfo::default();
+        let said = |t: &TorrentRow| {
+            let m = torrent_json(t, &info, 0, 0, 0);
+            (m["state"].as_str().unwrap().to_owned(), m["stop_reason"].as_str().unwrap().to_owned())
+        };
+        let stopped = |state, reason| {
+            let mut t = row(state);
+            (t.finished, t.pause_reason) = (true, Some(reason));
+            t
+        };
+        let up = |word: &str| ("stoppedUP".to_owned(), word.to_owned());
+        assert_eq!(said(&stopped(SeedState::Done, PauseReason::Ratio)), up("limit"));
+        assert_eq!(said(&stopped(SeedState::Paused, PauseReason::DiskGuard)), up("low_disk"));
+        assert_eq!(said(&stopped(SeedState::Paused, PauseReason::Session)), up("session"));
+        let mut t = stopped(SeedState::Paused, PauseReason::Manual);
+        assert_eq!(said(&t), up("user"));
+        t.paused_with_all = true;
+        assert_eq!(said(&t), up("pause_all"));
+        t.found_part = Some(Default::default());
+        assert_eq!(said(&t), up("partial_files"));
+        let queued = stopped(SeedState::Queued, PauseReason::Queue);
+        assert_eq!(said(&queued), ("queuedUP".to_owned(), "queue".to_owned()));
+        // Running, or in error with the reason that had held it: `state` says what it is.
+        assert_eq!(said(&row(SeedState::Seeding)).1, "");
+        assert_eq!(said(&stopped(SeedState::Error, PauseReason::Manual)).1, "");
+    }
+
     /// Waiting to be loaded at a start and waiting for a check are both qBittorrent's
     /// `checkingResumeData`; `bolttorrent_waits` tells them apart (issue #12).
     #[test]
@@ -786,6 +830,47 @@ mod tests {
         );
         let loading = torrent_json(&row(SeedState::LoadWaiting), &info, 0, 0, 0);
         assert!(filter_matches("checking", &loading));
+    }
+
+    /// Issue #32: what is missing downloads while the files on the disk wait for their check or
+    /// are read. The state is a download's, and `progress` what is here for sure; with only the
+    /// check left it is a check's, and the progress does not fall back to how far that is.
+    #[test]
+    fn a_download_with_files_not_checked_yet_tells_both() {
+        use bolttorrent_core::RestRow;
+        let info = StaticInfo::default();
+        let mut t = row(SeedState::Downloading);
+        t.selected_bytes = 10_000;
+        t.progress_bytes = 2_000;
+        let told = |t: &TorrentRow| {
+            let m = torrent_json(t, &info, 0, 0, 0);
+            [
+                "state",
+                "progress",
+                "completed",
+                "amount_left",
+                "bolttorrent_unchecked",
+                "bolttorrent_unchecked_progress",
+            ]
+            .map(|k| m[k].clone())
+        };
+        let here = |state: &str, unchecked: u64, far: Value| {
+            [json!(state), json!(0.2), json!(2_000), json!(8_000), json!(unchecked), far]
+        };
+        assert_eq!(told(&t), here("stalledDL", 0, Value::Null));
+        t.rest = Some(RestRow { bytes: 5_000, fraction: None });
+        t.down_speed_bps = 10;
+        assert_eq!(told(&t), here("downloading", 5_000, Value::Null));
+        t.rest = Some(RestRow { bytes: 2_500, fraction: Some(0.5) });
+        assert_eq!(told(&t), here("downloading", 2_500, json!(0.5)));
+        t.state = SeedState::Checking { fraction: 0.5 };
+        assert_eq!(told(&t), here("checkingDL", 2_500, json!(0.5)));
+        t.rest = Some(RestRow { bytes: 5_000, fraction: None });
+        t.state = SeedState::CheckWaiting;
+        assert_eq!(told(&t), here("checkingResumeData", 5_000, Value::Null));
+        t.state = SeedState::Paused;
+        assert_eq!(told(&t), here("stoppedDL", 5_000, Value::Null));
+        assert!(!filter_matches("completed", &torrent_json(&t, &info, 0, 0, 0)));
     }
 
     #[test]

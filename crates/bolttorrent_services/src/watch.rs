@@ -307,10 +307,7 @@ mod tests {
     #[test]
     fn a_watched_folder_adds_with_its_own_options() {
         let mut settings = EngineSettings::default();
-        settings.categories.push(Category {
-            name: "Films".into(),
-            folder: Some("D:\\Films".into()),
-        });
+        settings.categories.push(Category::new("Films", Some("D:\\Films".into())));
         settings.adding.start_paused = true;
         settings.adding.watch.push(WatchFolder {
             folder: "D:\\Watch\\Films".into(),

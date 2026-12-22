@@ -276,8 +276,10 @@ impl Shared {
             .iter()
             .filter(|s| pending.contains(&s.info_hash))
             .map(|s| {
-                let sample = Id20::from_str(&s.info_hash)
-                    .is_ok_and(|id| saved.contains(&format!("{id:?}.bitv")));
+                // `.part`: it downloads at once what it lacks (issue #32).
+                let sample = Id20::from_str(&s.info_hash).is_ok_and(|id| {
+                    ["bitv", "part"].iter().any(|end| saved.contains(&format!("{id:?}.{end}")))
+                });
                 (load_class(s, sample), s.queue_pos, s.info_hash.clone())
             })
             .collect();
@@ -366,7 +368,7 @@ impl Shared {
     }
 
     /// Air's files for the list as it is now: looked up again only when Air's list changed.
-    fn air_files_now(&self) -> Arc<paths::Owned> {
+    pub(super) fn air_files_now(&self) -> Arc<paths::Owned> {
         let print = self.list_print(Kind::Air);
         let known = self.intake_load.lock().air.clone();
         if let Some((was, files)) = known
@@ -403,7 +405,7 @@ impl Shared {
     }
 
     /// A print of what says whose files are where in one network's list: each torrent, its
-    /// folders and its renamed files.
+    /// folders, its renamed files and the endings of its unfinished ones.
     fn list_print(&self, kind: Kind) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut print = std::collections::hash_map::DefaultHasher::new();
@@ -415,6 +417,9 @@ impl Shared {
                 split.files.hash(&mut print);
             }
             seed.renames.hash(&mut print);
+            seed.deleted_files.keys().for_each(|index| index.hash(&mut print));
+            seed.incomplete_suffix.hash(&mut print);
+            seed.suffixes_before.hash(&mut print);
         }
         print.finish()
     }

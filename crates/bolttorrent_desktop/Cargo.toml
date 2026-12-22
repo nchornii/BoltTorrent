@@ -1,6 +1,6 @@
 [package]
 name = "bolttorrent-desktop"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -54,6 +54,8 @@ web-sys = { version = "0.3", features = ["Location", "Navigator", "Window", "con
 [dev-dependencies]
 # Headless windows for UI tests (clicks, keys, the test platform's clipboard).
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
+# The widths of Inter's letters for the layout check (`input_tests/fit.rs`); GPUI brings it already.
+ttf-parser = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = { version = "0.27", default-features = false }

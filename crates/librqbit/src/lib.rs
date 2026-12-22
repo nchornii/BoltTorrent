@@ -59,6 +59,7 @@ mod file_ops;
 /// BoltTorrent: the way of each HTTP client, never reqwest's own look at the environment.
 mod http_proxy;
 mod ip_ranges;
+pub mod journal;
 pub mod limits;
 mod listen;
 mod merge_streams;
@@ -69,8 +70,11 @@ mod peer_sources;
 pub mod peer_rules;
 mod piece_tracker;
 mod read_buf;
+/// BoltTorrent (issue #37): blocks read for peers, kept in a bounded amount of RAM.
+pub mod read_cache;
 /// BoltTorrent (issue #14): a full check that only reads the files.
 pub mod read_only_check;
+mod scrape;
 mod session;
 mod session_persistence;
 pub mod session_stats;
@@ -96,17 +100,24 @@ pub use create_torrent_file::{
 pub use dht;
 pub use http_proxy::{EnvProxy, HttpRoute};
 pub use ip_ranges::IpRanges;
+pub use journal::{
+    Journal, JournalEntry, JournalEvent, JournalLevel, JournalQuery, JournalScope, JournalTopic,
+    JournalWire, PeerEnd,
+};
 pub use tracker_comms::TrackerOptions;
 pub use librqbit_core::Id20;
 pub use librqbit_dualstack_sockets as dualstack;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use mse::EncryptionMode;
-pub use read_only_check::{CheckedPieces, ReadOnlyCheck};
+pub use read_cache::{ReadCache, ReadCacheConfig, ReadCacheStats, ReadMode};
+pub use read_only_check::{CheckedPieces, ReadOnlyCheck, TorrentLayout};
+pub use storage::kept::{KEPT_FOLDER, KeptEnds};
 pub use peer_connection::PeerConnectionOptions;
 pub use peer_rules::PeerRulesConfig;
+pub use scrape::{MAX_SCRAPE, ScrapeReads, SwarmReport};
 pub use session::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSearch, DhtSessionConfig, ListOnlyResponse,
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::{ConnectionKind, ConnectionOptions};
@@ -115,8 +126,8 @@ pub use torrent_state::live::peer::stats::snapshot::{
 };
 pub use torrent_state::{
     CheckFiles, CheckPhase, CheckStats, CheckedFile, FileStream, ManagedTorrent,
-    ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStateLive, TorrentStats,
-    TorrentStatsState, TrackerStatus,
+    ManagedTorrentShared, ManagedTorrentState, RestOfCheck, TorrentMetadata, TorrentStateLive,
+    TorrentStats, TorrentStatsState, TrackerStatus, UploadCheckFailure,
 };
 pub use type_aliases::FileInfos;
 pub use torrent_state::live::peer::{

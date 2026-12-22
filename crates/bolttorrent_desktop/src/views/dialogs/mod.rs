@@ -18,7 +18,9 @@ pub mod logs;
 pub mod logs_peers;
 pub mod quick;
 pub mod remove;
+pub mod replace_trackers;
 pub mod session_stats;
+pub mod settings_file;
 pub mod thumb;
 pub mod use_folder;
 
@@ -173,10 +175,13 @@ impl DialogFocus {
             window.defer(cx, move |window, cx| window.focus(&h, cx));
         } else if let Some(back) = self.restore.take() {
             // Unless another dialog opened in the same frame took the focus (the add dialog
-            // handing several links to «Add links»): the focus stays where it went.
+            // handing several links to «Add links»): the focus stays where it went. With less
+            // motion the card is gone at once and the window itself has taken the focus from it
+            // (`AppView`): it goes back from there too, or the arrows would not reach the list.
             let was = window.focused(cx);
             window.defer(cx, move |window, cx| {
-                if window.focused(cx) == was {
+                let now = window.focused(cx);
+                if now == was || now.is_some_and(|f| f.contains(&back, window)) {
                     window.focus(&back, cx);
                 }
             });
@@ -484,7 +489,7 @@ fn dialog_with<V: 'static>(
     let id = f.id;
     let At { v, leaving } = f.at;
     let (c1, c2, c3, c4) = (close.clone(), close.clone(), close.clone(), close);
-    let caps = crate::chrome::CAPTIONS;
+    let caps = crate::chrome::captions();
     let max_h = (window.viewport_size().height - px(dialog_top() + DIALOG_EDGE)).max(px(200.));
     let body_scrolls = f.body_scrolls;
     // The scroll of a body the dialog scrolls itself: kept while the dialog is drawn, so its
@@ -528,16 +533,10 @@ fn dialog_with<V: 'static>(
                     this.child(
                         div()
                             .mt(px(2.))
-                            // `.fx-dlg .dlg-sub` (RSS and search, 1060 px wide): the whole
-                            // width, wrapped; the others keep one line as wide as the header
-                            // allows, cut with an ellipsis only when that is not enough.
-                            .map(|this| {
-                                if f.width >= 1000. {
-                                    this
-                                } else {
-                                    this.truncate()
-                                }
-                            })
+                            // `.fx-dlg .dlg-sub` (RSS and search, 1060 px wide): wrapped, however
+                            // long; the others take one line, two with big text, and only a
+                            // torrent's name longer than that is cut with an ellipsis.
+                            .when(f.width < 1000., |this| this.line_clamp(2).text_ellipsis())
                             .text_size(theme::fs(13.))
                             .line_height(theme::fs(18.))
                             .text_color(p.text_2)

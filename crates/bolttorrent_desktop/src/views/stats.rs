@@ -19,12 +19,12 @@ mod ui;
 use crate::theme::KeyStop as _;
 use std::{cell::Cell, rc::Rc};
 
-use chrono::{Datelike as _, Days, Local, NaiveDate, Timelike as _};
+use chrono::{Datelike as _, Days, NaiveDate, Timelike as _};
 use gpui_kit::{
     AsyncApp, Bounds, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
 use bolttorrent_core::DailyArchive;
 
@@ -107,7 +107,14 @@ struct Figure {
     foot: Foot,
 }
 
-fn figure_tile(f: Figure, skin: &Skin, window: &mut Window, cx: &mut Context<StatsView>) -> Div {
+/// `pairs`: the row has no room for four of them, and three and one would look like a mistake.
+fn figure_tile(
+    f: Figure,
+    pairs: bool,
+    skin: &Skin,
+    window: &mut Window,
+    cx: &mut Context<StatsView>,
+) -> Div {
     let p = &skin.p;
     let blank = f.value.0 == "—";
     let digits = figure(
@@ -118,7 +125,8 @@ fn figure_tile(f: Figure, skin: &Skin, window: &mut Window, cx: &mut Context<Sta
         window,
         cx,
     );
-    // In a narrow tile the words take a second line; what does not fit in two is in a tooltip.
+    // In a narrow tile the words take a second line, and with big text a third; what does not
+    // fit in them is in a tooltip.
     let (whole, words) = match &f.foot {
         Foot::Change(what, than, good) => {
             let color = if *good { skin.accent } else { p.text };
@@ -135,7 +143,7 @@ fn figure_tile(f: Figure, skin: &Skin, window: &mut Window, cx: &mut Context<Sta
     skin.panel()
         .debug_selector(|| f.id.to_owned())
         .flex_1()
-        .flex_basis(px(150.))
+        .map(|d| if pairs { d.flex_basis(relative(0.4)) } else { d.flex_basis(px(150.)) })
         .min_w(px(150.))
         .min_h(px(if skin.classic { 108. } else { 132. }))
         .child(skin.head(f.title, None, None))
@@ -148,7 +156,8 @@ fn figure_tile(f: Figure, skin: &Skin, window: &mut Window, cx: &mut Context<Sta
                     .pt(px(2.))
                     .min_w_0()
                     .overflow_hidden()
-                    .line_clamp(2)
+                    .line_clamp(3)
+                    .text_ellipsis()
                     .text_size(theme::fs(11.))
                     .line_height(theme::fs(14.5))
                     .tooltip(crate::views::dialogs::tip(whole))
@@ -277,7 +286,7 @@ impl StatsView {
             Flow::Up => "daily-sent",
             Flow::Down => "daily-received",
         };
-        let name = format!("bolttorrent-{what}-{}.csv", Local::now().format("%Y-%m-%d"));
+        let name = format!("bolttorrent-{what}-{}.csv", crate::clock::local().format("%Y-%m-%d"));
         let rx = crate::pick::own_place(&downloads_dir(), &name, cx);
         let model = self.model.clone();
         cx.spawn(async move |_, cx: &mut AsyncApp| {
@@ -711,6 +720,11 @@ fn row() -> Div {
     div().flex().flex_wrap().gap(px(10.)).flex_shrink_0()
 }
 
+/// `px` of the design in the user's text size: bigger text wraps a row of panels sooner.
+fn wrap_at(px: f32) -> Pixels {
+    ui::em(12.5, px / 12.5)
+}
+
 /// A panel's share of a row: it grows from `basis` and wraps below it.
 fn cell(basis: f32, grow: f32, child: Div) -> Div {
     div()
@@ -718,8 +732,8 @@ fn cell(basis: f32, grow: f32, child: Div) -> Div {
         .flex_col()
         .flex_grow(grow)
         .flex_shrink(1.)
-        .flex_basis(px(basis))
-        .min_w(px(basis.min(320.)))
+        .flex_basis(wrap_at(basis))
+        .min_w(wrap_at(basis.min(320.)))
         .child(child.flex_1())
 }
 
@@ -728,7 +742,7 @@ impl Render for StatsView {
         let _prof = crate::prof::probe("stats");
         let p = theme::colors(cx);
         let skin = Skin::new(&p, self.model.read(cx).air_on());
-        let now = Local::now();
+        let now = crate::clock::local();
         let today = now.date_naive();
         let clock = f64::from(now.num_seconds_from_midnight()) / 3600.;
         self.guard_focus(window, cx);
@@ -797,10 +811,18 @@ impl Render for StatsView {
             flow,
             moved,
         };
+        // The page's width: Classic's sidebar takes its part of the window.
+        let side = if skin.classic && self.docked {
+            super::classic::ClassicView::side_w(&self.model.read(cx).prefs.layout.classic)
+        } else {
+            0.
+        };
+        let room = window.viewport_size().width - px(side);
+        let pairs = room - px(24.) < wrap_at(150.) * 4. + px(30.);
         let figures = row().children(
             self.figures(&facts, &skin)
                 .into_iter()
-                .map(|f| figure_tile(f, &skin, window, cx)),
+                .map(|f| figure_tile(f, pairs, &skin, window, cx)),
         );
 
         // ---- the chart ----
@@ -877,15 +899,13 @@ impl Render for StatsView {
             dates = format!("{dates}, {}", L("no history before", "раньше данных нет"));
         }
         let toolbar = self.toolbar((period, flow), dates, moved, &skin, window, cx);
-        // Classic's sidebar takes its part of the window.
-        let side = if skin.classic { 220. } else { 0. };
-        let wide = window.viewport_size().width >= px(1160. + side);
+        let wide = room >= wrap_at(1160.);
         let badges = div()
             .flex()
             .flex_grow(1.)
             .flex_shrink(1.)
-            .flex_basis(px(if skin.classic { 430. } else { 380. }))
-            .min_w(px(360.))
+            .flex_basis(wrap_at(if skin.classic { 430. } else { 380. }))
+            .min_w(wrap_at(360.))
             .child(badge::tile(&achievements, &self.model, self.docked, skin.panel(), wide, &p));
 
         let page = div()
@@ -1066,6 +1086,7 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
         });
     div()
         .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
         .items_center()
@@ -1085,6 +1106,7 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
         )
         .child(
             div()
+                .w_full()
                 .max_w(px(620.))
                 .text_size(theme::fs(12.))
                 .line_height(theme::fs(18.))

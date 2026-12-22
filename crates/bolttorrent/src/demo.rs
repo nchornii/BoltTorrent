@@ -23,6 +23,7 @@ fn tracker(host: &str, seeders: u32, leechers: u32, ok: u64) -> TrackerRow {
         next_announce_secs: Some(INTERVAL - ok),
         error: None,
         contacted: true,
+        updating: false,
         warning: None,
     }
 }
@@ -109,6 +110,7 @@ pub fn snapshot(kind: &str) -> Snapshot {
         next_announce_secs: None,
         error: None,
         contacted: false,
+        updating: false,
         warning: None,
     }];
 
@@ -129,6 +131,7 @@ pub fn snapshot(kind: &str) -> Snapshot {
         next_announce_secs: None,
         error: Some("tracker returned failure. Failure reason: Torrent not registered".to_owned()),
         contacted: true,
+        updating: false,
         warning: None,
     }];
 

@@ -23,8 +23,8 @@ use gpui_kit::{
 use crate::{
     api::{AfterDone, Kind, SpeedMode, Torrent},
     app::{
-        AddTorrent, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRss, OpenSearch,
-        OpenSettings, ShowAir, ShowIntake, ShowStats, ToggleMini, ToggleQuiet,
+        AddTorrent, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRemote,
+        OpenRss, OpenSearch, OpenSettings, ShowAir, ShowIntake, ShowStats, ToggleMini, ToggleQuiet,
     },
     brand,
     i18n::L,
@@ -38,7 +38,7 @@ use crate::{
             CopyName, EditTorrents, ForceStart, LockWindow, OpenFolder, OpenQueueSettings,
             OpenSpeedSettings, PauseAll, PlayTorrent, QueueBottom, QueueTop, Reannounce, Recheck,
             ResumeAll, SaveTorrentFile, LookForUpdates, SetLocation, ShowEvents, ShowHealth, SuperSeed, ToggleSession,
-            OpenSearchPlugins, UseFolder,
+            OpenSearchPlugins, ReplaceTrackerAddress, UseFolder,
         },
         menu::{can_force, can_order, can_super_seed, force_label, playable, super_seed_label},
     },
@@ -57,7 +57,7 @@ use super::{
 /// Windows' minimize, maximize and close, through GPUI's window control areas (snap layouts
 /// included), as Tablo's title bar draws them. A Mac draws its own (`crate::chrome`).
 pub fn caption_buttons(p: &Palette, maximized: bool) -> Div {
-    if crate::chrome::CAPTIONS == 0. {
+    if crate::chrome::captions() == 0. {
         return div();
     }
     let cap = |id: &'static str, g: char, area: WindowControlArea, close: bool| {
@@ -287,12 +287,18 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 "puzzle",
                 OpenSearchPlugins,
             ),
+            item(
+                L("Remote qBittorrent…", "Удалённый qBittorrent…"),
+                "satellite-dish",
+                OpenRemote,
+            ),
             Line::Sep,
             item(L("Quit", "Выход"), "power", Quit),
             ];
-            // A page is closed as any other: the server goes on without it.
+            // A page is closed as any other: the server goes on without it. It shows no other
+            // server either: the last three go.
             if cfg!(target_family = "wasm") {
-                v.truncate(v.len() - 2);
+                v.truncate(v.len() - 3);
             }
             v
         }
@@ -394,6 +400,12 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 L("Add peers…", "Добавить пиров…"),
                 "user-plus",
                 AddPeersTo,
+                any,
+            ),
+            item_if(
+                crate::views::dialogs::replace_trackers::label(),
+                "replace",
+                ReplaceTrackerAddress,
                 any,
             ),
             Line::Sep,
@@ -978,6 +990,7 @@ mod tests {
             UseFolder.name(),
             SuperSeed.name(),
             AddPeersTo.name(),
+            ReplaceTrackerAddress.name(),
             OpenFolder.name(),
             PlayTorrent.name(),
             CopyName.name(),
@@ -997,6 +1010,7 @@ mod tests {
             OpenRss.name(),
             OpenSearch.name(),
             OpenSearchPlugins.name(),
+            OpenRemote.name(),
             ShowEvents.name(),
             ShowHealth.name(),
             OpenLog.name(),

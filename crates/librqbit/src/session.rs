@@ -118,11 +118,11 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
-    tracker_net: Arc<dyn tracker_comms::TrackerNet>,
+    pub(crate) tracker_net: Arc<dyn tracker_comms::TrackerNet>,
     #[cfg(any(windows, target_os = "macos"))]
     bound_net: Option<Arc<crate::bound_net::BoundTrackerNet>>,
-    udp_tracker_client: UdpTrackerClient,
-    disable_trackers: bool,
+    pub(crate) udp_tracker_client: UdpTrackerClient,
+    pub(crate) disable_trackers: bool,
     /// Seed-only mode: a torrent whose files are not complete never goes live.
     pub(crate) seed_only: bool,
     /// Every socket is bound to a network device: no HTTP that the binding does not cover.
@@ -174,10 +174,61 @@ pub struct Session {
     /// When each banned address was last written to the log, so a peer that keeps knocking
     /// is logged once an hour.
     ban_log: parking_lot::Mutex<HashMap<IpAddr, std::time::Instant>>,
+    /// The same for the journal, where each torrent tells it.
+    ban_journal: parking_lot::Mutex<HashMap<(Option<Id20>, IpAddr), std::time::Instant>>,
     /// BoltTorrent: rate-limit exemptions, upload slots and request caps, changed at run time.
     pub(crate) peer_rules: Arc<crate::peer_rules::PeerRules>,
     /// BoltTorrent: the SAM session, when I2P is on.
     pub(crate) i2p: Option<Arc<crate::i2p::I2pRuntime>>,
+    /// BoltTorrent (issue #37): blocks read for peers (`read_cache`).
+    pub(crate) read_cache: Arc<crate::read_cache::ReadCache>,
+    /// BoltTorrent (issue #37): what happened to the torrents and their peers.
+    pub(crate) journal: Arc<crate::journal::Journal>,
+}
+
+/// Whether `key` was not in `log` for an hour; it is there from `now` on then.
+fn first_in_an_hour<K: std::hash::Hash + Eq>(
+    log: &mut HashMap<K, std::time::Instant>,
+    key: K,
+    now: std::time::Instant,
+) -> bool {
+    let fresh = |at: &std::time::Instant| now.duration_since(*at) < Duration::from_secs(3600);
+    if log.get(&key).is_some_and(fresh) {
+        return false;
+    }
+    if log.len() > 4096 {
+        log.retain(|_, at| fresh(at));
+    }
+    log.insert(key, now);
+    true
+}
+
+/// What `Session::search_dht_now` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DhtSearch {
+    pub result: dht::SearchNow,
+    /// Of a search that started: the journal's entry about it. The entry with what it found comes
+    /// after this one.
+    pub line: Option<u64>,
+}
+
+/// What the searches of a hybrid torrent's two hashes did, told as one: started if either
+/// started.
+fn join_searches(a: dht::SearchNow, b: dht::SearchNow) -> dht::SearchNow {
+    use dht::SearchNow::*;
+    let rank = |s: &dht::SearchNow| match s {
+        Started { .. } => 5,
+        Running => 4,
+        TooSoon { .. } => 3,
+        TooMany => 2,
+        NoNodes => 1,
+        NotSearching => 0,
+    };
+    match (a, b) {
+        (Started { lookups: x }, Started { lookups: y }) => Started { lookups: x + y },
+        (a, b) if rank(&a) >= rank(&b) => a,
+        (_, b) => b,
+    }
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -299,6 +350,27 @@ pub struct AddTorrentOptions {
     /// Used once; a bitfield of the wrong length is still checked.
     #[serde(default)]
     pub trust_fastresume: bool,
+    /// BoltTorrent (issue #32): the files (by index) the caller found a moment ago on the disk
+    /// under none of their names. When they are every file with bytes of its own, the first
+    /// check does not wait for a check slot: it looks at the files again itself (the storage's
+    /// `length_on_disk`), and if they are still not there it takes every piece as missing
+    /// without reading; if one turned up, it waits for a slot and reads as ever.
+    #[serde(default)]
+    pub absent_files: Option<Vec<usize>>,
+    /// BoltTorrent (issue #21): take the saved bitfield without reading the files first, and
+    /// hash each claimed piece the first time anything of it is to be uploaded (to a peer or a
+    /// local stream); a piece that fails is never sent, loses its `have` bit and is reported
+    /// (`ManagedTorrent::take_upload_check_failures`). Only a bitfield of the right length,
+    /// without bits past the last piece, whose claimed files all have their exact length on disk
+    /// is taken so; another one gets a full check (a sample could miss the pieces of a file cut
+    /// short). Used once, like `trust_fastresume`.
+    #[serde(default)]
+    pub verify_on_upload: bool,
+    /// BoltTorrent (issue #29): the saved bitfield was made by hand (marked complete without a
+    /// check): when it cannot be taken under `verify_on_upload`, it is thrown away and every
+    /// piece is checked, never just a sample of it.
+    #[serde(default)]
+    pub saved_bitfield_unchecked: bool,
     /// How the names of a .torrent file are read: the rules a torrent was first added with, so
     /// that its files are found under the names they were given. Ignored for a magnet link,
     /// whose files are new.
@@ -595,6 +667,13 @@ pub struct SessionOptions {
     /// HTTP client. None, the default: it never goes through them. Not taken with a
     /// `connect.proxy_url`, which is the way then, nor by a session bound to a device.
     pub env_proxy: Option<crate::EnvProxy>,
+    /// BoltTorrent (issue #37): the cache of blocks read for peers. Give two sessions the same
+    /// one to keep them under one budget. None: a cache of the session's own, off until
+    /// `ReadCache::configure` turns it on.
+    pub read_cache: Option<Arc<crate::read_cache::ReadCache>>,
+    /// BoltTorrent: the journal of torrents and peers. Given by the caller, it outlives the
+    /// session (a restart keeps what was written); None: the session keeps its own.
+    pub journal: Option<Arc<crate::journal::Journal>>,
 }
 
 impl Default for SessionOptions {
@@ -635,6 +714,8 @@ impl Default for SessionOptions {
             peer_rules: Default::default(),
             i2p: None,
             env_proxy: None,
+            read_cache: None,
+            journal: None,
         }
     }
 }
@@ -1118,8 +1199,11 @@ impl Session {
                 tracker_options: opts.tracker_options,
                 banned_ranges: ArcSwap::from_pointee(IpRanges::default()),
                 ban_log: Default::default(),
+                ban_journal: Default::default(),
                 peer_rules: Arc::new(crate::peer_rules::PeerRules::new(opts.peer_rules)),
                 i2p,
+                read_cache: opts.read_cache.unwrap_or_default(),
+                journal: opts.journal.unwrap_or_default(),
             });
 
             if let Some(rt) = session.i2p.clone() {
@@ -1145,6 +1229,21 @@ impl Session {
                 let weak = Arc::downgrade(&session);
                 crate::choker::run(weak, session.peer_rules.clone())
             });
+
+            session.spawn(
+                debug_span!(parent: session.rs(), "read_cache"),
+                "read_cache",
+                {
+                    let cache = session.read_cache.clone();
+                    async move {
+                        // Issue #37: the memory of peers that left does not stay taken.
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            cache.drop_old();
+                        }
+                    }
+                },
+            );
 
             if let Some(mut listen) = listen_result {
                 if let Some(tcp) = listen.tcp_socket.take() {
@@ -1257,7 +1356,7 @@ impl Session {
 
         let incoming_ip = addr.ip();
         if self.is_blocked(incoming_ip) {
-            self.log_ban(incoming_ip, "incoming connection refused");
+            self.log_ban(incoming_ip, true, None);
             self.stats
                 .counters
                 .blocked_incoming
@@ -1439,6 +1538,74 @@ impl Session {
 
     pub fn get_dht(&self) -> Option<&Dht> {
         self.dht.as_ref()
+    }
+
+    /// BoltTorrent (issue #37): the journal of this session's torrents and peers.
+    pub fn journal(&self) -> &Arc<crate::journal::Journal> {
+        &self.journal
+    }
+
+    /// BoltTorrent (issue #37): asks the DHT for the peers of a running public torrent now, in
+    /// the lookups it already runs (for a hybrid torrent its v2 hash too), without announcing to
+    /// any tracker and without waking another torrent. What it found goes into the journal
+    /// (`JournalEvent::DhtSearchEnded`). Refused for a private torrent, a magnet whose metadata
+    /// is not known yet, an I2P-only torrent, a session without DHT and a torrent that is not
+    /// running: none of them has a lookup to wake.
+    pub fn search_dht_now(&self, t: &ManagedTorrent) -> anyhow::Result<DhtSearch> {
+        let private = t
+            .with_metadata(|m| m.info.info().private)
+            .map_err(|_| anyhow::anyhow!("The torrent's metadata is not known yet"))?;
+        anyhow::ensure!(
+            !private,
+            "A private torrent never asks the DHT: its trackers alone give its peers"
+        );
+        let dht = self.dht.as_ref().context("The DHT is off")?;
+        let live = t
+            .live()
+            .context("The torrent is not running. Start it, then search again")?;
+        anyhow::ensure!(
+            self.peer_net_for(t.shared().trackers.read().iter()).ip(),
+            "This torrent goes through I2P only: it never asks the DHT"
+        );
+        // Before the first answer: those found later and not here are new.
+        let known = live.known_peers();
+        let (mut result, found) = dht.search_now(t.info_hash());
+        let mut searches = Vec::from_iter(found);
+        if let Some(alt) = t.alt_info_hash() {
+            let (other, found) = dht.search_now(alt);
+            result = join_searches(result, other);
+            searches.extend(found);
+        }
+        let mut line = None;
+        if !searches.is_empty() {
+            let scope = crate::JournalScope::Torrent(t.info_hash());
+            let journal = self.journal.clone();
+            line = Some(journal.push(scope, None, crate::JournalEvent::DhtSearchStarted));
+            self.spawn(
+                debug_span!(parent: self.rs(), "dht_search_by_hand"),
+                "dht_search_by_hand",
+                async move {
+                    let mut found = HashSet::new();
+                    for mut search in searches {
+                        while let Some(peer) = search.next().await {
+                            found.insert(peer);
+                        }
+                    }
+                    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                    let new = found.difference(&known).count();
+                    journal.push(
+                        scope,
+                        None,
+                        crate::JournalEvent::DhtSearchEnded {
+                            found: count(found.len()),
+                            new: count(new),
+                        },
+                    );
+                    Ok(())
+                },
+            );
+        }
+        Ok(DhtSearch { result, line })
     }
 
     fn merge_peer_opts(&self, other: Option<PeerConnectionOptions>) -> PeerConnectionOptions {
@@ -1986,6 +2153,8 @@ impl Session {
                 client_name_and_version: self.client_name_and_version.clone(),
                 http_seeds: parking_lot::RwLock::new(http_seeds),
                 tracker_tiers: RwLock::new(tracker_tiers),
+                journal: self.journal.clone(),
+                upload_gate: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1998,6 +2167,15 @@ impl Session {
             ));
             if opts.trust_fastresume {
                 initializing.trust_fastresume();
+            }
+            if let Some(absent) = &opts.absent_files {
+                initializing.expect_absent(absent);
+            }
+            if opts.verify_on_upload {
+                initializing.verify_on_upload();
+            }
+            if opts.saved_bitfield_unchecked {
+                initializing.saved_bitfield_unchecked();
             }
             let handle = Arc::new(ManagedTorrent {
                 locked: RwLock::new(ManagedTorrentLocked {
@@ -2215,9 +2393,26 @@ impl Session {
             }
         });
         let public = discovery == PeerDiscovery::Public && net.ip();
+        // BoltTorrent (issue #37): what each round of the DHT search found, in the journal.
+        let told: dht::RoundTold = {
+            let journal = self.journal.clone();
+            Arc::new(move |found| {
+                journal.push(
+                    crate::JournalScope::Torrent(info_hash),
+                    None,
+                    crate::JournalEvent::DhtAsked {
+                        found: u32::try_from(found).unwrap_or(u32::MAX),
+                    },
+                );
+            })
+        };
         let dht_rx = if public {
             self.dht.as_ref().map(|dht| {
-                dht.get_peers(info_hash, if announce { self.announce_port } else { None })
+                dht.get_peers_told(
+                    info_hash,
+                    if announce { self.announce_port } else { None },
+                    told.clone(),
+                )
             })
         } else {
             None
@@ -2227,7 +2422,11 @@ impl Session {
         let dht_rx = match (public, alt_info_hash, self.dht.as_ref()) {
             (true, Some(alt), Some(dht)) => merge_two_optional_streams(
                 dht_rx,
-                Some(dht.get_peers(alt, if announce { self.announce_port } else { None })),
+                Some(dht.get_peers_told(
+                    alt,
+                    if announce { self.announce_port } else { None },
+                    told,
+                )),
             ),
             _ => dht_rx.map(|s| s.boxed()),
         };
@@ -2440,28 +2639,30 @@ impl Session {
         self.disconnect_blocked_peers();
     }
 
-    /// Writes a refused banned peer to the log (qBittorrent 5.3 logs every ban alert), each
-    /// address at most once an hour. Peers refused by the blocklist are not logged: a big list
-    /// would fill the log.
-    pub(crate) fn log_ban(&self, ip: IpAddr, what: &str) {
+    /// Writes a refused banned peer to the log (qBittorrent 5.3 logs every ban alert) and to the
+    /// torrent's journal, each address at most once an hour in either. Peers refused by the
+    /// blocklist are not logged: a big list would fill the log. `incoming`: it came to us, for a
+    /// torrent not known yet.
+    pub(crate) fn log_ban(&self, ip: IpAddr, incoming: bool, info_hash: Option<Id20>) {
         if !self.is_banned(ip) {
             return;
         }
         let now = std::time::Instant::now();
-        {
-            let mut log = self.ban_log.lock();
-            if log
-                .get(&ip)
-                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(3600))
-            {
-                return;
-            }
-            if log.len() > 4096 {
-                log.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
-            }
-            log.insert(ip, now);
+        if first_in_an_hour(&mut self.ban_journal.lock(), (info_hash, ip), now) {
+            self.journal.push(
+                info_hash.map_or(crate::JournalScope::Nobody, crate::JournalScope::Torrent),
+                Some(SocketAddr::new(ip, 0)),
+                crate::JournalEvent::PeerBanned { incoming },
+            );
         }
-        info!("Banned peer {ip}: {what}");
+        if first_in_an_hour(&mut self.ban_log.lock(), ip, now) {
+            let what = if incoming {
+                "incoming connection refused"
+            } else {
+                "not connecting to it"
+            };
+            info!("Banned peer {ip}: {what}");
+        }
     }
 
     /// Ranges in the blocklist.
@@ -2498,6 +2699,11 @@ impl Session {
                 live.disconnect_peers_where(|ip| self.is_blocked(ip));
             }
         }
+    }
+
+    /// BoltTorrent (issue #37): the cache of blocks read for peers, with its counters.
+    pub fn read_cache(&self) -> &Arc<crate::read_cache::ReadCache> {
+        &self.read_cache
     }
 
     /// BoltTorrent: changes the peer connection rules at once (no restart).
@@ -2545,6 +2751,16 @@ impl Session {
             )
             .await?;
         Ok(())
+    }
+
+    /// BoltTorrent (issue #29): the saved piece data of a torrent as it is on disk now, None when
+    /// there is none. For putting it back when a change of it fails.
+    pub async fn load_fastresume(&self, hash: Id20) -> anyhow::Result<Option<Box<[u8]>>> {
+        Ok(self
+            .bitv_factory
+            .load(TorrentIdOrHash::Hash(hash))
+            .await?
+            .map(|bits| bits.as_bytes().to_vec().into_boxed_slice()))
     }
 
     /// Saves "every piece verified" as a torrent's piece data before it is added (BoltTorrent's
@@ -2879,6 +3095,29 @@ impl PeerRxTorrentInfo {
 }
 
 impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
+    fn tracker_request(&self, tracker: &url::Url) -> Option<Arc<()>> {
+        // BoltTorrent (issue #36): the window's "Updating…". get() just established which
+        // torrent owns this announce; a magnet without its metadata has none to tell.
+        let shared = self.torrent.lock().clone()?;
+        let token = Arc::new(());
+        let mut map = shared.tracker_status.lock();
+        let state = map
+            .entry(tracker.to_string())
+            .or_insert_with(|| crate::torrent_state::TrackerStatus {
+                url: tracker.to_string(),
+                ..Default::default()
+            });
+        state.request = Arc::downgrade(&token);
+        drop(map);
+        shared.journal(
+            None,
+            crate::JournalEvent::TrackerAsked {
+                host: crate::torrent_state::tracker_host(tracker),
+            },
+        );
+        Some(token)
+    }
+
     fn on_tracker_event(&self, tracker: &url::Url, event: tracker_comms::TrackerEvent) {
         if let Some(mt) = self.find() {
             mt.shared.record_tracker_event(tracker, event);

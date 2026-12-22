@@ -16,8 +16,8 @@ use web_time::Instant;
 
 use gpui_kit::{
     AnyElement, Context, Div, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -68,10 +68,19 @@ fn resort_due(
 
 /// The width of a file's priority select.
 fn prio_width() -> f32 {
-    match lang() {
-        Lang::En => 70.,
-        Lang::Ru => 86.,
-    }
+    scale()
+        * match lang() {
+            Lang::En => 70.,
+            Lang::Ru => 86.,
+        }
+}
+
+/// Classic's columns of how far a file is, and of its size and what is left of it.
+fn done_w() -> f32 {
+    70. * scale()
+}
+fn size_w() -> f32 {
+    64. * scale()
 }
 
 /// The width of what [`DetailsView::file_actions`] puts at the end of Tablo's line: the
@@ -88,7 +97,7 @@ fn actions_width(prio: bool, media: bool, play_slot: bool) -> f32 {
 /// The width of the actions' place at the end of a Classic line ([`TreeCtx::act_w`]).
 fn act_width(editable: bool, media: bool) -> f32 {
     match (editable, media) {
-        (true, _) => 128.,
+        (true, _) => 42. + 86. * scale(),
         (false, true) => 26.,
         (false, false) => 0.,
     }
@@ -268,15 +277,6 @@ impl Line<'_> {
     }
 }
 
-/// The folder's path in the torrent: its id counts the folders down to it.
-fn folder_path(node: &Node) -> Option<Vec<String>> {
-    let depth = node.id.matches('.').count();
-    node.first()
-        .and_then(|f| f.path.get(..depth))
-        .filter(|p| p.last() == Some(&node.name))
-        .map(<[String]>::to_vec)
-}
-
 /// The files whose path holds every word of the filter (any case, in any order).
 pub fn matching(rows: &[FileRow], q: &str) -> Vec<u32> {
     let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
@@ -438,6 +438,7 @@ impl DetailsView {
         // The lines keep their places while they are pointed at, chosen from or renamed.
         let hold = self.files_pointed
             || matches!(self.popup, Some(Popup::Priority(_)))
+            || self.extra.file_menu.is_some()
             || self.renaming.is_some();
         self.group_files(&q, order, hold);
         let (Some(rows), Some(sel), Some(file_tree)) = (&self.files, &self.sel, &self.file_tree)
@@ -485,13 +486,13 @@ impl DetailsView {
                     .child(if editable && compact {
                         // The controls of a line come on hover: the hint says where they are.
                         L(
-                            "Untick what you don't need. Point at a file for its priority, ▶ and renaming.",
-                            "Снимите галочки с ненужного. Приоритет, ▶ и переименование — при наведении на файл.",
+                            "Untick what you don't need. Point at a file for its priority, ▶ and renaming, right-click to delete it from the disk.",
+                            "Снимите галочки с ненужного. Приоритет, ▶ и переименование — при наведении на файл, удаление с диска — по правой кнопке.",
                         )
                     } else if editable {
                         L(
-                            "Untick what you don't need — those files won't download. High priority files come first. ▶ plays a file while it downloads. The pencil renames a file or a folder on disk.",
-                            "Снимите галочки с ненужного — эти файлы не будут скачиваться. Файлы с высоким приоритетом качаются первыми. ▶ — смотреть, пока качается. Карандаш переименовывает файл или папку на диске.",
+                            "Untick what you don't need — those files won't download. High priority files come first. ▶ plays a file while it downloads. The pencil renames a file or a folder on disk. Right-click a file to delete it from the disk.",
+                            "Снимите галочки с ненужного — эти файлы не будут скачиваться. Файлы с высоким приоритетом качаются первыми. ▶ — смотреть, пока качается. Карандаш переименовывает файл или папку на диске. Удалить файл с диска — по правой кнопке.",
                         )
                     } else {
                         L(
@@ -580,7 +581,7 @@ impl DetailsView {
             // the focus and what was typed.
             let renamed = self.renaming.as_ref().and_then(|r| {
                 lines.iter().position(|l| match l {
-                    Line::Dir(d, _) => r.is_of(&folder_path(d).unwrap_or_default()),
+                    Line::Dir(d, _) => r.is_of(&d.path().unwrap_or_default()),
                     Line::File(f, _) => r.is_of(&f.path),
                     Line::Found(f) => r.is_of(&f.path),
                 })
@@ -633,6 +634,7 @@ impl DetailsView {
             .children(tools)
             .children(columns)
             .child(tree)
+            .children(self.file_menu_layer(t, window, p, cx))
             .into_any_element()
     }
 
@@ -657,7 +659,7 @@ impl DetailsView {
         // (key, width (None: what is left), right-aligned), as `file_row` lays its cells out.
         let mut cols: Vec<(Option<FileKey>, Option<f32>, bool)> = vec![
             (Some(FileKey::Name), None, false),
-            (Some(FileKey::Progress), Some(70.), false),
+            (Some(FileKey::Progress), Some(done_w()), false),
         ];
         if act_w > 0. {
             // Air's place for ▶ has no name: its files have no priority.
@@ -665,9 +667,9 @@ impl DetailsView {
         }
         // «Priority» over the select, which stands at the end of its place, before ▶'s.
         let prio_at = act_w - prio_width() - if media { 32. } else { 0. };
-        cols.push((Some(FileKey::Size), Some(64.), true));
+        cols.push((Some(FileKey::Size), Some(size_w()), true));
         if editable {
-            cols.push((Some(FileKey::Left), Some(64.), true));
+            cols.push((Some(FileKey::Left), Some(size_w()), true));
         }
         let mut head = div()
             .flex_shrink_0()
@@ -986,7 +988,8 @@ impl DetailsView {
             L("Apply", "Применить"),
             empty,
             p,
-        );
+        )
+        .debug_selector(|| "dt-apply".into());
         if !empty {
             apply = apply.on_click(cx.listener(move |this, _, _, cx| {
                 let (hash, h) = (h.clone(), h.clone());
@@ -1015,45 +1018,64 @@ impl DetailsView {
                 .detach();
             }));
         }
+        let discard = button(
+            "dt-discard",
+            Variant::Ghost,
+            false,
+            None,
+            L("Discard", "Отменить"),
+            false,
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.dirty = false;
+            this.sel = this
+                .files
+                .as_ref()
+                .map(|r| r.iter().filter(|f| f.included).map(|f| f.index).collect());
+            this.files_changed(true);
+            this.reload_files(cx);
+            cx.notify();
+        }));
+        let selected = l2(format!("{n} selected, {s}"), format!("Выбрано {n}, {s}"));
+        let buttons = div().flex().gap(px(8.)).child(discard).child(apply);
         Some(
             div()
                 .flex()
-                .items_center()
-                .gap(px(8.))
+                .flex_wrap()
+                .gap_x(px(24.))
+                .gap_y(px(10.))
                 .py(px(12.))
                 .px(px(16.))
                 .bg(p.surface)
                 .border_t_1()
                 .border_color(p.line)
                 .text_size(crate::theme::fs(13.))
-                .child(div().flex_1().text_color(p.text_2).child(l2(
-                    format!("{n} selected, {s}"),
-                    format!("Выбрано {n}, {s}"),
-                )))
-                .child(
-                    button(
-                        "dt-discard",
-                        Variant::Ghost,
-                        false,
-                        None,
-                        L("Discard", "Отменить"),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dirty = false;
-                        this.sel = this
-                            .files
-                            .as_ref()
-                            .map(|r| r.iter().filter(|f| f.included).map(|f| f.index).collect());
-                        this.files_changed(true);
-                        this.reload_files(cx);
-                        cx.notify();
-                    })),
-                )
-                .child(apply)
+                .children(self.unticked_part(p, cx))
+                .child(self.apply_part(selected, buttons, p))
                 .into_any_element(),
         )
+    }
+
+    /// Words and their buttons in the bar with Apply. Two such parts stand side by side, or one
+    /// under the other where there is no room; in a narrow panel the buttons go under the words.
+    pub(super) fn apply_part(&self, words: String, buttons: Div, p: &Palette) -> Div {
+        let w = self.room.map_or(300., |r| (r - 32.).min(300.));
+        div()
+            .flex_1()
+            .min_w(px(w))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w(px(110. * scale())).text_color(p.text_2).child(words))
+            .child(buttons.flex_shrink_0())
+    }
+
+    /// Every file in a folder of the tree, by the folder's id.
+    pub(super) fn files_in(&self, id: &str) -> Vec<u32> {
+        let dir = self.file_tree.as_ref().and_then(|t| t.top.find(id));
+        dir.map(|d| d.all().iter().map(|f| f.index).collect()).unwrap_or_default()
     }
 
     fn set_ticks(&mut self, files: &[u32], on: bool, cx: &mut Context<Self>) {
@@ -1101,7 +1123,9 @@ impl DetailsView {
         let hover = p.raise;
         let tw_hover = p.raise_2;
 
-        let folder_path = folder_path(node);
+        let folder_path = node.path();
+        let menu =
+            self.folder_menu_listener(node.id.clone(), folder_path.clone(), &tc.folder, cx);
         let renaming = folder_path
             .as_ref()
             .filter(|_| tc.editable)
@@ -1204,11 +1228,7 @@ impl DetailsView {
                 .child(check_box(all_on, some_on, p))
                 .child(name)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let dir = this.file_tree.as_ref().and_then(|t| t.top.find(&id_tick));
-                    let files: Vec<u32> = dir
-                        .map(|d| d.all().iter().map(|f| f.index).collect())
-                        .unwrap_or_default();
-                    this.set_ticks(&files, !all_on, cx)
+                    this.set_ticks(&this.files_in(&id_tick), !all_on, cx)
                 }))
                 .into_any_element()
         } else {
@@ -1246,6 +1266,7 @@ impl DetailsView {
                 .border_color(p.line)
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Right, menu)
                 .on_hover(self.hover_listener(key.clone(), cx))
                 .on_key_up(self.tab_listener(key.clone(), cx))
                 .child(div().flex().items_center().min_h(px(20.)).child(label))
@@ -1279,6 +1300,7 @@ impl DetailsView {
             .pr(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(move |s| s.bg(hover))
+            .on_mouse_down(MouseButton::Right, menu)
             .map(|d| {
                 if tc.compact {
                     d.min_h(px(32.))
@@ -1315,7 +1337,7 @@ impl DetailsView {
                     div()
                         .id(SharedString::from(id))
                         .flex_shrink_0()
-                        .w(px(70.))
+                        .w(px(done_w()))
                         .py(px(4.))
                         .child(
                             crate::views::tablo::meters::meter(
@@ -1331,14 +1353,14 @@ impl DetailsView {
             };
             row.children(bar)
                 .when(tc.act_w > 0., |d| d.child(div().flex_shrink_0().w(px(tc.act_w))))
-                .child(size_cell(bytes(size), p).w(px(64.)))
+                .child(size_cell(bytes(size), p).w(px(size_w())))
                 .when(tc.editable, |d| {
                     let left = if some_on && !sums.unknown_yet() {
                         bytes(left)
                     } else {
                         "—".to_owned()
                     };
-                    d.child(size_cell(left, p).w(px(64.)))
+                    d.child(size_cell(left, p).w(px(size_w())))
                 })
                 .into_any_element()
         }
@@ -1442,11 +1464,16 @@ impl DetailsView {
         };
         let bar = match check.filter(|_| on || !tc.editable) {
             Some((r, c)) => Some(check_cell(idx, c, r, p)),
+            None if !on && tc.row(idx).is_some_and(|r| r.deleted) => Some(
+                classic_cell(format!("ft-p-{idx}"), Progress::Deleted, p)
+                    .debug_selector(move || format!("ft-gone-{idx}"))
+                    .tooltip(ui::tip(deleted_words())),
+            ),
             None => share.filter(|_| on).map(|s| {
                 div()
                     .id(SharedString::from(format!("ft-p-{idx}")))
                     .flex_shrink_0()
-                    .w(px(70.))
+                    .w(px(done_w()))
                     .py(px(4.))
                     .child(
                         crate::views::tablo::meters::meter(
@@ -1473,7 +1500,12 @@ impl DetailsView {
             .pr(px(12.))
             .pl(px(depth as f32 * 18. + 24.))
             .min_h(px(30.))
-            .hover(move |s| s.bg(hover));
+            .debug_selector(move || format!("ft-line-{idx}"))
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.file_menu_listener(idx, real.clone(), tc.disk_path(idx, &real), cx),
+            );
         row.flex()
             .items_center()
             .gap(px(8.))
@@ -1489,8 +1521,8 @@ impl DetailsView {
                         .children(act),
                 )
             })
-            .child(size_cell(bytes(f.length), p).w(px(64.)))
-            .when(tc.editable, |d| d.child(size_cell(left, p).w(px(64.))))
+            .child(size_cell(bytes(f.length), p).w(px(size_w())))
+            .when(tc.editable, |d| d.child(size_cell(left, p).w(px(size_w()))))
             .into_any_element()
     }
 
@@ -1610,6 +1642,10 @@ impl DetailsView {
             .border_color(p.line)
             .debug_selector(move || format!("ft-line-{idx}"))
             .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.file_menu_listener(idx, real.clone(), tc.disk_path(idx, &real), cx),
+            )
             .on_hover(self.hover_listener(key.clone(), cx))
             .on_key_up(self.tab_listener(key, cx));
         let progress = file_progress(tc.row(idx), on || !tc.editable);
@@ -1915,6 +1951,8 @@ fn file_line_hot(hovered: bool, popup: Option<Popup>, gone: Option<Popup>, idx: 
 enum Progress {
     /// Unticked: it is not downloaded.
     Skipped,
+    /// "Delete from disk…" took it (issue #34), and it is not ticked again.
+    Deleted,
     /// The engine said nothing (or the file is empty).
     Unknown,
     /// All here: a faint tick, no bar.
@@ -1943,6 +1981,7 @@ fn progress_of(share: Option<f64>, on: bool) -> Progress {
 fn file_progress(f: Option<&FileRow>, on: bool) -> Progress {
     let check = f.and_then(|f| f.check);
     match check {
+        _ if !on && f.is_some_and(|f| f.deleted) => Progress::Deleted,
         Some(_) if !on => Progress::Skipped,
         Some(FileCheck::Waiting) => Progress::Waiting,
         Some(FileCheck::Reading { checked }) => Progress::Checking(
@@ -1951,6 +1990,14 @@ fn file_progress(f: Option<&FileRow>, on: bool) -> Progress {
         Some(FileCheck::Checked { unreadable: true }) => Progress::Unreadable,
         Some(FileCheck::Checked { .. }) | None => progress_of(file_share(f), on),
     }
+}
+
+/// What «deleted» at the end of a file's line means.
+fn deleted_words() -> &'static str {
+    L(
+        "Deleted from the disk. Tick it to download it again",
+        "Удалён с\u{a0}диска. Отметьте файл, чтобы скачать его снова",
+    )
 }
 
 /// The check has not told yet how much of the file is here: nothing is said of what is left.
@@ -2030,7 +2077,7 @@ fn classic_cell(id: String, progress: Progress, p: &Palette) -> gpui_kit::Statef
     let cell = div()
         .id(SharedString::from(id))
         .flex_shrink_0()
-        .w(px(70.))
+        .w(px(done_w()))
         .py(px(4.))
         .whitespace_nowrap()
         .overflow_hidden()
@@ -2046,6 +2093,7 @@ fn classic_cell(id: String, progress: Progress, p: &Palette) -> gpui_kit::Statef
         Progress::Unreadable => cell.text_color(p.red).child(L("unreadable", "не читается")),
         Progress::Done => cell.child(bar(1., p.k)),
         Progress::Part(s) => cell.child(bar(s, p.text)),
+        Progress::Deleted => cell.text_color(p.text_3).child(L("deleted", "удалён")),
         Progress::Skipped | Progress::Unknown => cell,
     }
 }
@@ -2092,6 +2140,10 @@ fn progress_cell(
     };
     let (cell, said) = match progress {
         Progress::Skipped => (cell.text_color(p.text_3).child(L("skipped", "не качаем")), None),
+        Progress::Deleted => (
+            cell.text_color(p.text_3).child(L("deleted", "удалён")),
+            Some(deleted_words().to_owned()),
+        ),
         Progress::Unknown => (cell, None),
         Progress::Done => (
             cell.text_color(p.text_3).child(icon(glyph::CHECK, 12.)),
@@ -2206,6 +2258,7 @@ mod tests {
             priority: Priority::Normal,
             folder: None,
             check: None,
+            deleted: false,
         };
         let rows = [
             row(0, &["Season 1", "E01.mkv"]),
@@ -2230,6 +2283,7 @@ mod tests {
             priority: Priority::Normal,
             folder: None,
             check: None,
+            deleted: false,
         };
         let rows = [
             row(1, &["Show", "a.mkv"]),
@@ -2265,8 +2319,8 @@ mod tests {
             ..Ticked::default()
         };
         assert_eq!((none.facts().priority, none.facts().done), (0, None));
-        assert_eq!(folder_path(extras), Some(vec!["Show".into(), "Extras".into()]));
-        assert_eq!(folder_path(&extras.dirs[0]).unwrap().last().unwrap(), "Deep");
+        assert_eq!(extras.path(), Some(vec!["Show".into(), "Extras".into()]));
+        assert_eq!(extras.dirs[0].path().unwrap().last().unwrap(), "Deep");
     }
 
     /// Issue #9: till the check has told of every ticked file of a folder, its line says where
@@ -2282,6 +2336,7 @@ mod tests {
             priority: Priority::Normal,
             folder: None,
             check: None,
+            deleted: false,
         };
         let rows = [
             row(1, &["Show", "a.mkv"]),
@@ -2345,10 +2400,14 @@ mod tests {
             priority: Priority::Normal,
             folder: None,
             check,
+            deleted: false,
         };
         let of = |have, check, on| file_progress(Some(&row(have, check)), on);
         assert_eq!(of(50, None, true), Progress::Part(0.25), "no check: as always");
         assert_eq!(of(0, Some(FileCheck::Waiting), true), Progress::Waiting);
+        let gone = FileRow { included: false, deleted: true, ..row(0, None) };
+        assert_eq!(file_progress(Some(&gone), false), Progress::Deleted);
+        assert_eq!(file_progress(Some(&gone), true), Progress::Part(0.), "ticked again");
         let reading = FileCheck::Reading { checked: Some(150) };
         assert_eq!(of(100, Some(reading), true), Progress::Checking(Some(0.75)));
         let quick = FileCheck::Reading { checked: None };

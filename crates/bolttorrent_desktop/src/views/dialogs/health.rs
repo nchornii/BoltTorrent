@@ -643,7 +643,7 @@ impl Render for HealthView {
         let Some(at) = self.shown.tick_open(open, window, cx) else {
             return div().into_any_element();
         };
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = crate::clock::local().timestamp().max(0) as u64;
         let m = self.model.read(cx);
         let up_since = m.snap.as_deref().and_then(|s| s.air_reach.up_since_unix);
         let health = m.snap.as_deref().map(|s| {

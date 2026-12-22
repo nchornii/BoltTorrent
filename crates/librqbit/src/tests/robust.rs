@@ -35,13 +35,13 @@ use crate::{
     torrent_state::{ManagedTorrentHandle, ManagedTorrentShared, TorrentMetadata},
 };
 
-const PIECE: usize = 16384;
+pub(super) const PIECE: usize = 16384;
 
 async fn session(dir: &Path) -> Arc<Session> {
     session_with(dir, |_| {}).await
 }
 
-async fn session_with(dir: &Path, change: impl FnOnce(&mut SessionOptions)) -> Arc<Session> {
+pub(super) async fn session_with(dir: &Path, change: impl FnOnce(&mut SessionOptions)) -> Arc<Session> {
     let mut opts = SessionOptions {
         dht: None,
         disable_trackers: true,
@@ -105,21 +105,24 @@ async fn leech(
     handle
 }
 
-fn add_peer(handle: &ManagedTorrentHandle, addr: SocketAddr) {
+pub(super) fn add_peer(handle: &ManagedTorrentHandle, addr: SocketAddr) {
     handle.live().unwrap().add_peer_if_not_seen(addr).unwrap();
 }
 
-/// Waits until `what` holds.
-async fn wait_for(name: &str, within: Duration, mut what: impl FnMut() -> bool) {
-    let end = Instant::now() + within;
+/// Waits until `what` holds. A computer that stands still for a while (a full disk queue held
+/// every program for 21 s once) does not use the time up: one look counts for 100 ms at most.
+pub(super) async fn wait_for(name: &str, within: Duration, mut what: impl FnMut() -> bool) {
+    let mut left = within;
     while !what() {
-        assert!(Instant::now() < end, "waited {within:?} for: {name}");
+        assert!(!left.is_zero(), "waited {within:?} for: {name}");
+        let from = Instant::now();
         tokio::time::sleep(Duration::from_millis(20)).await;
+        left = left.saturating_sub(from.elapsed().min(Duration::from_millis(100)));
     }
 }
 
 /// A peer played by hand.
-struct FakePeer {
+pub(super) struct FakePeer {
     rb: ReadBuf,
     r: BoxAsyncReadVectored,
     w: OwnedWriteHalf,
@@ -148,7 +151,7 @@ impl FakePeer {
     }
 
     /// Connects to a session that has the torrent.
-    async fn connect(to: SocketAddr, info_hash: Id20) -> Self {
+    pub(super) async fn connect(to: SocketAddr, info_hash: Id20) -> Self {
         Self::connect_from(Ipv4Addr::LOCALHOST, to, info_hash).await
     }
 
@@ -169,14 +172,14 @@ impl FakePeer {
         p
     }
 
-    async fn send(&mut self, m: Message<'_>) {
+    pub(super) async fn send(&mut self, m: Message<'_>) {
         let mut buf = vec![0u8; 64 * 1024];
         let len = m.serialize(&mut buf, &Default::default).unwrap();
         self.w.write_all(&buf[..len]).await.unwrap();
     }
 
     /// Says that it has all of `pieces` pieces and lets the other side ask for them.
-    async fn offer_all(&mut self, pieces: usize) {
+    pub(super) async fn offer_all(&mut self, pieces: usize) {
         let mut bits = vec![0u8; pieces.div_ceil(8)];
         for i in 0..pieces {
             bits[i / 8] |= 0x80 >> (i % 8);
@@ -185,7 +188,7 @@ impl FakePeer {
         self.send(Message::Unchoke).await;
     }
 
-    async fn next(&mut self, within: Duration) -> crate::Result<Message<'_>> {
+    pub(super) async fn next(&mut self, within: Duration) -> crate::Result<Message<'_>> {
         self.rb.read_message(&mut self.r, within).await
     }
 
@@ -198,7 +201,7 @@ impl FakePeer {
         }
     }
 
-    async fn answer(&mut self, r: &Request, data: &[u8]) {
+    pub(super) async fn answer(&mut self, r: &Request, data: &[u8]) {
         let begin = r.index as usize * PIECE + r.begin as usize;
         let block = &data[begin..begin + r.length as usize];
         self.send(Message::Piece(Piece::from_data(r.index, r.begin, block)))
@@ -261,8 +264,11 @@ impl TorrentStorage for Faulty {
         }
         if self.faults.hold_reads.load(Ordering::SeqCst) {
             self.faults.held.fetch_add(1, Ordering::SeqCst);
-            while self.faults.hold_reads.load(Ordering::SeqCst) {
+            // Not for ever: a test that failed meanwhile never lets go, and its end waits for this.
+            let mut looks = 0;
+            while self.faults.hold_reads.load(Ordering::SeqCst) && looks < 10_000 {
                 std::thread::sleep(Duration::from_millis(5));
+                looks += 1;
             }
         }
         if self.faults.fail_reads.load(Ordering::SeqCst) > 0 {

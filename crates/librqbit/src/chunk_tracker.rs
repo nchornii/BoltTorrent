@@ -12,6 +12,10 @@ use crate::{
     type_aliases::{BF, BS, FileInfos, FilePriorities},
 };
 
+mod unread;
+pub use unread::Unread;
+pub(crate) use unread::no_pieces;
+
 pub struct ChunkTracker {
     // This forms the basis of a "queue" to pull from.
     // It's set to 1 if we need a piece, but the moment we start requesting a peer,
@@ -48,6 +52,10 @@ pub struct ChunkTracker {
     // With first-and-last-pieces-first: every file's end pieces, in the file order last given
     // to `set_piece_order`.
     edge_pieces: Vec<usize>,
+
+    // BoltTorrent (issue #32): the pieces that wait for their check, in neither `have` nor
+    // `queue_pieces`. None when every piece is known to be here or missing.
+    unread: Option<Unread>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -59,6 +67,9 @@ pub struct HaveNeededSelected {
     pub needed_bytes: u64,
     // How many bytes the user selected (by picking files).
     pub selected_bytes: u64,
+    // BoltTorrent (issue #32): how many bytes nobody has read yet (`Unread`), of the files left
+    // out too. Those of the selected files are counted in `needed_bytes` as well.
+    pub unread_bytes: u64,
 }
 
 impl HaveNeededSelected {
@@ -71,7 +82,7 @@ impl HaveNeededSelected {
     }
 
     pub const fn finished(&self) -> bool {
-        self.needed_bytes == 0
+        self.needed_bytes == 0 && self.unread_bytes == 0
     }
 }
 
@@ -186,6 +197,7 @@ impl ChunkTracker {
             per_file_bytes: vec![0; file_infos.len()],
             piece_order: PieceOrder::default(),
             edge_pieces: Vec::new(),
+            unread: None,
         };
         ct.recalculate_per_file_bytes(file_infos);
         ct.hns = ct.calc_hns();
@@ -237,6 +249,7 @@ impl ChunkTracker {
             hns.have_bytes += len * (is_have as u64);
             hns.selected_bytes += len * (is_selected as u64);
             hns.needed_bytes += len * (is_needed as u64);
+            hns.unread_bytes += len * (self.is_unread(piece.piece_index) as u64);
         }
         hns
     }
@@ -302,6 +315,7 @@ impl ChunkTracker {
             .get(index.get() as usize)
             .map(|r| *r)
             .unwrap_or_default()
+            || self.is_unread(index)
         {
             return;
         }
@@ -310,6 +324,37 @@ impl ChunkTracker {
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
+    }
+
+    /// BoltTorrent (issue #21): a piece we had turns out damaged or unreadable. Unlike
+    /// [`Self::mark_piece_broken_if_not_have`] it takes back the `have` bit and everything
+    /// counted from it: its blocks, the bytes of each file it touches, the totals, and a selected
+    /// piece goes back into the queue. Returns false when we did not have it.
+    pub(crate) fn revoke_piece(&mut self, index: ValidPieceIndex, file_infos: &FileInfos) -> bool {
+        let id = index.get_usize();
+        if !self.have.as_slice().get(id).is_some_and(|b| *b) {
+            return false;
+        }
+        debug!("revoking piece={}", index);
+        self.have.as_slice_mut().set(id, false);
+        let len = self.lengths.piece_length(index) as u64;
+        self.hns.have_bytes = self.hns.have_bytes.saturating_sub(len);
+        if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
+            s.fill(false);
+        }
+        if self.selected[id] {
+            self.hns.needed_bytes += len;
+            self.queue_pieces.set(id, true);
+        }
+        for (slot, fi) in self.per_file_bytes.iter_mut().zip(file_infos.iter()) {
+            if fi.piece_range.contains(&index.get()) {
+                let part = self
+                    .lengths
+                    .size_of_piece_in_file(index.get(), fi.offset_in_torrent, fi.len);
+                *slot = slot.saturating_sub(part);
+            }
+        }
+        true
     }
 
     /// BoltTorrent: queues every selected piece we neither have nor have queued. Right when no
@@ -353,8 +398,9 @@ impl ChunkTracker {
             .unwrap_or(false)
     }
 
+    /// What is still to download, as far as is known.
     pub fn get_remaining_bytes(&self) -> u64 {
-        self.hns.needed_bytes
+        self.hns.needed_bytes.saturating_sub(self.unread_wanted())
     }
 
     /// BoltTorrent: the block is written already (its piece may be incomplete or unchecked).
@@ -655,6 +701,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: total_len,
                 needed_bytes: total_len,
+                unread_bytes: 0,
             }
         );
         assert_eq!(ct.have.as_slice(), initial_have.as_bitslice());
@@ -669,6 +716,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len,
                 needed_bytes: all_files[0].len,
+                unread_bytes: 0,
             }
         );
         assert!(ct.queue_pieces[0]);
@@ -683,6 +731,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: piece_len as u64,
                 needed_bytes: piece_len as u64,
+                unread_bytes: 0,
             }
         );
         assert!(!ct.queue_pieces[0]);
@@ -697,6 +746,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: 0,
                 needed_bytes: 0,
+                unread_bytes: 0,
             }
         );
         assert!(!ct.queue_pieces[0]);
@@ -711,6 +761,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: (piece_len + 1) as u64,
                 needed_bytes: (piece_len + 1) as u64,
+                unread_bytes: 0,
             }
         );
         assert!(!ct.queue_pieces[0]);
@@ -725,6 +776,7 @@ mod tests {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len + all_files[3].len + 1,
                 needed_bytes: all_files[0].len + all_files[3].len + 1,
+                unread_bytes: 0,
             }
         );
         assert!(ct.queue_pieces[0]);
@@ -738,7 +790,8 @@ mod tests {
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: total_len,
-                needed_bytes: total_len
+                needed_bytes: total_len,
+                unread_bytes: 0,
             }
         );
         assert!(ct.queue_pieces[0]);

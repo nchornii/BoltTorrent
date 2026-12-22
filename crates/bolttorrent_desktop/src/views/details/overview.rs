@@ -446,7 +446,9 @@ impl DetailsView {
         let label = L("After download, seed up to", "Раздавать после загрузки до");
         // Beside the buttons while the words fit there on one line; else on a line of their own
         // above them, rather than a word to a line or a word broken in two in a narrow panel.
-        let above = self.room.is_some_and(|room| {
+        // Classic's pane has its padding on both sides of it.
+        let room = self.room.unwrap_or_else(|| self.pane_width(window, cx) - 32.);
+        let above = {
             let words = crate::views::tablo::text_width(
                 window,
                 label,
@@ -454,7 +456,7 @@ impl DetailsView {
                 FontWeight::NORMAL,
             );
             words + RATIO_GAP + RATIO_SEG_W > room
-        });
+        };
         let mut seg = ui::seg(p)
             .map(|d| if above { d.w_full() } else { d.w(px(RATIO_SEG_W)) })
             .flex_shrink_0();

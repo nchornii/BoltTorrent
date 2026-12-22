@@ -32,7 +32,7 @@ use crate::{
         speed_menu::{self, SpeedMenu},
         tablo::{
             anim::{self, hit_area, pressed},
-            text_width,
+            figures_width,
         },
     },
 };
@@ -315,6 +315,9 @@ struct Pill {
     glyph: char,
     label: String,
     short: String,
+    /// The short label is a name of the user's (his adapter's), which may be cut with "…"; words
+    /// of the app's own are shown whole or not at all.
+    name: bool,
     tip: String,
     /// How far a start got, 0..=1: a bar along the pill's foot.
     progress: Option<f32>,
@@ -338,6 +341,7 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
             glyph,
             label,
             short: short.to_owned(),
+            name: false,
             tip,
             progress: None,
         };
@@ -349,6 +353,7 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
         glyph: glyph::UNPLUG,
         label: label.to_owned(),
         short: short.to_owned(),
+        name: false,
         tip,
         progress: None,
     };
@@ -520,23 +525,27 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
                 ),
             };
             // The light theme tints the pill a little less (`:root.light .pill-ok`).
-            tinted(
-                p.green,
-                if p.dark { 0.11 } else { 0.07 },
-                0.32,
-                glyph::SHIELD,
-                label,
-                adapter,
-                tip,
-            )
+            Pill {
+                name: true,
+                ..tinted(
+                    p.green,
+                    if p.dark { 0.11 } else { 0.07 },
+                    0.32,
+                    glyph::SHIELD,
+                    label,
+                    adapter,
+                    tip,
+                )
+            }
         }
     }
 }
 
 /// The air between the parts of the bar, and the room the empty stretch keeps at the least.
 const GAP: f32 = 12.;
+const GAP_LEAST: f32 = 8.;
 const SPACER: f32 = 8.;
-/// The network pill at its narrowest with some text left in it; below this it keeps its dot.
+/// The network pill at its narrowest with some of a name left in it; below this it keeps its dot.
 const NET_MIN: f32 = 96.;
 /// The speed button with its sign alone while something holds the speeds: the padding and the sign.
 const SPEED_HELD: f32 = 9. * 2. + 16.;
@@ -564,6 +573,8 @@ struct Widths {
     net_full: f32,
     net_short: f32,
     net_dot: f32,
+    /// The short label may be cut (`Pill::name`).
+    net_name: bool,
     /// The speed, the theme and Settings (the gaps between them are among the bar's seven).
     tools: f32,
     /// What the speed button says beside its sign, with the gap: the limits or «Тихо».
@@ -588,15 +599,18 @@ struct Fit {
     limits: bool,
     name: bool,
     counts: bool,
+    /// Between the parts of the bar.
+    gap: f32,
     /// The widest a tab's name may be.
     tab_max: f32,
 }
 
 /// A narrow window or big text: the bar gives way in a planned order. The network status
-/// shortens (and is cut with "…" at the last), then keeps only its dot; the command box drops
+/// shortens (an adapter's name is cut with "…" at the last; for words of ours the command box
+/// gives its shortcut first), then keeps only its dot; the command box drops
 /// its shortcut, then its word; the speed button its limits (it stays amber); the name beside the
-/// mark goes; the tabs drop their counts, and
-/// at last their names are cut short. The tabs, the badge «Что починить» and the window buttons
+/// mark goes; the tabs drop their counts, the parts stand closer, and
+/// at last the tabs' names are cut short. The tabs, the badge «Что починить» and the window buttons
 /// always stay.
 fn fit(w: &Widths) -> Fit {
     let mut f = Fit {
@@ -606,6 +620,7 @@ fn fit(w: &Widths) -> Fit {
         limits: true,
         name: true,
         counts: true,
+        gap: GAP,
         tab_max: TAB_MAX,
     };
     let tabs = |f: &Fit| -> f32 {
@@ -626,7 +641,7 @@ fn fit(w: &Widths) -> Fit {
             + if f.limits { w.limits } else { 0. }
             + w.fixes
             + SPACER
-            + GAP * 7.
+            + f.gap * 7.
     };
     if w.room <= 0. {
         return f;
@@ -635,18 +650,23 @@ fn fit(w: &Widths) -> Fit {
     if left >= w.net_full {
         return f;
     }
-    if left >= w.net_short.min(NET_MIN) {
+    if left >= if w.net_name { w.net_short.min(NET_MIN) } else { w.net_short } {
         f.net = Net::Short;
+        return f;
+    }
+    if !w.net_name && left + w.kbd >= w.net_short {
+        (f.net, f.kbd) = (Net::Short, false);
         return f;
     }
     f.net = Net::Dot;
     let fits = |f: &Fit| rest(f) + w.net_dot <= w.room;
-    let steps: [fn(&mut Fit); 5] = [
+    let steps: [fn(&mut Fit); 6] = [
         |f| f.kbd = false,
         |f| f.word = false,
         |f| f.limits = false,
         |f| f.name = false,
         |f| f.counts = false,
+        |f| f.gap = GAP_LEAST,
     ];
     for drop in steps {
         if fits(&f) {
@@ -680,6 +700,7 @@ impl Render for TitleBarView {
         };
         let theme_pref = m.prefs.theme;
         let settings_open = m.settings_open;
+        let remote_saved = m.remote_saved;
         let pill = pill(&p, m);
         let (fixes_n, fixes_red) = fixes::tally(m);
         let fixes_probe = fixes::badge_probe(m);
@@ -697,7 +718,7 @@ impl Render for TitleBarView {
         let renaming_tab = self.rename.as_ref().map(|(t, _, _)| *t);
         let fit = {
             let tw = |window: &mut Window, s: &str, size: f32, weight: FontWeight| {
-                text_width(window, s, theme::fs(size), weight)
+                figures_width(window, s, theme::fs(size), weight)
             };
             let n = shown.len().min(3) as f32;
             let dot = if pill.spin { 12. } else { 6. };
@@ -724,8 +745,8 @@ impl Render for TitleBarView {
                 room: window.viewport_size().width.as_f32()
                     - chrome::lead(16., window)
                     - GAP
-                    - chrome::CAPTIONS
-                    - chrome::TAIL
+                    - chrome::captions()
+                    - chrome::tail()
                     - 4.,
                 brand: SIGN
                     + if demo {
@@ -738,11 +759,14 @@ impl Render for TitleBarView {
                 tabs: tab_widths,
                 palette: 34.,
                 word: 8. + tw(window, L("Commands", "Команды"), 12., FontWeight::NORMAL),
-                kbd: 8. + 12. + tw(window, &crate::keys::shown("Ctrl+P"), 10.5, FontWeight::MEDIUM),
+                kbd: 8. + 12. + 7. + tw(window, &crate::keys::shown("Ctrl+P"), 10.5, FontWeight::MEDIUM),
                 net_full: 16. + dot + 8. + tw(window, &pill.label, 11.5, FontWeight::MEDIUM),
                 net_short: 16. + dot + 8. + tw(window, &pill.short, 11.5, FontWeight::MEDIUM),
                 net_dot: 16. + dot,
-                tools: if held.is_some() { SPEED_HELD } else { 34. } + 2. * 34.,
+                net_name: pill.name,
+                tools: if held.is_some() { SPEED_HELD } else { 34. }
+                    + 2. * 34.
+                    + if remote_saved { GAP + 34. } else { 0. },
                 limits: held_w,
                 fixes: if fixes_n > 0 {
                     let n = tw(window, &fixes_n.to_string(), 12., FontWeight::SEMIBOLD);
@@ -1308,6 +1332,26 @@ impl Render for TitleBarView {
             this.model.update(cx, |m, cx| m.cycle_theme(cx));
         }));
 
+        // Only for who has one: the page of a qBittorrent on another computer.
+        let remote = remote_saved.then(|| {
+            tool(
+                "tb-remote",
+                square()
+                    .text_color(p.text_2)
+                    .child(theme::svg_icon_inherit("satellite-dish", 16.)),
+                tool_hover_bg,
+                tool_hover_fg,
+                None,
+            )
+            .debug_selector(|| "tb-remote".into())
+            .tooltip(tip(L(
+                "qBittorrent on another computer",
+                "qBittorrent на другом компьютере",
+            )))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.model.update(cx, |m, cx| m.open_remote(true, cx));
+            }))
+        });
         let settings = tool(
             "tb-settings",
             square()
@@ -1437,9 +1481,9 @@ impl Render for TitleBarView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(GAP))
+                    .gap(px(fit.gap))
                     .pl(px(chrome::lead(16., window)))
-                    .pr(px(chrome::TAIL))
+                    .pr(px(chrome::tail()))
                     .map(|d| chrome::drag(d, window, cx))
                     .child(brand)
                     .child(switch)
@@ -1447,11 +1491,12 @@ impl Render for TitleBarView {
                     .child(div().flex_1().min_w(px(SPACER)))
                     .children(fixes_badge)
                     .child(net)
+                    .children(remote)
                     .child(speed_btn)
                     .child(theme_btn)
                     .child(settings),
             )
-            .children((chrome::CAPTIONS > 0.).then_some(caps))
+            .children((chrome::captions() > 0.).then_some(caps))
             .children(menu_el)
             .children(speed_menu)
     }
@@ -1474,6 +1519,7 @@ mod tests {
             net_full: 220.,
             net_short: 110.,
             net_dot: 22.,
+            net_name: true,
             tools: 126.,
             limits: 0.,
             fixes: 0.,
@@ -1523,6 +1569,11 @@ mod tests {
         assert_eq!(fit(&widths(REST + NET_MIN)).net, Net::Short);
         let dot = fit(&widths(REST + NET_MIN - 1.));
         assert_eq!((dot.net, dot.kbd), (Net::Dot, true));
+        // Words are never cut: the command box's shortcut goes for them, then they do.
+        let words = |room: f32| fit(&Widths { net_name: false, ..widths(room) });
+        assert_eq!((words(REST + 110.).net, words(REST + 110.).kbd), (Net::Short, true));
+        assert_eq!((words(REST + 60.).net, words(REST + 60.).kbd), (Net::Short, false));
+        assert_eq!((words(REST + 59.).net, words(REST + 59.).kbd), (Net::Dot, true));
         // Then the shortcut, the word, the name and the counts go, in that order.
         let f = fit(&widths(REST + 22. - 50.));
         assert_eq!((f.kbd, f.word, f.name), (false, true, true));
@@ -1532,8 +1583,11 @@ mod tests {
         assert_eq!((f.name, f.counts), (false, true));
         let f = fit(&widths(REST + 22. - 212.));
         assert_eq!((f.counts, f.tab_max), (false, TAB_MAX));
-        // At the last the names are cut, never below their least.
+        // The parts stand closer before a name is cut.
         let f = fit(&widths(REST + 22. - 232.));
+        assert_eq!((f.gap, f.tab_max), (GAP_LEAST, TAB_MAX));
+        // At the last the names are cut, never below their least.
+        let f = fit(&widths(REST + 22. - 260.));
         assert!(f.tab_max < 80. && f.tab_max >= TAB_MIN, "{}", f.tab_max);
         assert_eq!(fit(&widths(100.)).tab_max, TAB_MIN);
     }

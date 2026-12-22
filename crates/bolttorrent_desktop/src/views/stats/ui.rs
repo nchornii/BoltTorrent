@@ -167,33 +167,47 @@ impl Skin {
         }
     }
 
-    /// A panel's title, a caption beside it and controls on the right.
+    /// A panel's title, a caption beside it and controls on the right. A caption that has no room
+    /// for all its words is not there at all; controls without the room beside the title go
+    /// under it.
     pub fn head(&self, title: &str, caption: Option<String>, right: Option<Div>) -> Div {
         let p = &self.p;
-        div()
+        let line = theme::fs(20.);
+        // Its line begins with nothing, so words wider than the room wrap to the next one, out of
+        // sight.
+        let caption = div()
+            .flex_1()
+            .min_w_0()
+            .h(line)
+            .line_height(line)
+            .overflow_hidden()
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_h(px(22.))
-            .child(
-                div()
-                    .text_size(theme::fs(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .whitespace_nowrap()
-                    .child(title.to_owned()),
-            )
+            .flex_wrap()
+            .child(div().h(line))
             .children(caption.map(|c| {
                 div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
                     .whitespace_nowrap()
                     .text_size(theme::fs(11.5))
                     .text_color(p.text_3)
                     .child(c)
-            }))
-            .child(div().flex_1())
+            }));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .gap_y(px(4.))
+            .min_h(px(22.))
+            .child(
+                // Two words of big text may take two lines in a small tile.
+                div()
+                    .max_w_full()
+                    .text_size(theme::fs(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(title.to_owned()),
+            )
+            .child(caption)
             // A switch is a little taller than the title: the line keeps its height, so the
             // titles of two panels side by side stand level.
             .children(right.map(|d| d.my(px(-2.))))
@@ -425,8 +439,7 @@ pub fn stat_row(label: &str, value: String, note: String, skin: &Skin) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .whitespace_nowrap()
-                .overflow_hidden()
+                .line_clamp(2)
                 .text_ellipsis()
                 .text_color(p.text_2)
                 .child(label.to_owned()),

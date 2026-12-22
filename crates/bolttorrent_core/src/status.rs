@@ -77,7 +77,7 @@ pub enum SeedState {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackerRow {
     /// Host only: tracker URLs carry a personal key which must not be shown.
     pub host: String,
@@ -90,8 +90,77 @@ pub struct TrackerRow {
     pub error: Option<String>,
     /// False until the first announce was tried.
     pub contacted: bool,
+    /// An announce is in flight, including a retry of an earlier failure.
+    pub updating: bool,
     /// The tracker's warning message on its last successful answer.
     pub warning: Option<String>,
+}
+
+/// Shared by the two desktop lists and the Web API. Sort errors first, so a click
+/// on the column finds the torrents for which no tracker works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrackerState {
+    NotWorking,
+    Updating,
+    NotContacted,
+    Working,
+    Disabled,
+}
+
+impl TrackerRow {
+    pub fn state(&self) -> TrackerState {
+        if self.updating {
+            TrackerState::Updating
+        } else if self.error.is_some() {
+            TrackerState::NotWorking
+        } else if self.contacted {
+            TrackerState::Working
+        } else {
+            TrackerState::NotContacted
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TrackerSummary<'a> {
+    pub state: TrackerState,
+    pub working: usize,
+    pub total: usize,
+    pub message: Option<&'a str>,
+}
+
+/// One pass over in-memory rows. No address lookup, disk access or formatting.
+pub fn tracker_summary(rows: &[TrackerRow]) -> TrackerSummary<'_> {
+    use TrackerState::*;
+    let mut working = 0;
+    let mut warning = None;
+    let mut error = None;
+    let mut updating = false;
+    let mut waiting = false;
+    for row in rows {
+        match row.state() {
+            Working => {
+                working += 1;
+                warning = warning.or(row.warning.as_deref());
+            }
+            Updating => updating = true,
+            NotContacted => waiting = true,
+            NotWorking => error = error.or(row.error.as_deref()),
+            Disabled => {}
+        }
+    }
+    let (state, message) = if working > 0 {
+        (Working, warning)
+    } else if updating {
+        (Updating, None)
+    } else if waiting {
+        (NotContacted, None)
+    } else if rows.is_empty() {
+        (Disabled, None)
+    } else {
+        (NotWorking, error)
+    };
+    TrackerSummary { state, working, total: rows.len(), message }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +222,31 @@ pub struct DhtStats {
     pub outstanding_requests: u32,
     /// UDP port of Intake's DHT, or Air's if only Air has DHT.
     pub port: u16,
+    /// Issue #37: Intake's and Air's DHT apart; None for a session without DHT.
+    pub intake: Option<DhtPart>,
+    pub air: Option<DhtPart>,
+}
+
+/// One session's DHT (issue #37). A lookup is one info hash in one address family: a torrent on
+/// a dual-stack session is two, a hybrid torrent four.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DhtPart {
+    pub nodes_v4: u32,
+    pub nodes_v6: u32,
+    pub buckets_v4: u32,
+    pub buckets_v6: u32,
+    /// Info hashes whose peers are searched for.
+    pub searched: u32,
+    /// Lookups asking nodes now.
+    pub lookups_running: u32,
+    /// Rounds of lookups since the session started, and of them those started by hand.
+    pub rounds: u64,
+    pub manual_rounds: u64,
+    /// UDP datagrams of the DHT and their bytes.
+    pub sent_bytes: u64,
+    pub sent_packets: u64,
+    pub received_bytes: u64,
+    pub received_packets: u64,
 }
 
 /// Totals across the running sessions (`Engine::session_stats`).
@@ -191,6 +285,8 @@ pub struct SessionStats {
     pub io_wait_us_total: u64,
     /// Tracker announces sent and not answered yet.
     pub announces_in_flight: u32,
+    /// Issue #37: the read cache of both sessions together.
+    pub read_cache: crate::rq::ReadCacheStats,
     /// Everything sent and received since BoltTorrent kept its days (the daily totals).
     pub all_time_up: u64,
     pub all_time_down: u64,
@@ -247,6 +343,8 @@ pub struct TorrentRow {
     pub finished_unix: Option<u64>,
     pub ratio_limit: Option<f32>,
     pub pause_reason: Option<PauseReason>,
+    /// Paused by hand with "Pause all", not alone (`pause_reason` is `Manual`).
+    pub paused_with_all: bool,
     pub first_copy_unix: Option<u64>,
     pub copy_marks: Vec<CopyMark>,
     pub up_hours: Vec<u64>,
@@ -286,14 +384,22 @@ pub struct TorrentRow {
     pub lone_pieces: Option<u32>,
     /// What happens at the limits (in effect).
     pub share_action: crate::share::ShareAction,
+    /// Where each limit in effect comes from: the torrent, its category, the global settings.
+    pub share_from: crate::share::Origins,
+    /// The share limits a finished torrent has reached; none while it is not due for its action.
+    pub limits_hit: crate::share::Hits,
     /// Automatic torrent management: the folder follows the category.
     pub auto_tmm: bool,
     /// BEP 52: the v2 info hash (64 hex digits) of a v2 or hybrid torrent.
     pub info_hash_v2: Option<String>,
+    /// BEP 27: the .torrent says private; its peers come from its trackers alone.
+    pub private: bool,
     /// While its files are checked (or wait for it): how far the check is and the file it reads
     /// (issue #9). Paused midway it keeps the row (`CheckPhase::Waiting`, no file); paused before
     /// the check read anything it has none.
     pub check: Option<CheckRow>,
+    /// Intake: it downloads what it knows to be missing, the rest is not checked yet.
+    pub rest: Option<RestRow>,
     /// Intake: its folder was pointed at by hand (`Seed::folder_by_hand`): it stays there.
     pub folder_by_hand: bool,
     /// Intake: only a part of its files was found in the folder pointed at by hand; it waits
@@ -487,6 +593,8 @@ pub struct FileRow {
     pub folder: Option<PathBuf>,
     /// Where the check of the files is with this one; None when no check is on (issue #9).
     pub check: Option<FileCheck>,
+    /// Deleted from the disk while the rest is seeded (issue #34). Chosen again it downloads anew.
+    pub deleted: bool,
 }
 
 /// A file in a check of the torrent's files (issue #9). The check reads the files in their
@@ -501,6 +609,17 @@ pub enum FileCheck {
     /// The check went past it: `have_bytes` is what is whole of it. `unreadable`: it could not
     /// be read, and what is missing comes again from the peers.
     Checked { unreadable: bool },
+}
+
+/// Issue #32: a download that started with the pieces known to be missing, while the files that
+/// were on the disk wait for their check or are read. Until that is over none of them counts as
+/// here, and the download is not finished.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestRow {
+    /// Bytes not read yet.
+    pub bytes: u64,
+    /// How far their check is, 0.0..=1.0; None while it waits for its turn.
+    pub fraction: Option<f32>,
 }
 
 /// What the check of a torrent's files is doing (issue #9).
@@ -642,6 +761,25 @@ pub struct TrackerListRow {
 pub struct RemovedTracker {
     pub entry: crate::store::TrackerEntry,
     pub at: usize,
+}
+
+/// What a bulk change of tracker addresses did (`Engine::replace_tracker_prefix`). Nothing in it
+/// holds a personal key: the addresses in its errors are masked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct TrackerReplace {
+    /// Torrents whose list changed.
+    pub torrents: usize,
+    /// Addresses replaced in them.
+    pub trackers: usize,
+    /// Torrents with a matching address that kept their list, and why.
+    pub failed: Vec<TrackerReplaceFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct TrackerReplaceFailure {
+    pub hash: String,
+    pub name: String,
+    pub error: String,
 }
 
 /// What the .torrent file says about itself (`Engine::torrent_info`).

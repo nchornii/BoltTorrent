@@ -52,6 +52,11 @@ impl Extras {
         self.woken.fetch_add(1, Ordering::Relaxed);
         self.poke.notify_one();
     }
+
+    /// The settings changed: the loop looks at them now.
+    pub(super) fn wake(&self) {
+        self.poke.notify_one();
+    }
 }
 
 impl Engine {
@@ -162,6 +167,18 @@ impl Shared {
             }
             before
         };
+        if self.net_extras_changed(&before, &next) {
+            self.restart_session(Kind::Intake, "Changing the tracker settings")
+                .await;
+        }
+        self.extras.wake();
+        self.publish();
+        Ok(())
+    }
+
+    /// The extras are `next` now: a list fetched from another address goes. True when Intake's
+    /// session has to be built again for the change.
+    pub(super) fn net_extras_changed(&self, before: &NetExtras, next: &NetExtras) -> bool {
         if before.add_trackers_url != next.add_trackers_url
             || before.add_trackers_url_enabled != next.add_trackers_url_enabled
         {
@@ -171,13 +188,7 @@ impl Shared {
             status.url_fetched_unix = None;
             status.url_error = None;
         }
-        if session_changes(&before, &next) {
-            self.restart_session(Kind::Intake, "Changing the tracker settings")
-                .await;
-        }
-        self.extras.poke.notify_one();
-        self.publish();
-        Ok(())
+        session_changes(before, next)
     }
 
     pub(super) fn app_http_route(&self) -> HttpRoute {

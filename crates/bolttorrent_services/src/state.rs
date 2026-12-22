@@ -258,6 +258,14 @@ pub fn keep_window_json(
     *KEPT.lock() = Some((saved, Box::new(send)));
 }
 
+/// `window.json` as the server has it now, after something else changed it.
+#[cfg(target_family = "wasm")]
+pub fn renew_window_json(saved: serde_json::Map<String, serde_json::Value>) {
+    if let Some((map, _)) = KEPT.lock().as_mut() {
+        *map = saved;
+    }
+}
+
 #[cfg(target_family = "wasm")]
 pub fn update_window_json(
     _: &Path,
@@ -337,8 +345,12 @@ pub struct AppState {
     pub alerts: crate::alerts::AlertStore,
     /// Search plugins in qBittorrent's format (`plugins`).
     pub plugins: crate::plugins::Plugins,
+    /// The remote qBittorrent of the window's «Remote server» screen (`remote`).
+    pub remote: crate::remote::Remote,
     /// New versions of BoltTorrent itself (`update`).
     pub updates: crate::update::Updates,
+    /// One import of settings at a time (`backup`).
+    pub importing: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn default_download_dir() -> String {
@@ -460,8 +472,27 @@ impl AppState {
             damaged,
             webui: crate::webui::WebUi::load(&data_dir),
             alerts: crate::alerts::AlertStore::load(&data_dir),
+            remote: crate::remote::Remote::new(&data_dir, route.clone()),
             plugins: crate::plugins::Plugins::load(&data_dir).with_route(route),
+            importing: Arc::default(),
         }
+    }
+
+    /// `window.json` as it is on disk, the window's own keys too; empty when it cannot be read.
+    pub fn window_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let _guard = WINDOW_JSON_LOCK.lock();
+        std::fs::read(&self.settings_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Changes keys of `window.json` that are the window's own.
+    pub fn edit_window_json(
+        &self,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> anyhow::Result<()> {
+        update_window_json(&self.settings_file, edit)
     }
 
     /// The client for feeds, Torznab, plugin downloads and DynDNS: the regular network, the way

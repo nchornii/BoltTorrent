@@ -107,7 +107,7 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
                              addpeers | remove | palette | mini | stats | look |
                              stats-window | details-window | links | edit | events |
                              achievements | sessionstats | plugins | fixes | health |
-                             updates
+                             updates | remote | exportsettings | importsettings
   --pick <text>              the torrent whose name contains this text
   --tab <1-7>                the details tab: overview, files, peers, trackers, options, journal,
                              http sources
@@ -120,6 +120,9 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
   --rss rules|test           the RSS window opens on its rules (test: and tests the first)
   --src none|<file.torrent>  the add dialog starts without a file, or on this one
   --folder-name <text>       the add dialog's folder name, typed in (for pictures)
+  --folder <path>            the folder the add dialog starts with (for pictures)
+  --rename <path>=<name>[|…] names given in the add dialog's file list; =?<name> leaves it in
+                             its box, =!<name> as after Enter there (for pictures)
   --bulk <n>                 pick n rows
   --toast countdown|error|info|achievement|all   show these toasts at start (for pictures)
   --stats-period 1d|7d|30d|12m|all   the period Statistics opens on
@@ -132,6 +135,7 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
              plain           no VPN and no Air: what most people see
              few             four seeds whose long names differ only at the end
              found           a download pointed at a folder with a part of its files
+             stops           one torrent stopped by each cause (issue #39)
   --reach none               nobody has reached Air yet
   --help                     show this help
 ";
@@ -227,7 +231,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 out.scenario = Scenario::parse(&value("a scenario")?).ok_or_else(|| {
                     bad(
                         &key,
-                        "normal, lost, empty, starting, firstday, young, noadapter, troubles, unwell, plain, few, miles, loading, checks, found or waking",
+                        "normal, lost, empty, starting, firstday, young, noadapter, troubles, unwell, plain, few, miles, loading, checks, found, waking or trackers",
                     )
                 })?
             }
@@ -246,7 +250,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 )
             }
             "--open" => {
-                const OPEN: [&str; 29] = [
+                const OPEN: [&str; 33] = [
                     // The question of "Use existing folder…" (issue #14), as for the torrent
                     // picked and a folder under D:\Video.
                     "usefolder",
@@ -267,6 +271,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     "create",
                     "player",
                     "addpeers",
+                    // «Заменить адрес трекера» for the torrent picked (issue #28).
+                    "replacetrackers",
+                    // The settings into a file and out of one (issue #37; `--src`: the file).
+                    "exportsettings",
+                    "importsettings",
                     "remove",
                     "palette",
                     "mini",
@@ -281,6 +290,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     "sessionstats",
                     "plugins",
                     "health",
+                    // The remote qBittorrent (issue #16).
+                    "remote",
                 ];
                 let v = value("what to open")?;
                 if !OPEN.contains(&v.as_str()) {
@@ -333,6 +344,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 }
             }
             "--folder-name" => out.start.folder_name = Some(value("a folder name")?),
+            "--folder" => out.start.folder = Some(value("a folder")?),
+            "--rename" => out.start.rename = Some(value("path=name|path=name")?),
             "--bulk" => {
                 out.start.bulk = value("a number")?
                     .parse()
@@ -389,10 +402,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 out.start.stats_hover = Some(v);
             }
             "--settings-show" => {
-                let what = "changed, tall, help:<row id> or jump:<row id>";
+                let what = "changed, tall, help:<row id>, jump:<row id> or cat:<category>";
                 let v = value(what)?;
                 let known = matches!(v.as_str(), "changed" | "tall");
-                if !(known || v.starts_with("help:") || v.starts_with("jump:")) {
+                let prefixed = ["help:", "jump:", "cat:"].iter().any(|p| v.starts_with(p));
+                if !(known || prefixed) {
                     return Err(bad(&key, what));
                 }
                 out.start.settings_show = Some(v);

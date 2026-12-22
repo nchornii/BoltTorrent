@@ -135,6 +135,29 @@ pub struct TorrentStats {
     /// BoltTorrent: while initializing, how far the check of the files is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckStats>,
+    /// BoltTorrent (issue #32): what of the files waits for its check while the torrent already
+    /// downloads (or is paused).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest: Option<RestOfCheck>,
+}
+
+/// BoltTorrent (issue #32): the pieces of a live or paused torrent that may be on the disk and
+/// were not read yet. While there are some the torrent is not finished.
+#[derive(Clone, Copy, Serialize, Debug, Default, PartialEq, Eq)]
+pub struct RestOfCheck {
+    /// Bytes in those pieces, of the files left out too.
+    pub unread_bytes: u64,
+    /// Bytes of the chosen files known to be missing: there is something to download.
+    pub missing_bytes: u64,
+    /// The saved progress says that all of them are here: a sample is read, not all of it.
+    pub sample: bool,
+    /// Their check was started: it reads, or waits for one of the session's check slots.
+    pub checking: bool,
+    /// Bytes this check has read, of so many it has to (0 before it knows).
+    pub read_bytes: u64,
+    pub total_bytes: u64,
+    /// Where it is.
+    pub check: CheckStats,
 }
 
 impl std::fmt::Display for TorrentStats {
@@ -209,6 +232,7 @@ mod tests {
             finished: false,
             live: None,
             check: None,
+            rest: None,
         }
     }
 

@@ -1,0 +1,11 @@
+{
+  "classic": {
+    "columns": ["num", "name", "category", "size", "progress", "status", "trackerstatus", "seeds", "peers", "down", "up",
+      "eta", "ratio", "tags", "tracker", "added", "finished", "left", "downloaded", "uploaded", "seeding", "limits",
+      "folder", "availability", "day"],
+    "hidden": ["tags", "tracker", "added", "finished", "left", "downloaded", "uploaded", "seeding", "limits", "folder",
+      "availability", "day"],
+    "sort": ["trackerstatus", false],
+    "side": false
+  }
+}

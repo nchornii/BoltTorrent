@@ -62,6 +62,11 @@ pub trait PeerConnectionHandler {
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
     fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()>;
+    /// BoltTorrent (issue #37): fills `buf` with the block from memory, without waiting for a
+    /// disk thread, if the read cache holds it. False: [`Self::read_chunk`] reads it.
+    fn read_chunk_cached(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     fn update_my_extended_handshake(
         &self,
         _handshake: &mut ExtendedHandshake<ByteBuf>,
@@ -665,7 +670,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         // this whole section is an optimization
                         let preamble_len = serialize_piece_preamble(&chunk, &mut *write_buf);
                         let full_len = preamble_len + chunk.size as usize;
-                        if !skip_reading_for_e2e_tests {
+                        if !skip_reading_for_e2e_tests
+                            && !self
+                                .handler
+                                .read_chunk_cached(&chunk, &mut write_buf[preamble_len..full_len])
+                                .map_err(Error::ReadChunk)?
+                        {
                             self.spawner
                                 .block_in_place_with_semaphore_sized(u64::from(chunk.size), || {
                                     self.handler

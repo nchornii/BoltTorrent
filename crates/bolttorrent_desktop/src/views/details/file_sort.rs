@@ -134,6 +134,7 @@ mod tests {
             priority: if high { Priority::High } else { Priority::Normal },
             folder: None,
             check: None,
+            deleted: false,
         }
     }
 

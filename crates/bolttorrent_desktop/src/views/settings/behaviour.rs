@@ -34,6 +34,8 @@ pub(super) fn owns(key: Key) -> bool {
             | Key::LogBackupKib
             | Key::LogKeep
             | Key::MaxChecking
+            | Key::ReadCacheMib
+            | Key::LongestReadKib
     )
 }
 
@@ -48,6 +50,8 @@ pub(super) fn value(key: Key, s: &EngineSettings, app: &AppSettings) -> Option<u
         Key::LogBackupKib => Some(app.behaviour.log_file.backup_kib),
         Key::LogKeep => Some(app.behaviour.log_file.keep),
         Key::MaxChecking => Some(s.behaviour.max_checking),
+        Key::ReadCacheMib => Some(s.behaviour.read_cache_mib),
+        Key::LongestReadKib => Some(s.behaviour.longest_read_kib),
         _ => None,
     }
 }
@@ -86,6 +90,11 @@ pub(super) fn spec(key: Key) -> (u32, u32, String) {
         Key::LogBackupKib => range(1, 1024 * 1024, default),
         Key::LogKeep => range(1, 365, default),
         Key::MaxChecking => range(1, bolttorrent_core::behaviour::MAX_CHECKING, default),
+        Key::ReadCacheMib => range(1, bolttorrent_core::behaviour::MAX_READ_CACHE_MIB, default),
+        Key::LongestReadKib => {
+            let kib = bolttorrent_core::behaviour::LONGEST_READ_KIB;
+            range(*kib.start(), *kib.end(), default)
+        }
         _ => (0, 0, String::new()),
     }
 }
@@ -115,6 +124,12 @@ impl SettingsView {
             Key::LogKeep => self.edit_app(cx, |a| a.behaviour.log_file.keep = v.unwrap_or(1)),
             Key::MaxChecking => self.edit_engine_behaviour(cx, |b| {
                 b.max_checking = v.unwrap_or(EngineBehaviour::default().max_checking)
+            }),
+            Key::ReadCacheMib => self.edit_engine_behaviour(cx, |b| {
+                b.read_cache_mib = v.unwrap_or(EngineBehaviour::default().read_cache_mib)
+            }),
+            Key::LongestReadKib => self.edit_engine_behaviour(cx, |b| {
+                b.longest_read_kib = v.unwrap_or(EngineBehaviour::default().longest_read_kib)
             }),
             _ => {}
         }

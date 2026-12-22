@@ -51,6 +51,7 @@ struct Window {
     sent: Vec<BackendEvent>,
     events: Vec<BackendEvent>,
     settings_changed: bool,
+    settings_imported: bool,
     snapshot: Option<Arc<Snapshot>>,
 }
 
@@ -80,10 +81,11 @@ impl Hub {
             self.services.clone(),
             self.rt.clone(),
             move |ask| {
-                if ask == Ask::SettingsChanged
-                    && let Some(hub) = hub.upgrade()
-                {
-                    hub.tell(|w| w.settings_changed = true);
+                let Some(hub) = hub.upgrade() else { return };
+                match ask {
+                    Ask::SettingsChanged => hub.tell(|w| w.settings_changed = true),
+                    Ask::SettingsImported => hub.tell(|w| w.settings_imported = true),
+                    Ask::Show | Ask::Exit => {}
                 }
             },
             self.fault_words,
@@ -151,6 +153,7 @@ impl Hub {
                 sent: Vec::new(),
                 events: Vec::new(),
                 settings_changed: false,
+                settings_imported: false,
                 snapshot: None,
             });
             w.asked = Instant::now();
@@ -169,7 +172,7 @@ impl Hub {
         let backend = self.backend();
         let until = tokio::time::Instant::now() + WAIT;
         let mut last_call = false;
-        let (batch, fresh, events, settings_changed, before, now) = loop {
+        let (batch, fresh, events, settings_changed, settings_imported, before, now) = loop {
             let bell = self.bell.notified();
             tokio::pin!(bell);
             // Heard from here on: what comes after the look below is not missed.
@@ -187,7 +190,7 @@ impl Hub {
                     _ => false,
                 };
                 // A new window waits for its first snapshot: it has nothing to show without.
-                let ready = moved || (!w.fresh && (!w.events.is_empty() || w.settings_changed));
+                let ready = moved || (!w.fresh && (!w.events.is_empty() || w.settings_changed || w.settings_imported));
                 if ready || last_call {
                     // Never 0, which says "nothing yet".
                     w.batch += 1;
@@ -199,6 +202,7 @@ impl Hub {
                         std::mem::take(&mut w.fresh),
                         w.sent.clone(),
                         std::mem::take(&mut w.settings_changed),
+                        std::mem::take(&mut w.settings_imported),
                         before,
                         latest.filter(|_| moved),
                     );
@@ -211,6 +215,7 @@ impl Hub {
             fresh,
             events,
             settings_changed,
+            settings_imported,
             snapshot: now.map(|now| SnapshotStep::between(before.as_deref(), &now)),
             now: Now::of(&*backend),
         })

@@ -384,6 +384,7 @@ impl TorrentStateLive {
             }
         };
 
+        self.on_piece_write(piece);
         for chunk in self.lengths.iter_chunk_infos(piece) {
             let begin = chunk.offset as usize;
             let block = &data[begin..begin + chunk.size as usize];

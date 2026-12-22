@@ -36,4 +36,9 @@ impl Services {
             .set_disk_options(preallocate, folder, incomplete_ext, move_completed_files)
             .await
     }
+
+    /// The ending of unfinished files (`Engine::set_incomplete_suffix`).
+    pub async fn set_incomplete_suffix(&self, suffix: String) -> Result<()> {
+        self.state.engine.set_incomplete_suffix(suffix).await
+    }
 }

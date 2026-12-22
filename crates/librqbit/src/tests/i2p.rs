@@ -139,17 +139,25 @@ async fn download_from_an_i2p_tracker_over_i2p_only() {
         std::fs::read(&file).unwrap()
     );
 
-    // Only I2P peers, the seeder found through the tracker.
+    // Only I2P peers, and they found each other through the tracker. Either side may dial first:
+    // both announce, and a leecher with no file on the disk is live at once (issue #32), so the
+    // seeder may hear of it first. The side that was dialled sees an incoming peer with no
+    // source, the side that dialled has the tracker as its source; with two peers nothing else
+    // can have told it an I2P address.
     let seen = peers(&handle);
+    let seeder_seen = peers(&seed_handle);
     assert!(!seen.is_empty());
-    for (addr, kind, sources) in &seen {
+    for (addr, kind, _) in &seen {
         assert!(crate::i2p::is_i2p_addr(addr), "{addr} is not an I2P peer");
         assert!(matches!(kind, None | Some(ConnectionKind::I2p)), "{kind:?}");
-        assert_ne!(*sources & crate::PEER_SOURCE_TRACKER, 0);
     }
-    assert!(peers(&seed_handle).iter().all(
+    assert!(seeder_seen.iter().all(
         |(a, k, _)| crate::i2p::is_i2p_addr(a) && matches!(k, None | Some(ConnectionKind::I2p))
     ));
+    assert!(
+        seen.iter().chain(&seeder_seen).any(|(_, _, s)| s & crate::PEER_SOURCE_TRACKER != 0),
+        "neither side found the other through the tracker: {seen:?} {seeder_seen:?}"
+    );
     let b32 = crate::i2p::b32_of(&seen[0].0).unwrap();
     assert_eq!(Some(b32), seeder.i2p_status().unwrap().b32);
 

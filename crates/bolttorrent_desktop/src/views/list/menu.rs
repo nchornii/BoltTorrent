@@ -11,7 +11,10 @@ use crate::{
     theme::glyph,
 };
 
-use super::sort::{filter_label_in, sort_label, sorts, starts};
+use super::{
+    dht_search::can_search_dht,
+    sort::{filter_label_in, sort_label, sorts, starts},
+};
 
 /// What a torrent command does. The row menu offers most of them; the rest (`CopyHash`,
 /// `QueueBottom`) come from Classic's menu bar, the palette and the keyboard.
@@ -40,6 +43,8 @@ pub enum RowAct {
     Remove,
     /// Ask every tracker now.
     Announce,
+    /// Ask the DHT for its peers now: a public torrent only (issue #37).
+    SearchDht,
     CopyName,
     CopyHash,
     /// Category, tags and limits of all the targets in one dialog.
@@ -69,6 +74,10 @@ pub enum RowAct {
     CopyHashV2,
     /// A download waiting for its check gets the next free one (issue #10).
     CheckFirst,
+    /// "Mark as complete…": its files are taken as they are, without a check (issue #29).
+    MarkComplete,
+    /// The start of the tracker addresses of all the targets changes, keys kept (issue #28).
+    ReplaceTrackers,
 }
 
 /// "Copy ›" (qBittorrent 5.3): name, info hashes v1 and v2, magnet link, comment, content
@@ -153,6 +162,12 @@ pub fn playable(t: &Torrent) -> bool {
 /// Super seeding is for torrents that are complete: Air's, and downloads once finished.
 pub fn can_super_seed(t: &Torrent) -> bool {
     t.kind == Kind::Air || t.finished
+}
+
+/// "Mark as complete…" (issue #29): a download that is not complete yet, and not being checked
+/// or moved now.
+pub fn can_mark_complete(t: &Torrent) -> bool {
+    t.kind == Kind::Intake && !t.finished && !t.state.on_files()
 }
 
 /// Force start jumps the queue, and Air never waits in one.
@@ -242,6 +257,13 @@ fn more_menu(t: &Torrent) -> Vec<Entry> {
     if t.kind == Kind::Intake {
         items.push(use_folder_entry());
     }
+    if can_mark_complete(t) {
+        items.push(Entry::Item(row(
+            crate::views::mark_complete::label(),
+            glyph::RECHECK,
+            RowAct::MarkComplete,
+        )));
+    }
     items.extend([
         hinted(
             L("Announce now", "Обновить трекеры"),
@@ -249,10 +271,24 @@ fn more_menu(t: &Torrent) -> Vec<Entry> {
             RowAct::Announce,
             "Ctrl+Shift+U",
         ),
+    ]);
+    if can_search_dht(t) {
+        items.push(Entry::Item(row(
+            L("Search DHT now", "Искать в DHT"),
+            glyph::DHT,
+            RowAct::SearchDht,
+        )));
+    }
+    items.extend([
         Entry::Item(row(
             L("Add peers…", "Добавить пиров…"),
             glyph::ADD_PEER,
             RowAct::AddPeers,
+        )),
+        Entry::Item(row(
+            crate::views::dialogs::replace_trackers::label(),
+            glyph::REPLACE,
+            RowAct::ReplaceTrackers,
         )),
         hinted(
             L("Save .torrent…", "Сохранить .torrent…"),
@@ -424,9 +460,10 @@ pub fn pause_label(t: &Torrent) -> &'static str {
     if starts(t) {
         if t.state == StateName::Error {
             L("Try again", "Попробовать ещё раз")
-        } else if t.state == StateName::Done {
-            L("Keep seeding, no limit", "Раздавать дальше, без предела")
-        } else if t.kind == Kind::Intake && t.finished {
+        } else if crate::stops::asks(t) {
+            // Past its limit it would stop again at once: the click asks first (issue #39).
+            L("Resume seeding…", "Продолжить раздачу…")
+        } else if t.state == StateName::Done || (t.kind == Kind::Intake && t.finished) {
             // Tablo's panel opens the folder of a finished download with its wide button and
             // leaves seeding again to this line (round 13).
             L("Resume seeding", "Продолжить раздачу")
@@ -550,7 +587,7 @@ pub fn row_menu(t: &Torrent, kind: Kind) -> Vec<Entry> {
         ),
         Entry::Sep,
     ]);
-    if t.check_waits() {
+    if t.in_check_line() {
         // Before the separator: beside "Check files", where one looks for it.
         items.insert(
             items.len() - 1,
@@ -818,6 +855,7 @@ mod tests {
             [
                 "Announce now",
                 "Add peers…",
+                "Replace tracker address…",
                 "Save .torrent…",
                 "Start super seeding"
             ]
@@ -883,7 +921,10 @@ mod tests {
         assert!(item(&menu, RowAct::QueueMenu).is_none(), "no place in it");
         let got = whole(&done);
         assert!(got.contains(&"Force start".to_owned()));
-        assert_eq!(got[0], "Keep seeding, no limit");
+        // Its limit raised since: it goes on. Past it, the line asks first (issue #39).
+        assert_eq!(got[0], "Resume seeding");
+        done.limits_hit.ratio = true;
+        assert_eq!(labels(&row_menu(&done, Kind::Intake))[0], "Resume seeding…");
         // A finished download paused by hand: «⋯» is where seeding starts again, as Tablo's
         // panel opens the folder with its wide button.
         let mut stood = torrent("s", Kind::Intake, StateName::Paused);
@@ -908,7 +949,7 @@ mod tests {
         t.sequential = true;
         let more = submenu(&t, RowAct::MoreMenu).unwrap();
         assert_eq!(
-            labels(&more)[4..],
+            labels(&more)[7..],
             [
                 "—",
                 "Download in sequential order",
@@ -924,6 +965,30 @@ mod tests {
         let air = torrent("a", Kind::Air, StateName::Seeding);
         let more = submenu(&air, RowAct::MoreMenu).unwrap();
         assert!(item(&more, RowAct::Sequential).is_none());
+    }
+
+    /// Issue #29: "Mark as complete…" stands under "More" for a download that is not complete,
+    /// beside "Use existing folder…"; never for Air, a finished download or one being checked.
+    #[test]
+    fn an_unfinished_download_can_be_marked_complete_from_more() {
+        let _g = TEST_LOCK.lock();
+        set_lang(Lang::En);
+        let t = torrent("x", Kind::Intake, StateName::Paused);
+        let more = submenu(&t, RowAct::MoreMenu).unwrap();
+        assert_eq!(labels(&more)[1], "Mark as complete…");
+        assert!(item(&more, RowAct::MarkComplete).is_some());
+        let air = torrent("a", Kind::Air, StateName::Seeding);
+        let mut seeding = torrent("s", Kind::Intake, StateName::Seeding);
+        seeding.finished = true;
+        let checking = torrent("c", Kind::Intake, StateName::Checking);
+        for t in [air, seeding, checking] {
+            let more = submenu(&t, RowAct::MoreMenu).unwrap();
+            assert!(item(&more, RowAct::MarkComplete).is_none(), "{}", t.name);
+        }
+        set_lang(Lang::Ru);
+        let more = submenu(&t, RowAct::MoreMenu).unwrap();
+        set_lang(Lang::En);
+        assert_eq!(labels(&more)[1], "Отметить завершённой…");
     }
 
     /// A download waiting for its check offers to go first, beside "Check files"; one being
@@ -947,6 +1012,13 @@ mod tests {
         assert!(item(&row_menu(&t, Kind::Intake), RowAct::CheckFirst).is_none());
         let seeding = torrent("s", Kind::Intake, StateName::Seeding);
         assert!(item(&row_menu(&seeding, Kind::Intake), RowAct::CheckFirst).is_none());
+        // Issue #32: it downloads what is missing, and its files on the disk wait in the line.
+        let mut part = torrent("p", Kind::Intake, StateName::Downloading);
+        assert!(item(&row_menu(&part, Kind::Intake), RowAct::CheckFirst).is_none());
+        part.rest = Some(crate::api::RestRow { bytes: 5, fraction: None });
+        assert!(item(&row_menu(&part, Kind::Intake), RowAct::CheckFirst).is_some());
+        part.rest = Some(crate::api::RestRow { bytes: 5, fraction: Some(0.1) });
+        assert!(item(&row_menu(&part, Kind::Intake), RowAct::CheckFirst).is_none());
     }
 
     #[test]
@@ -1034,6 +1106,16 @@ mod tests {
         let menu = row_menu(&t, Kind::Air);
         assert!(menu.iter().filter(|e| matches!(e, Entry::Item(_))).count() <= 11);
         set_lang(Lang::En);
+    }
+
+    #[test]
+    fn only_a_public_download_offers_a_dht_search() {
+        let offered = |t: &Torrent| item(&submenu(t, RowAct::MoreMenu).unwrap(), RowAct::SearchDht).is_some();
+        let mut t = torrent("x", Kind::Intake, StateName::Downloading);
+        assert!(offered(&t));
+        t.private = true;
+        assert!(!offered(&t));
+        assert!(!offered(&torrent("y", Kind::Air, StateName::Seeding)));
     }
 
     #[test]

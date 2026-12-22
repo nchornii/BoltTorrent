@@ -1,0 +1,43 @@
+name: Translation
+description: A text is wrong, unclear or cut off, or you want BoltTorrent in another language
+labels: ["translation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        BoltTorrent speaks English and Russian. Other languages wait for a translation system that is still to be built: say here which one you would like, and whether you could translate it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it about?
+      multiple: true    # so that GitHub does not fill in the first answer by itself
+      options:
+        - A text is wrong or unclear
+        - A text is cut off or does not fit its place
+        - I would like another language
+    validations:
+      required: true
+  - type: input
+    id: language
+    attributes:
+      label: Language
+      placeholder: "Russian"
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where you see it
+      placeholder: "Settings → Advanced → Checking files"
+  - type: textarea
+    id: text
+    attributes:
+      label: What it says now, and what it should say
+      description: If the text only needs more room, copy it as you see it.
+  - type: upload
+    id: files
+    attributes:
+      label: Screenshots
+    validations:
+      required: false
+      accept: ".png,.jpg,.jpeg,.gif,.webp"

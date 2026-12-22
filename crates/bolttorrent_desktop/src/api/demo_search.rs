@@ -122,7 +122,7 @@ const RESULTS: [(&str, &str, f64, u32, u32, u64); 11] = [
 
 impl DemoPlugins {
     pub fn new() -> Self {
-        let now = web_time::SystemTime::now()
+        let now = crate::clock::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut me = Self {
@@ -297,7 +297,7 @@ impl DemoPlugins {
     }
 
     pub fn start(&mut self, query: &str, category: &str) -> u64 {
-        let now = web_time::SystemTime::now()
+        let now = crate::clock::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let hits: Vec<(Duration, SearchResult)> = self

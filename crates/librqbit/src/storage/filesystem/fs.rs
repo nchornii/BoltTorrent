@@ -98,6 +98,16 @@ impl TorrentStorage for FilesystemStorage {
         Ok(f.lock_read()?.set_len(len)?)
     }
 
+    /// The file `init` opened (and created, when it was not there): its length now.
+    fn length_on_disk(&self, file_id: usize) -> anyhow::Result<Option<u64>> {
+        let f = self.opened_files.get(file_id).context("no such file")?;
+        Ok(Some(f.lock_read()?.metadata()?.len()))
+    }
+
+    fn file_stamp(&self, file_id: usize) -> Option<crate::storage::FileStamp> {
+        crate::storage::FileStamp::of(&*self.opened_files.get(file_id)?.lock_read().ok()?)
+    }
+
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         Ok(Box::new(Self {
             opened_files: self

@@ -17,7 +17,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, Session, create_torrent,
     spawn_utils::BlockingSpawner,
 };
-use bolttorrent_core::{Config, Engine, Kind, SeedState, Source};
+use bolttorrent_core::{AddOptions, AddRequest, Config, Engine, Kind, SeedState, Source};
 use tokio::{io::AsyncReadExt, runtime::Handle};
 
 async fn start(cfg: &Config) -> Engine {
@@ -402,6 +402,91 @@ async fn incomplete_folder_and_qb_ending_across_restarts() {
     source.stop().await;
 }
 
+/// Issue #37: an ending of the user's choice for unfinished files. The file of a running download
+/// is renamed when another is chosen, also when another program holds it for a while; it is found
+/// after a restart, and gets its real name when finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_download_takes_a_chosen_ending() {
+    init_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let tracker = FakeTracker::start().await;
+    let torrent = make_many_pieces(tmp.path(), &tracker).await;
+    let source = serve(&torrent, &tracker).await;
+    let cfg = test_config(tmp.path());
+    let engine = start(&cfg).await;
+    engine.set_disk_options(false, None, true, false).await.unwrap();
+    engine.set_incomplete_suffix(".part".into()).await.unwrap();
+    let done = tmp.path().join("done");
+    let hash = engine
+        .add_request(bolttorrent_core::AddRequest {
+            start_paused: true,
+            ..intake(Source::File(torrent.torrent_file.clone()), done.clone())
+        })
+        .await
+        .unwrap();
+    engine
+        .set_torrent_limits(&hash, None, Some(64), None)
+        .await
+        .unwrap();
+    engine.set_paused(&hash, false).await.unwrap();
+    let part = done.join("pieces.bin.part");
+    wait_until("some pieces", 20, || row(&engine, &hash).progress_bytes > 0).await;
+    assert!(part.exists(), "an unfinished file has the chosen ending");
+    assert!(!done.join("pieces.bin.!qB").exists());
+
+    // While a program that does not let it be renamed has it open, the file keeps its name, and
+    // the download goes on.
+    let bt = done.join("pieces.bin.!bt");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&part)
+            .unwrap();
+        engine.set_incomplete_suffix(".!bt".into()).await.unwrap();
+        let had = row(&engine, &hash).progress_bytes;
+        wait_until("more pieces while it is held", 20, || {
+            row(&engine, &hash).progress_bytes > had
+        })
+        .await;
+        assert!(part.exists() && !bt.exists());
+        drop(held);
+    }
+    #[cfg(not(windows))]
+    engine.set_incomplete_suffix(".!bt".into()).await.unwrap();
+    wait_until("renamed as it downloads", 20, || bt.exists() && !part.exists()).await;
+    assert!(!row(&engine, &hash).finished);
+
+    engine.shutdown().await;
+    let engine = start(&cfg).await;
+    engine.set_paused(&hash, false).await.ok();
+    wait_until("resumed with its pieces", 20, || {
+        let r = row(&engine, &hash);
+        r.state == SeedState::Downloading && r.progress_bytes > 0
+    })
+    .await;
+    assert!(bt.exists(), "found again under its ending");
+    engine
+        .set_torrent_limits(&hash, None, None, None)
+        .await
+        .unwrap();
+    let real = done.join("pieces.bin");
+    wait_until("finished under its real name", 40, || {
+        row(&engine, &hash).finished && real.exists()
+    })
+    .await;
+    assert!(!bt.exists() && !part.exists());
+    assert_eq!(
+        std::fs::read(&real).unwrap(),
+        std::fs::read(&torrent.source_file).unwrap()
+    );
+    engine.shutdown().await;
+    source.stop().await;
+}
+
 fn file_path(engine: &Engine, hash: &str, index: usize) -> Vec<String> {
     engine
         .files(hash)
@@ -557,4 +642,113 @@ async fn renamed_files_and_folders_survive_recheck_restart_and_move() {
     assert_eq!(row(&engine, &air.hash).kind, Kind::Air);
     engine.shutdown().await;
     source.stop().await;
+}
+
+/// Every file under `root`, its path inside it with "/".
+fn all_files(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else {
+                let inside = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.push(inside.replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// Issue #40: names chosen before the add are the files' names from the first byte, with the
+/// ending of unfinished files in the folder for them, then in the download's own folder; across a
+/// restart, a recheck, a rename and a removal with files. Files already there under those names
+/// are found and not downloaded again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_chosen_at_the_add_hold_from_the_first_byte() {
+    init_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let tracker = FakeTracker::start().await;
+    let release = make_release(tmp.path(), &tracker.url()).await;
+    let torrent = write_torrent(tmp.path(), &release);
+    let cfg = test_config(tmp.path());
+    let engine = start(&cfg).await;
+    let (inc, dl) = (tmp.path().join("inc"), tmp.path().join("dl"));
+    engine.set_disk_options(false, Some(inc.clone()), true, false).await.unwrap();
+
+    let preview = engine.preview(Source::File(torrent.clone()), None).await.unwrap();
+    let index = |own: &str| preview.files.iter().find(|f| f.path.join("/") == own).unwrap().index;
+    let (a, b, notes) = (index("a.bin"), index("sub/b.bin"), index("notes.txt"));
+    let path = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+    let add = || AddRequest {
+        opts: AddOptions {
+            renames: [(a, path("Фильм.bin")), (b, path("Extras/b2.bin"))].into(),
+            ..AddOptions::default()
+        },
+        ..intake(Source::File(torrent.clone()), dl.clone())
+    };
+    let hash = engine.add_request(add()).await.unwrap();
+    assert_eq!(hash, release.info_hash, "the torrent is the same");
+    // Nobody has it yet: its files wait at their size, by the new names only.
+    let waiting = ["Extras/b2.bin.!qB", "notes.txt.!qB", "Фильм.bin.!qB"];
+    let waiting = waiting.map(|f| format!("Release.2026/{f}"));
+    wait_until("the files are made", 20, || all_files(&inc) == waiting).await;
+    assert_eq!(file_path(&engine, &hash, a), ["Фильм.bin"]);
+    assert_eq!(file_path(&engine, &hash, b), ["Extras", "b2.bin"]);
+    assert_eq!(file_path(&engine, &hash, notes), ["notes.txt"]);
+
+    let source = serve_release(&release, &tracker).await;
+    engine.reannounce(&hash).unwrap();
+    wait_until("downloaded and moved", 60, || {
+        let r = row(&engine, &hash);
+        r.finished && r.folder == dl.join("Release.2026") && r.state == SeedState::Seeding
+    })
+    .await;
+    let done = ["Extras/b2.bin", "notes.txt", "Фильм.bin"].map(|f| format!("Release.2026/{f}"));
+    let whole = |engine: &Engine| {
+        assert_eq!(all_files(&dl), done);
+        for (index, own) in [(a, "a.bin"), (b, "sub/b.bin"), (notes, "notes.txt")] {
+            let file = dl.join("Release.2026").join(file_path(engine, &hash, index).join("/"));
+            let data = &release.files.iter().find(|(p, _)| p == Path::new(own)).unwrap().1;
+            assert!(std::fs::read(&file).unwrap() == *data, "{}", file.display());
+        }
+    };
+    whole(&engine);
+    assert!(all_files(&inc).is_empty());
+
+    // The list has the names after a restart, and the check reads the files by them.
+    engine.shutdown().await;
+    let engine = start(&cfg).await;
+    engine.recheck(&hash).await.unwrap();
+    wait_until("checked again and complete", 30, || {
+        let r = row(&engine, &hash);
+        r.finished && r.state == SeedState::Seeding
+    })
+    .await;
+    whole(&engine);
+    engine
+        .rename_path(&hash, path("Extras/b2.bin"), "b3.bin".into())
+        .await
+        .unwrap();
+    assert!(dl.join("Release.2026/Extras/b3.bin").is_file());
+    engine
+        .rename_path(&hash, path("Extras/b3.bin"), "b2.bin".into())
+        .await
+        .unwrap();
+
+    // Removed from the list only and added again with these names: everything is there already.
+    engine.remove(&hash, false).await.unwrap();
+    source.stop().await;
+    engine.add_request(add()).await.unwrap();
+    wait_until("found in place", 30, || row(&engine, &hash).finished).await;
+    let r = row(&engine, &hash);
+    assert_eq!((r.folder, r.downloaded_bytes), (dl.join("Release.2026"), 0));
+    whole(&engine);
+    engine.remove(&hash, true).await.unwrap();
+    wait_until("the files are gone", 20, || !dl.join("Release.2026").exists()).await;
+    assert!(all_files(&inc).is_empty());
+    engine.shutdown().await;
 }

@@ -94,6 +94,8 @@ actions!(
         OpenRss,
         /// Ctrl+K
         OpenSearch,
+        /// «Remote qBittorrent» (issue #16)
+        OpenRemote,
         /// Ctrl+Shift+N
         OpenCreate,
         /// Ctrl+Shift+Q
@@ -178,6 +180,8 @@ pub struct AppView {
     create: Entity<CreateView>,
     remove: Entity<RemoveView>,
     add_peers: Entity<AddPeersView>,
+    replace_trackers: Entity<crate::views::dialogs::replace_trackers::ReplaceTrackersView>,
+    settings_file: Entity<crate::views::dialogs::settings_file::SettingsFileView>,
     session_stats: Entity<crate::views::dialogs::session_stats::SessionStatsView>,
     health: Entity<crate::views::dialogs::health::HealthView>,
     links: Entity<LinksView>,
@@ -186,6 +190,7 @@ pub struct AppView {
     settings: Entity<SettingsView>,
     rss: Entity<RssView>,
     search: Entity<SearchView>,
+    remote: Entity<crate::views::remote::RemoteScreen>,
     plugins: Entity<PluginsDialog>,
     palette: Entity<PaletteView>,
     achievements: Entity<AchievementsView>,
@@ -246,8 +251,10 @@ impl AppView {
         // above the root's context when there is none) until something is clicked. The focus
         // goes to the nearest part around it that is still there, else to the window.
         let focus_back = cx.on_focus_lost(window, |this, window, cx| {
-            let back = window
-                .focus_lost_restore_target(cx)
+            // The page of another computer has a place of its own for it: its list.
+            let home = this.remote.read(cx).home();
+            let back = home
+                .or_else(|| window.focus_lost_restore_target(cx))
                 .unwrap_or_else(|| this.focus.clone());
             window.focus(&back, cx);
         });
@@ -275,6 +282,12 @@ impl AppView {
             create: cx.new(|cx| CreateView::new(m.clone(), cx)),
             remove: cx.new(|cx| RemoveView::new(m.clone(), cx)),
             add_peers: cx.new(|cx| AddPeersView::new(m.clone(), cx)),
+            replace_trackers: cx.new(|cx| {
+                crate::views::dialogs::replace_trackers::ReplaceTrackersView::new(m.clone(), cx)
+            }),
+            settings_file: cx.new(|cx| {
+                crate::views::dialogs::settings_file::SettingsFileView::new(m.clone(), cx)
+            }),
             session_stats: cx.new(|cx| {
                 crate::views::dialogs::session_stats::SessionStatsView::new(m.clone(), cx)
             }),
@@ -285,6 +298,7 @@ impl AppView {
             settings: settings.clone(),
             rss: cx.new(|cx| RssView::new(m.clone(), cx)),
             search: cx.new(|cx| SearchView::new(m.clone(), cx)),
+            remote: cx.new(|cx| crate::views::remote::RemoteScreen::new(m.clone(), cx)),
             plugins: cx.new(|cx| PluginsDialog::new(m.clone(), cx)),
             palette: cx.new(|cx| PaletteView::new(m.clone(), cx).with_settings(settings, cx)),
             achievements: cx.new(|cx| AchievementsView::new(m.clone(), cx)),
@@ -411,6 +425,14 @@ impl AppView {
                 });
             }
             theme::apply(cx, dark, want.1, mica, want.2, &want.3);
+            // Bigger text in the smallest window of a Mac: the window takes the room for it.
+            let (now, min) = (window.viewport_size(), sz::window_min(want.3.text_scale()));
+            if self.applied.as_ref().is_some_and(|a| a.3.text_size < want.3.text_size)
+                && (now.width < px(min.0) || now.height < px(min.1))
+                && theme::on_mac()
+            {
+                window.resize(size(now.width.max(px(min.0)), now.height.max(px(min.1))));
+            }
             self.applied = Some(want);
             // Fonts and sizes reach every view, not only those that watch the model.
             cx.refresh_windows();
@@ -439,6 +461,12 @@ impl AppView {
             return;
         }
         if m.win.locked || m.picking_look {
+            return;
+        }
+        if m.remote_on_top() {
+            // They go to the server on screen, not to this computer.
+            let paths = paths.paths().to_vec();
+            self.remote.update(cx, |r, cx| r.take_files(&paths, window, cx));
             return;
         }
         let mut items: Vec<String> = paths
@@ -651,12 +679,12 @@ impl Render for AppView {
         let model = self.model.clone();
         // "Show speed in title bar" (Behaviour).
         crate::views::session_ctl::sync_title(window, &model, cx);
-        let (ready, look, stats_open) = {
+        let (ready, look, stats_open, remote) = {
             let m = self.model.read(cx);
-            (m.snap.is_some(), m.look(), m.stats_open)
+            (m.snap.is_some(), m.look(), m.stats_open, m.remote_open)
         };
 
-        let body = if look == Look::Classic {
+        let body = if look == Look::Classic || remote {
             div()
         } else if ready {
             // Tablo: the tiles over the list, the inspector the full height beside them (on the
@@ -752,7 +780,11 @@ impl Render for AppView {
                 )
                 .child(body),
         };
-        let layout = if switched {
+        let layout = if remote {
+            // Another machine's page stands in place of all that is about this one.
+            let page = div().flex_1().min_h_0().flex().flex_col().child(self.remote.clone());
+            motion::enter_fade(page, "remote-in", motion::PAGE).into_any_element()
+        } else if switched {
             motion::enter_fade(
                 layout,
                 gpui_kit::SharedString::from(format!("look-in-{}", look.as_str())),
@@ -774,7 +806,8 @@ impl Render for AppView {
             .dropping
             .render(&self.model, modal, look, window, cx)
             .map(|d| {
-                d.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let to = self.model.read(cx).remote_on_top().then(|| self.remote.read(cx).drop_card(&p));
+                d.children(to.flatten()).on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                     this.on_drop(paths, window, cx)
                 }))
             });
@@ -868,6 +901,11 @@ impl Render for AppView {
                     this.model.update(cx, |m, cx| m.open_search(true, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenRemote, _, cx| {
+                if this.free(cx) {
+                    this.model.update(cx, |m, cx| m.open_remote(true, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenCreate, _, cx| {
                 if this.free(cx) {
                     this.model.update(cx, |m, cx| m.open_create(true, cx));
@@ -924,22 +962,27 @@ impl Render for AppView {
             .child(layout)
             // The drawer, when Tablo has no column for the details (the inspector hidden).
             .when(
-                look == Look::Tablo && !self.model.read(cx).tablo_panel_column(),
+                look == Look::Tablo && !remote && !self.model.read(cx).tablo_panel_column(),
                 |this| this.child(self.details.clone()),
             )
             .child(self.fixes.clone())
             .child(self.remove.clone())
             .child(self.add_peers.clone())
+            .child(self.replace_trackers.clone())
             .child(self.session_stats.clone())
             // Under the journal and the settings it opens: closing them comes back to it.
             .child(self.health.clone())
             .child(self.links.clone())
             .child(self.edit.clone())
             .child(self.settings.clone())
+            // Over the settings, where its buttons are.
+            .child(self.settings_file.clone())
             .child(self.create.clone())
             .child(self.logs.clone())
             .child(self.rss.clone())
             .child(self.search.clone())
+            // Closed, it draws nothing; it is asked all the same, to see that it was closed.
+            .when(!remote, |this| this.child(self.remote.clone()))
             .child(self.plugins.clone())
             // Over the dialogs it can open from (a .torrent opened in Explorer or a second
             // launch while one of them is open): never behind them. Awards stay over it: a
@@ -1109,7 +1152,7 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
             // Size and display are chosen together: with several monitors of different scale
             // GPUI throws a size away that does not belong to the display the window opens on.
             let (w, h) = o.size;
-            let (min_w, min_h) = sz::window_min();
+            let (min_w, min_h) = sz::window_min(o.prefs.appearance.text_scale());
             // The real window opens where it was last time, as big, maximised if it was, on
             // the display it was on (`AppView::placement_changed`). A display that is gone, or
             // a place off it (GPUI checks), opens it in the middle of the main one. Pictures,
@@ -1363,6 +1406,10 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                                     cx.update(|cx| live.sync_tray(offscreen, cx));
                                     model.update(cx, |m, cx| m.refresh_app_settings(cx));
                                 }
+                                WindowAction::SettingsImported => {
+                                    model.update(cx, |m, cx| m.settings_imported(cx));
+                                    cx.update(|cx| live.sync_tray(offscreen, cx));
+                                }
                                 WindowAction::Quit => {
                                     // "Confirm on exit" (Behaviour): the window comes up and asks.
                                     let ask = cx.update(|cx| {
@@ -1593,7 +1640,10 @@ fn paused_from_the_tray(
     let what = pause_what(pause);
     if !m.shown {
         let trouble = match &result {
-            Ok(batch) => batch_trouble(m, what, batch),
+            Ok(batch) => batch_trouble(m, what, batch).or_else(|| {
+                let left = batch.past_limit.len();
+                (left > 0).then(|| crate::stops::left_text(left))
+            }),
             Err(e) => Some(format!("{what}: {}", crate::present::engine_text(&format!("{e:#}")))),
         };
         if let Some(text) = trouble {

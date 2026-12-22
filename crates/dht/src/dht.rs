@@ -18,6 +18,7 @@ use crate::{
     },
     peer_store::PeerStore,
     routing_table::{InsertResult, NodeStatus, RoutingTable},
+    search::{Counters, FoundByHand, Round, RoundTold, Running, Search, SearchNow, Searches},
 };
 use bencode::ByteBufOwned;
 use dashmap::DashMap;
@@ -46,13 +47,28 @@ fn now() -> Instant {
     Instant::now()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DhtStats {
     #[serde(serialize_with = "crate::utils::serialize_id20")]
     pub id: Id20,
     pub outstanding_requests: usize,
     pub routing_table_size: usize,
     pub routing_table_size_v6: usize,
+    /// BoltTorrent (issue #37): the buckets of the IPv4 and IPv6 routing tables.
+    pub buckets: usize,
+    pub buckets_v6: usize,
+    /// Info hashes whose peers are searched for (a hybrid torrent is two).
+    pub searched_hashes: usize,
+    /// Lookups (an info hash in one address family) asking nodes now, and the rounds of them
+    /// started since the DHT started, those started by hand apart.
+    pub lookups_running: usize,
+    pub lookup_rounds: u64,
+    pub manual_rounds: u64,
+    /// UDP datagrams sent and received, and their bytes (without the IP and UDP headers).
+    pub sent_bytes: u64,
+    pub sent_packets: u64,
+    pub received_bytes: u64,
+    pub received_packets: u64,
 }
 
 struct OutstandingRequest {
@@ -194,17 +210,31 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
     peer_tx: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
     node_tx: tokio::sync::mpsc::UnboundedSender<(Option<Id20>, SocketAddr, usize)>,
     callbacks: C,
+    /// BoltTorrent (issue #37): what the round going on has found.
+    round: parking_lot::Mutex<Round>,
 }
 
 pub struct RequestPeersStream {
     rx: tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
     cancel_join_handle_v4: tokio::task::JoinHandle<()>,
     cancel_join_handle_v6: tokio::task::JoinHandle<()>,
+    /// BoltTorrent: what `DhtState::search_now` wakes; listed in `DhtState::searches` while the
+    /// stream lives.
+    dht: Arc<DhtState>,
+    info_hash: Id20,
+    search: Arc<Search>,
 }
 
 impl RequestPeersStream {
-    fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
+    fn new(
+        dht: Arc<DhtState>,
+        info_hash: Id20,
+        announce_port: Option<u16>,
+        told: Option<RoundTold>,
+    ) -> Self {
         let (peer_tx, peer_rx) = unbounded_channel();
+        let search = Search::new();
+        dht.searches.add(info_hash, search.clone());
         let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
             let (node_tx, node_rx) = unbounded_channel();
             let rp = Arc::new(RecursiveRequest {
@@ -223,17 +253,21 @@ impl RequestPeersStream {
                     .unwrap(),
                     announce_port,
                 },
+                round: Default::default(),
             });
-            rp.request_peers_forever(node_rx, is_v4)
+            rp.request_peers_forever(node_rx, is_v4, search.clone(), told.clone())
         };
 
         let v4 = make(true, dht.clone(), peer_tx.clone());
-        let v6 = make(false, dht, peer_tx);
+        let v6 = make(false, dht.clone(), peer_tx);
 
         Self {
             rx: peer_rx,
             cancel_join_handle_v4: v4,
             cancel_join_handle_v6: v6,
+            dht,
+            info_hash,
+            search,
         }
     }
 }
@@ -242,6 +276,7 @@ impl Drop for RequestPeersStream {
     fn drop(&mut self) {
         self.cancel_join_handle_v4.abort();
         self.cancel_join_handle_v6.abort();
+        self.dht.searches.remove(self.info_hash, &self.search);
     }
 }
 
@@ -274,6 +309,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
             peer_tx: unbounded_channel().0,
             node_tx,
             callbacks: RecursiveRequestCallbacksFindNodes {},
+            round: Default::default(),
         };
 
         let request_one = |id, addr, depth| {
@@ -347,6 +383,8 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         self: &Arc<Self>,
         mut node_rx: tokio::sync::mpsc::UnboundedReceiver<(Option<Id20>, SocketAddr, usize)>,
         is_v4: bool,
+        search: Arc<Search>,
+        told: Option<RoundTold>,
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         spawn(
@@ -354,18 +392,43 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
             "get_peers",
             async move {
                 let this = &this;
+                let family = search.family(is_v4);
+                let counters = &this.dht.counters;
                 // Looper adds root nodes to the queue again and again.
                 let looper = {
                     async move {
                         let mut round = 0;
+                        // BoltTorrent: a round asked for by hand (`DhtState::search_now`) leaves
+                        // the schedule of the others as it was.
+                        let mut by_hand = false;
                         loop {
                             trace!("round {}", round);
                             let woken = this.dht.woken.notified();
-                            let sleep = match this.get_peers_root(is_v4) {
+                            let manual = family.wake.notified();
+                            if by_hand {
+                                let hand = family.by_hand.lock().take();
+                                this.round.lock().start_by_hand(hand);
+                            }
+                            let sent = this.get_peers_root(is_v4);
+                            if by_hand && !matches!(sent, Ok(n) if n > 0) {
+                                // The table has emptied since: nobody was asked.
+                                *this.round.lock() = Round::default();
+                            }
+                            if let Ok(n) = sent
+                                && n > 0
+                            {
+                                counters.rounds.fetch_add(1, Ordering::Relaxed);
+                                if by_hand {
+                                    counters.manual_rounds.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            let sleep = match sent {
                                 Ok(0) => Duration::from_secs(1),
                                 Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
                                 Ok(_) => {
-                                    round += 1;
+                                    if !by_hand {
+                                        round += 1;
+                                    }
                                     requery_in(round)
                                 }
                                 Err(e) => {
@@ -373,9 +436,11 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                                     return Err::<(), crate::Error>(e);
                                 }
                             };
+                            by_hand = false;
                             tokio::select! {
                                 _ = tokio::time::sleep(sleep) => {}
                                 _ = woken => round = 0,
+                                _ = manual => by_hand = true,
                             }
                         }
                     }
@@ -383,6 +448,9 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                 tokio::pin!(looper);
 
                 let mut futs = FuturesUnordered::new();
+                // Whether this lookup is asking nodes: from the first request of a round until
+                // the last one is answered or timed out.
+                let mut running = Running::new(counters, family);
                 loop {
                     tokio::select! {
                         addr = node_rx.recv() => {
@@ -396,6 +464,13 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         Some(_) = futs.next(), if !futs.is_empty() => {}
                         r = &mut looper => {
                             return r
+                        }
+                    }
+                    // The nodes an answer named wait in `node_rx`: the round goes on with them.
+                    if running.set(!futs.is_empty() || !node_rx.is_empty()) {
+                        let round = std::mem::take(&mut *this.round.lock());
+                        if let (Some(told), Some(found)) = (&told, round.scheduled()) {
+                            told(found);
                         }
                     }
                 }
@@ -464,6 +539,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 
         if let Some(peers) = response.values {
             for peer in peers {
+                self.round.lock().add(peer.0);
                 self.peer_tx.send(peer.0).ok().ok_or(Error::ReceiverDead)?;
             }
         }
@@ -604,6 +680,9 @@ pub struct DhtState {
 
     /// BoltTorrent: see [`DhtState::wake`].
     woken: tokio::sync::Notify,
+    /// BoltTorrent: traffic and lookups (`DhtStats`), and the running peer searches.
+    counters: Counters,
+    searches: Searches,
 
     pub(crate) peer_store: PeerStore,
 }
@@ -632,6 +711,8 @@ impl DhtState {
             peer_store,
             cancellation_token,
             woken: Default::default(),
+            counters: Default::default(),
+            searches: Default::default(),
         }
     }
 
@@ -946,11 +1027,31 @@ impl DhtState {
     }
 
     pub fn get_stats(&self) -> DhtStats {
+        let (routing_table_size, buckets) = {
+            let t = self.routing_table_v4.read();
+            (t.len(), t.iter_buckets().count())
+        };
+        let (routing_table_size_v6, buckets_v6) = {
+            let t = self.routing_table_v6.read();
+            (t.len(), t.iter_buckets().count())
+        };
+        let c = &self.counters;
+        let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         DhtStats {
             id: self.id,
             outstanding_requests: self.inflight_by_transaction_id.len(),
-            routing_table_size: self.routing_table_v4.read().len(),
-            routing_table_size_v6: self.routing_table_v6.read().len(),
+            routing_table_size,
+            routing_table_size_v6,
+            buckets,
+            buckets_v6,
+            searched_hashes: self.searches.hashes(),
+            lookups_running: c.running.load(Ordering::Relaxed),
+            lookup_rounds: get(&c.rounds),
+            manual_rounds: get(&c.manual_rounds),
+            sent_bytes: get(&c.sent_bytes),
+            sent_packets: get(&c.sent_packets),
+            received_bytes: get(&c.received_bytes),
+            received_packets: get(&c.received_packets),
         }
     }
 }
@@ -1260,10 +1361,13 @@ impl DhtWorker {
                     message.kind,
                 )
                 .unwrap();
-                if let Err(e) = socket.send_to(&buf, addr).await {
-                    debug!("error sending to {addr}: {e:#}");
-                    if let Some(tid) = our_tid {
-                        self.on_send_error(tid, addr, Error::Send(e));
+                match socket.send_to(&buf, addr).await {
+                    Ok(_) => self.dht.counters.sent(buf.len()),
+                    Err(e) => {
+                        debug!("error sending to {addr}: {e:#}");
+                        if let Some(tid) = our_tid {
+                            self.on_send_error(tid, addr, Error::Send(e));
+                        }
                     }
                 }
             }
@@ -1292,6 +1396,7 @@ impl DhtWorker {
                     Err(e) => return Err(Error::Recv(e)),
                 };
                 errors = 0;
+                self.dht.counters.received(size);
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
                     Ok(msg) => match output_tx.send((msg, addr)).await {
                         Ok(_) => {}
@@ -1466,7 +1571,18 @@ impl DhtState {
         info_hash: Id20,
         announce_port: Option<u16>,
     ) -> RequestPeersStream {
-        RequestPeersStream::new(self.clone(), info_hash, announce_port)
+        RequestPeersStream::new(self.clone(), info_hash, announce_port, None)
+    }
+
+    /// BoltTorrent (issue #37): `get_peers` that tells `told` how many peers each of its rounds
+    /// found.
+    pub fn get_peers_told(
+        self: &Arc<Self>,
+        info_hash: Id20,
+        announce_port: Option<u16>,
+        told: RoundTold,
+    ) -> RequestPeersStream {
+        RequestPeersStream::new(self.clone(), info_hash, announce_port, Some(told))
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
@@ -1481,6 +1597,21 @@ impl DhtState {
 
     pub fn stats(&self) -> DhtStats {
         self.get_stats()
+    }
+
+    /// BoltTorrent (issue #37): asks the nodes for the peers of `info_hash` now, in the lookups
+    /// its torrent runs, without waiting for their next round and without waking any other
+    /// torrent. It starts nothing for a hash the DHT does not look for: a private torrent never
+    /// has a lookup, nor one that is not running. Clicks while a round of it still asks, or
+    /// within `MANUAL_SEARCH_GAP` of the last one, start nothing more, and at most
+    /// `MANUAL_SEARCHES_AT_ONCE` torrents are searched for by hand at one time. A search that
+    /// started comes with the peers it finds.
+    pub fn search_now(&self, info_hash: Id20) -> (SearchNow, Option<FoundByHand>) {
+        let families = [
+            self.routing_table_v4.read().len() > 0,
+            self.routing_table_v6.read().len() > 0,
+        ];
+        self.searches.search_now(info_hash, families, now())
     }
 
     pub fn with_routing_tables<R, F: FnOnce(&RoutingTable, &RoutingTable) -> R>(&self, f: F) -> R {
@@ -1665,6 +1796,167 @@ mod tests {
         assert_eq!(split_host_port("[::1]:6881"), Some(("::1", 6881)));
         assert_eq!(split_host_port("no-port"), None);
         assert_eq!(split_host_port(":6881"), None);
+    }
+
+    /// Issue #37: a search by hand asks the nodes about its own torrent once more, at once; the
+    /// other torrent's lookup sleeps until its round is due. The counters agree with the
+    /// datagrams the node saw and with the table the DHT started from. Only a node on this
+    /// computer is asked.
+    #[tokio::test]
+    async fn a_search_by_hand_asks_again_for_its_own_torrent_only() {
+        use std::{
+            collections::HashMap,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+            },
+        };
+
+        use librqbit_core::compact_ip::Compact;
+
+        use crate::{
+            Id20, SearchNow,
+            bprotocol::Response,
+            routing_table::RoutingTable,
+        };
+
+        #[derive(Default)]
+        struct Seen {
+            get_peers: parking_lot::Mutex<HashMap<Id20, usize>>,
+            in_bytes: AtomicU64,
+            out_bytes: AtomicU64,
+        }
+
+        let node = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let node_addr = node.local_addr().unwrap();
+        let seen = Arc::new(Seen::default());
+        // Answers every query with no closer nodes, and get_peers with the same two peers.
+        let peers: [SocketAddr; 2] = [([10, 0, 0, 1], 1000).into(), ([10, 0, 0, 2], 2000).into()];
+        let answering = tokio::spawn({
+            let (node, seen) = (node.clone(), seen.clone());
+            async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok((len, from)) = node.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    seen.in_bytes.fetch_add(len as u64, Ordering::SeqCst);
+                    let Ok(msg) = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len])
+                    else {
+                        continue;
+                    };
+                    let values = match &msg.kind {
+                        MessageKind::GetPeersRequest(r) => {
+                            *seen.get_peers.lock().entry(r.info_hash).or_default() += 1;
+                            Some(peers.iter().map(|p| Compact(*p)).collect())
+                        }
+                        MessageKind::Response(_) | MessageKind::Error(_) => continue,
+                        _ => None,
+                    };
+                    let mut out = Vec::new();
+                    bprotocol::serialize_message(
+                        &mut out,
+                        msg.transaction_id,
+                        None,
+                        None,
+                        MessageKind::Response(Response {
+                            id: Id20::new([0x80; 20]),
+                            values,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                    if node.send_to(&out, from).await.is_ok() {
+                        seen.out_bytes.fetch_add(out.len() as u64, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let our_id = Id20::new([1; 20]);
+        let mut table = RoutingTable::new(our_id, None);
+        // Eight nodes: a full round, so the next one is a minute away.
+        for i in 0..8u8 {
+            table.add_node(Id20::new([0x80 + i; 20]), node_addr);
+        }
+        let buckets = table.iter_buckets().count();
+        let dht = DhtState::with_config(DhtConfig {
+            peer_id: Some(our_id),
+            listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
+            bootstrap_addrs: Some(Vec::new()),
+            routing_table: Some(table),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let (a, b) = (Id20::new([0x81; 20]), Id20::new([0x82; 20]));
+        let asked = |h: &Id20| seen.get_peers.lock().get(h).copied().unwrap_or(0);
+        async fn until(what: &str, mut f: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !f() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        assert_eq!(dht.search_now(a).0, SearchNow::NotSearching);
+        let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let stream_a = dht.get_peers_told(a, None, {
+            let told = told.clone();
+            Arc::new(move |found| told.lock().push(found))
+        });
+        let _stream_b = dht.get_peers(b, None);
+        until("the first rounds", || {
+            asked(&a) == 8 && asked(&b) == 8 && dht.stats().lookups_running == 0
+        })
+        .await;
+        let first = dht.stats();
+        assert_eq!(first.searched_hashes, 2);
+        assert_eq!(first.lookup_rounds, 2);
+        assert_eq!(first.manual_rounds, 0);
+        assert_eq!((first.routing_table_size, first.buckets), (8, buckets));
+        assert_eq!((first.routing_table_size_v6, first.buckets_v6), (0, 1));
+
+        // Eight nodes named the same two peers: two found.
+        until("what the first round found", || *told.lock() == [2]).await;
+
+        // Only the IPv4 table has nodes: one lookup.
+        let (started, found) = dht.search_now(a);
+        assert_eq!(started, SearchNow::Started { lookups: 1 });
+        // Its peers come to the one who started it, and end with the round.
+        let mut found = found.unwrap();
+        let mut by_hand = Vec::new();
+        while let Some(peer) = found.next().await {
+            by_hand.push(peer);
+        }
+        assert_eq!(by_hand.len(), 16);
+        by_hand.sort();
+        by_hand.dedup();
+        assert_eq!(by_hand, peers);
+        assert_eq!(*told.lock(), [2], "not told as a round of its own");
+        until("the round by hand", || asked(&a) == 16).await;
+        until("its end", || dht.stats().lookups_running == 0).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((asked(&a), asked(&b)), (16, 8), "b sleeps, a asked once more");
+        let after = dht.stats();
+        assert_eq!((after.lookup_rounds, after.manual_rounds), (3, 1));
+        assert!(matches!(dht.search_now(a).0, SearchNow::TooSoon { .. }));
+
+        until("the bytes on both sides agree", || {
+            let s = dht.stats();
+            s.sent_bytes == seen.in_bytes.load(Ordering::SeqCst)
+                && s.received_bytes == seen.out_bytes.load(Ordering::SeqCst)
+        })
+        .await;
+        let s = dht.stats();
+        assert!(s.sent_packets >= 24 && s.received_packets >= 24, "{s:?}");
+
+        // A torrent that stops searching is gone from the DHT's list.
+        drop(stream_a);
+        assert_eq!(dht.stats().searched_hashes, 1);
+        assert_eq!(dht.search_now(a).0, SearchNow::NotSearching);
+        answering.abort();
     }
 
     // On Windows, a datagram longer than the receive buffer makes recv_from fail with

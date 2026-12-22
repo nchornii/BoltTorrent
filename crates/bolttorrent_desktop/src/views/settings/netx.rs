@@ -147,7 +147,7 @@ fn bad_lines(text: &str) -> Vec<usize> {
 }
 
 fn ago_text(unix: u64) -> String {
-    let now = web_time::SystemTime::now()
+    let now = crate::clock::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mins = now.saturating_sub(unix) / 60;
@@ -694,7 +694,9 @@ impl SettingsView {
                 NetBox::Url,
                 L("List address", "Адрес списка"),
                 url_hint,
-                "https://…/trackers.txt",
+                // Said as a text, so that the check of cut words knows its "…" for its own (a Mac has
+                // another one that begins the same).
+                L("https://…/trackers.txt", "https://…/trackers.txt"),
                 Look::Text(300.),
                 Some(url_on),
                 s,

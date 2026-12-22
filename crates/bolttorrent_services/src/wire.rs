@@ -40,6 +40,7 @@ pub struct TrackerDto {
     next_announce_secs: Option<u64>,
     error: Option<String>,
     contacted: bool,
+    updating: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -66,6 +67,8 @@ pub struct TorrentDto {
     kind: KindDto,
     state: &'static str,
     check_fraction: Option<f32>,
+    /// Issue #32: bytes of a running download that are on the disk but not checked yet.
+    unchecked_bytes: u64,
     total_bytes: u64,
     selected_bytes: u64,
     progress_bytes: u64,
@@ -143,10 +146,14 @@ pub struct SettingsDto {
     intake_encryption: &'static str,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CategoryDto {
     pub name: String,
     pub folder: Option<String>,
+    /// Its options; a page of an older build sends none, and the category keeps following the
+    /// global ones.
+    #[serde(flatten, default)]
+    pub rules: bolttorrent_core::CategoryRules,
 }
 
 impl From<&Category> for CategoryDto {
@@ -154,6 +161,7 @@ impl From<&Category> for CategoryDto {
         Self {
             name: c.name.clone(),
             folder: c.folder.as_ref().map(|f| f.display().to_string()),
+            rules: c.rules.clone(),
         }
     }
 }
@@ -166,6 +174,7 @@ impl From<CategoryDto> for Category {
                 .folder
                 .filter(|f| !f.trim().is_empty())
                 .map(std::path::PathBuf::from),
+            rules: c.rules,
         }
     }
 }
@@ -237,6 +246,7 @@ pub fn torrent(t: &TorrentRow, content: &'static str) -> TorrentDto {
         kind: t.kind.into(),
         state,
         check_fraction,
+        unchecked_bytes: t.rest.map_or(0, |r| r.bytes),
         total_bytes: t.total_bytes,
         selected_bytes: t.selected_bytes,
         progress_bytes: t.progress_bytes,
@@ -269,6 +279,7 @@ pub fn torrent(t: &TorrentRow, content: &'static str) -> TorrentDto {
                 next_announce_secs: x.next_announce_secs,
                 error: x.error.clone(),
                 contacted: x.contacted,
+                updating: x.updating,
             })
             .collect(),
         added_unix: t.added_unix,

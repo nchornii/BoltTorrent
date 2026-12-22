@@ -7,6 +7,7 @@
 
 pub(crate) mod actions;
 mod columns;
+pub(crate) mod dht_search;
 pub(crate) mod find;
 pub(crate) mod query;
 pub(crate) mod menu;
@@ -14,7 +15,7 @@ mod row;
 pub(crate) mod viewport;
 pub(crate) mod sort;
 mod table;
-mod ui;
+pub(crate) mod ui;
 
 use std::{
     cell::RefCell,
@@ -23,7 +24,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
@@ -280,7 +281,8 @@ pub struct ListView {
     /// Made on the first draw, which has the window an input needs.
     search: Option<Entity<InputState>>,
     /// The language of the search box's placeholder.
-    search_lang: Option<Lang>,
+    /// The search box's placeholder.
+    search_words: &'static str,
     subs: Vec<Subscription>,
     /// The model's requests (Ctrl+F, a row menu from the details panel), done on the next draw,
     /// which has the window they need.
@@ -334,7 +336,7 @@ const HAVES_EVERY: Duration = Duration::from_millis(1500);
 const HAVES_MAX: usize = 16;
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -386,7 +388,7 @@ impl ListView {
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
             menu_focus: cx.focus_handle(),
             search: None,
-            search_lang: None,
+            search_words: L("Find in the list", "Найти в списке"),
             subs: Vec::new(),
             asked: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -443,14 +445,24 @@ impl ListView {
         (m.backend(), wanted)
     }
 
-    /// The search box's state, and the wiring between it and `AppModel::search`.
-    fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    /// The search box's state, and the wiring between it and `AppModel::search`; `words` is its
+    /// placeholder.
+    fn ensure_search(
+        &mut self,
+        words: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         if let Some(s) = &self.search {
+            if self.search_words != words {
+                self.search_words = words;
+                s.update(cx, |s, cx| s.set_placeholder(words, window, cx));
+            }
             return s.clone();
         }
         let initial = self.model.read(cx).search.clone();
         let state = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(L("Find in the list", "Найти в списке"));
+            let mut s = InputState::new(window, cx).placeholder(words);
             if !initial.is_empty() {
                 s.set_value(initial, window, cx);
             }
@@ -472,28 +484,22 @@ impl ListView {
                 }
             }),
         );
-        // The model empties it (another tab, "Show all"): the box follows; the placeholder
-        // follows the language.
+        // The model empties it (another tab, "Show all"): the box follows.
         self.subs.push(
             cx.observe_in(&self.model, window, |this, model, window, cx| {
                 let Some(state) = this.search.clone() else {
                     return;
                 };
                 let want = model.read(cx).search.clone();
-                let relabel = this.search_lang != Some(lang());
-                this.search_lang = Some(lang());
                 state.update(cx, |s, cx| {
                     if s.value().as_ref() != want.as_str() {
                         s.set_value(want, window, cx);
-                    }
-                    if relabel {
-                        s.set_placeholder(L("Find in the list", "Найти в списке"), window, cx);
                     }
                 });
             }),
         );
         self.search = Some(state.clone());
-        self.search_lang = Some(lang());
+        self.search_words = words;
         state
     }
 
@@ -506,7 +512,7 @@ impl ListView {
             }
             match ev {
                 UiEvent::FocusSearch => {
-                    self.ensure_search(window, cx).update(cx, |s, cx| {
+                    self.ensure_search(self.search_words, window, cx).update(cx, |s, cx| {
                         s.focus(window, cx);
                         s.select_all(window, cx);
                     });
@@ -1198,7 +1204,7 @@ impl ListView {
                 }
                 Entry::Head(name) => {
                     let head = div()
-                        .px(px(10.))
+                        .px(px(6.))
                         .pt(px(if heads == HEADS_UNDER { 12. } else { 6. }))
                         .pb(px(4.))
                         .text_size(theme::fs(11.5))
@@ -1246,8 +1252,9 @@ impl ListView {
                             .when(foot.is_none(), |s| s.w_full())
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .px(px(10.))
+                            // Four groups side by side have to fit the smallest window.
+                            .gap(px(if wide { 7. } else { 10. }))
+                            .px(px(if wide { 6. } else { 10. }))
                             .py(px(6.))
                             .rounded(theme::r(5.))
                             .text_color(fg)
@@ -1596,12 +1603,18 @@ impl ListView {
         }
         head = head.child(div().flex_1());
         if n_all > 0 || !f.search.is_empty() {
-            let state = self.ensure_search(window, cx);
+            // The shortcut's hint leaves a narrowed box: what the box is for comes first.
+            let hint = fit.search_w >= SEARCH_W - 2.;
+            let keys = crate::keys::shown("Ctrl+F");
+            let hint_w = 6. + 10. + text_width(window, &keys, theme::fs(10.5), FontWeight::MEDIUM);
+            let room = fit.search_w - 2. - 10. - 6. - 16. - 6. - if hint { hint_w } else { 0. };
+            let words = L("Find in the list", "Найти в списке");
+            let whole = text_width(window, words, theme::fs(13.), FontWeight::NORMAL) <= room;
+            let words = if whole { words } else { L("Find", "Найти") };
+            let state = self.ensure_search(words, window, cx);
             let field = state.clone();
             let focused = state.focus_handle(cx).is_focused(window);
             let empty = state.read(cx).value().trim().is_empty();
-            // The shortcut's hint leaves a narrowed box: what the box is for comes first.
-            let hint = fit.search_w >= SEARCH_W - 2.;
             head = head.child(
                 div()
                     .id("list-search")
@@ -1663,7 +1676,7 @@ impl ListView {
                                 .line_height(theme::fs(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_3)
-                                .child(crate::keys::shown("Ctrl+F")),
+                                .child(keys),
                         )
                     })
                     .tooltip(tip(L(
@@ -2270,19 +2283,13 @@ impl ListView {
                 ),
         };
         let empty = div()
-            .id("list-empty")
-            .flex_1()
-            .min_h_0()
+            .min_h_full()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap(px(10.))
             .p(px(24.))
-            .border_1()
-            .border_dashed()
-            .border_color(p.line_2)
-            .rounded(theme::r(12.))
             .children(picture.then(|| {
                 div()
                     .size(px(60.))
@@ -2331,7 +2338,18 @@ impl ListView {
                     .text_color(p.text_2)
                     .child(text),
             )
-            .child(buttons);
+            .child(buttons.flex_wrap().justify_center());
+        // In a low window it scrolls: it ran over the status bar.
+        let empty = div()
+            .id("list-empty")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_1()
+            .border_dashed()
+            .border_color(p.line_2)
+            .rounded(theme::r(12.))
+            .child(empty);
         // A first-run screen: it rises in once, the one place the list has an entrance.
         motion::enter_fade_slide_y(empty, "list-empty-anim", 8., motion::PAGE).into_any_element()
     }

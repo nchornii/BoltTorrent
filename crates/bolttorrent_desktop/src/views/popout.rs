@@ -67,14 +67,14 @@ fn title(panel: Panel) -> &'static str {
     }
 }
 
-fn default_size(panel: Panel) -> (f32, f32) {
+pub fn default_size(panel: Panel) -> (f32, f32) {
     match panel {
         Panel::Stats => (1000., 720.),
         Panel::Details => (720., 560.),
     }
 }
 
-fn min_size(panel: Panel) -> (f32, f32) {
+pub fn min_size(panel: Panel) -> (f32, f32) {
     match panel {
         Panel::Stats => (720., 520.),
         Panel::Details => (480., 360.),
@@ -621,6 +621,9 @@ impl Render for PopView {
                 .and_then(|h| m.torrent(h))
                 .map(|t| t.name.clone()),
         };
+        // The torrent's name goes before the words of the button in a narrow window: the tooltip
+        // has them.
+        let words = window.viewport_size().width.as_f32() >= theme::fs(12.).as_f32() * 50. || sub.is_none();
         let (back_hover, back_press, back_lit) = (p.raise_2, p.raise_3, p.text);
         let back = div()
             .id("pop-back")
@@ -640,7 +643,7 @@ impl Render for PopView {
             .hover(move |s| s.bg(back_hover).text_color(back_lit))
             .active(move |s| s.bg(back_press))
             .child(theme::svg_icon_inherit("log-in", 16.))
-            .child(L("Back into the window", "Вернуть в окно"))
+            .when(words, |d| d.child(L("Back into the window", "Вернуть в окно")))
             .tooltip(tip(L(
                 "Close this window and show the panel in the main one",
                 "Закрыть это окно и показать панель в главном",

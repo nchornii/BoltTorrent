@@ -1,30 +1,27 @@
+<!-- The title says what is different for the user, in plain words. One pull request holds one change. -->
+
 ## What changes for the user
 
-<!-- One or two sentences, in the words of someone using BoltTorrent. If it closes an issue, keep the line below. -->
+<!-- One or two sentences. If the window changed, add pictures before and after: both looks, light and dark. -->
 
 Fixes #
 
 ## How it was checked
 
-- [ ] `cargo test -p bolttorrent-core -p bolttorrent-services -p bolttorrent-desktop -p bolttorrent-setup -p bolttorrent-winint`
-- [ ] `cargo clippy --release --all-targets -- -D warnings`
-- [ ] If the window changed: before/after pictures from `tools\gpui-shots.ps1` (both looks, light and dark)
+<!-- Tick what you ran. If something does not run on your computer, leave its box empty and say so: CI runs the tests
+on Windows and on a Mac. The commands: https://github.com/Piwqust/BoltTorrent/blob/main/CONTRIBUTING.md#before-you-open-a-pull-request -->
 
-## Network
+- [ ] The tests pass
+- [ ] Clippy has no warnings
+- [ ] I tried it in the app, on: <!-- Windows 11, macOS 27, … -->
 
-- [ ] Nothing new goes over the network
-- [ ] New traffic is Intake's only
-- [ ] New traffic on Air, and it is bound to the adapter (explain how)
+## Before the review
 
-## Texts and changelog
+- [ ] What people will notice has a line under `## Next` in CHANGELOG.md and under `## Дальше` in CHANGELOG.ru.md (English in both is fine)
+- [ ] New texts of the window are in `L("English", "Русский")` (English in both is fine too)
+- [ ] It sends nothing new over the network, or I say here what it sends and where
+- [ ] I agree to the licence: GPL-3.0-or-later, or Apache-2.0 in the engine crates that come from rqbit ([more](https://github.com/Piwqust/BoltTorrent/blob/main/CONTRIBUTING.md#licence))
 
-- [ ] New texts are in `L("English", "Русский")` (or English in both, to be translated)
-- [ ] What the user notices has a `- ` line under `## Next` in CHANGELOG.md and under `## Дальше` in CHANGELOG.ru.md (English in both is fine)
-
-## Licence
-
-- [ ] My contribution is licensed under GPL-3.0-or-later, or Apache-2.0 in the engine crates that come from rqbit ([CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#licence))
-
-<!-- What happens next: the maintainer marks this pull request and reviews it, usually within a week. Your commits
-go into BoltTorrent's history with your name, dates and messages, by way of the maintainer's working repository,
-so when your change ships this pull request is closed rather than merged. -->
+<!-- What happens next: the maintainer reviews it, usually within a week. Your commits go into BoltTorrent's history
+with your name, dates and messages, by way of the maintainer's working repository, so when your change ships this
+pull request is closed rather than merged. -->

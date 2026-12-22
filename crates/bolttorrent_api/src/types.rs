@@ -59,7 +59,7 @@ pub enum StateName {
 }
 
 impl StateName {
-    /// Its files are checked or moved: its bar and its percent are of that (`check_fraction`).
+    /// Its files are checked or moved ([`Torrent::share_is_of_files`]: what its percent is of).
     pub fn on_files(self) -> bool {
         matches!(self, StateName::Checking | StateName::Moving)
     }
@@ -78,19 +78,7 @@ pub enum ContentHint {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Tracker {
-    /// Host only: the full URL carries a personal key.
-    pub host: String,
-    pub seeders: Option<u32>,
-    pub leechers: Option<u32>,
-    pub last_ok_secs: Option<u64>,
-    pub next_announce_secs: Option<u64>,
-    pub error: Option<String>,
-    pub contacted: bool,
-    /// The tracker's warning message on its last successful answer.
-    pub warning: Option<String>,
-}
+pub use bolttorrent_core::status::TrackerRow as Tracker;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
@@ -133,6 +121,8 @@ pub struct Torrent {
     pub queue_pos: Option<u32>,
     pub ratio_limit: Option<f32>,
     pub pause_reason: Option<PauseReason>,
+    /// Paused by hand with "Pause all", not alone.
+    pub paused_with_all: bool,
     pub first_copy_unix: Option<u64>,
     pub content: ContentHint,
     /// Per-torrent caps, KiB/s and peers; None = only the global ones.
@@ -185,6 +175,10 @@ pub struct Torrent {
     pub lone_pieces: Option<u32>,
     /// What happens at the limits (in effect).
     pub share_action: ShareAction,
+    /// Where each limit in effect comes from: the download's own, its category's or the global.
+    pub share_from: Origins,
+    /// The share limits it has reached; none while it is not due for its action.
+    pub limits_hit: Hits,
     /// Automatic torrent management (Intake): the folder follows the category.
     pub auto_tmm: bool,
     /// Intake: its folder was pointed at by hand ("Use existing folder…"): it is not moved when
@@ -195,15 +189,19 @@ pub struct Torrent {
     pub found_part: Option<FoundFiles>,
     /// BEP 52: the v2 info hash (64 hex digits) of a v2 or hybrid torrent.
     pub info_hash_v2: Option<String>,
+    /// BEP 27: a private torrent, whose peers come from its trackers alone.
+    pub private: bool,
     /// While its files are checked: the file read now and how far (issue #9).
     pub check: Option<CheckRow>,
+    /// Intake: it gets what is missing, and its files on the disk are not checked yet (issue #32).
+    pub rest: Option<RestRow>,
 }
 
 /// A check of the files, whole and file by file: the engine's own types (issue #9).
-pub use bolttorrent_core::{CheckPhase, CheckRow, CheckingFile, FileCheck};
+pub use bolttorrent_core::{CheckPhase, CheckRow, CheckingFile, FileCheck, RestRow};
 
 /// "Use existing folder…" (issue #14): a first look at a folder, and what its check found.
-pub use bolttorrent_core::{FolderLook, FoundFiles};
+pub use bolttorrent_core::{DeletedFiles, FileDeletion, FolderLook, FoundFiles};
 
 /// Share limits, queue extras and rate-limit rules: the engine's own types.
 pub use bolttorrent_core::{
@@ -249,11 +247,48 @@ pub struct TrackerRow {
     pub tier: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Category {
     pub name: String,
     pub folder: Option<String>,
+    /// Its options (issues #33, #19): the engine's own type.
+    pub rules: CategoryRules,
 }
+
+impl Category {
+    /// A category with only a name and a folder: it follows every global setting.
+    pub fn new(name: impl Into<String>, folder: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            folder,
+            rules: CategoryRules::default(),
+        }
+    }
+
+    /// As the engine has it.
+    pub fn from_core(c: &bolttorrent_core::Category) -> Self {
+        Self {
+            name: c.name.clone(),
+            folder: c.folder.as_ref().map(|p| p.display().to_string()),
+            rules: c.rules.clone(),
+        }
+    }
+
+    /// As the engine keeps it (an empty folder is none).
+    pub fn to_core(&self) -> bolttorrent_core::Category {
+        let folder = (self.folder.as_deref())
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(std::path::PathBuf::from);
+        bolttorrent_core::Category {
+            rules: self.rules.clone(),
+            ..bolttorrent_core::Category::new(self.name.clone(), folder)
+        }
+    }
+}
+
+/// A category's options and where a download's share limits come from: the engine's own types.
+pub use bolttorrent_core::{AutoAssign, CategoryRules, DownloadPath, Hits, Origin, Origins};
 
 /// Air's adapter. `adapter` is its name: the one config.toml names while it is looked for or
 /// gone, the one found once it is up.
@@ -418,6 +453,8 @@ pub struct EngineSettings {
     pub preallocate: bool,
     pub incomplete_folder: Option<String>,
     pub incomplete_ext: bool,
+    /// The ending of unfinished files (`.!qB` by default).
+    pub incomplete_suffix: String,
     /// Each finished file leaves the folder for incomplete downloads at once.
     pub move_completed_files: bool,
     /// Share limit action, inactive seeding time, match all, overall queue cap, slow torrents.
@@ -666,6 +703,8 @@ pub struct FileRow {
     pub folder: Option<String>,
     /// Where the check of the files is with it; None when no check is on (issue #9).
     pub check: Option<FileCheck>,
+    /// "Delete from disk…" took it: it comes back when it is ticked (issue #34).
+    pub deleted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -885,6 +924,11 @@ pub struct RssItem {
 /// RSS settings besides the interval, feed list changes, and the notification and e-mail
 /// settings, as the services keep them.
 pub use bolttorrent_services::{QbImported, QbLook, QbLost};
+/// The settings in a file (`bolttorrent_services::backup`).
+pub use bolttorrent_services::{
+    BackupChange, BackupDone, BackupLook, BackupMade, BackupNote, BackupPart, BackupParts,
+    BackupService, BackupSource, BackupTake, FolderGap, FolderOf, RemotesCarried, RssCarried,
+};
 pub use bolttorrent_services::{Alerts, FeedOp, Mail, MailSecurity, RssOptions};
 
 pub use bolttorrent_services::{
@@ -902,13 +946,21 @@ pub use bolttorrent_services::{Award, AwardGroup, AwardState, Tier, Unit};
 /// Intake's network extras (qBittorrent 5.3), as the engine keeps them.
 pub use bolttorrent_core::{BanRule, NetExtras, NetExtrasStatus, NetExtrasView};
 pub use bolttorrent_services::{AddressChoice, DynDnsService, WebUiSettings, WebUiStatus, WebUiView};
+/// A qBittorrent on another computer (issue #16).
+pub use bolttorrent_services::{
+    CertTrouble, RemoteAct, RemoteAdd, RemoteAdded, RemoteAuth, RemoteCan, RemoteCategory,
+    RemoteCert, RemoteConnected, RemoteDetails, RemoteEdit, RemoteFault, RemoteFile, RemotePeer,
+    RemotePriority, RemoteProps, RemoteQueue, RemoteServer, RemoteServerAct, RemoteStatus,
+    RemoteTab, RemoteTorrent, RemoteTracker, RemoteTrackerState, RemoteTransfer, RemoteView,
+    RemoteWay, remote_url, remote_way,
+};
 
 /// Intake's I2P settings and the SAM session's state.
 pub use bolttorrent_core::{I2pSettings, I2pState, I2pView};
 
 /// One HTTP source of a torrent: a BEP 19 web seed or a BEP 17 HTTP seed.
 pub use bolttorrent_core::adding::Filed;
-pub use bolttorrent_core::{RemovedTracker, web_seeds::HttpSource};
+pub use bolttorrent_core::{RemovedTracker, TrackerReplace, web_seeds::HttpSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Associations {
@@ -956,7 +1008,17 @@ pub struct ConnStat {
 pub struct DhtStats {
     pub nodes: u32,
     pub outstanding_requests: u32,
+    /// Issue #37: Intake's and Air's DHT apart; None for a session without DHT.
+    pub intake: Option<DhtPart>,
+    pub air: Option<DhtPart>,
 }
+
+/// The journal of a torrent and of one peer, and what a DHT search by hand did (issue #37): the
+/// engine's own types.
+pub use bolttorrent_core::{
+    DhtPart, DhtSearch, DhtSearchResult, JournalEvent, JournalLevel, JournalLine, JournalTopic,
+    JournalWire, LogEvent, PeerEnd,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
@@ -983,6 +1045,8 @@ pub struct SessionStats {
     pub io_started_jobs: u64,
     pub io_wait_us_total: u64,
     pub announces_in_flight: u32,
+    /// Issue #37: the read cache for uploading.
+    pub read_cache: bolttorrent_core::ReadCacheStats,
     pub all_time_up: u64,
     pub all_time_down: u64,
 }
@@ -1069,6 +1133,22 @@ impl Torrent {
     /// `CheckWaiting`). Shown under "Checking", without a percent.
     pub fn check_waits(&self) -> bool {
         self.state == StateName::Checking && self.check_fraction.is_none()
+    }
+
+    /// It has a place in the line of checks: its files wait for their check, all of them or, while
+    /// it downloads what is missing, those on the disk (issue #32). "Check first" is for these.
+    pub fn in_check_line(&self) -> bool {
+        self.check_waits()
+            || (self.state == StateName::Downloading
+                && self.rest.is_some_and(|r| r.fraction.is_none()))
+    }
+
+    /// Its bar and its percent are of the check or the move of its files (`check_fraction`), not
+    /// of what is here. A download that started before its check is over knows what is here for
+    /// sure, and keeps that figure to the end of the check (issue #32).
+    pub fn share_is_of_files(&self) -> bool {
+        self.state == StateName::Moving
+            || (self.state == StateName::Checking && self.rest.is_none())
     }
 
     /// Match an already validated prefix of the v1 or v2 info hash (BEP 52).

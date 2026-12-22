@@ -126,6 +126,22 @@ impl<U: TorrentStorage> TorrentStorage for TimingStorage<U> {
     fn data_flusher(&self) -> Option<crate::storage::DataFlusher> {
         self.underlying.data_flusher()
     }
+
+    fn length_on_disk(&self, file_id: usize) -> anyhow::Result<Option<u64>> {
+        self.underlying.length_on_disk(file_id)
+    }
+
+    fn gone_from_disk(&self, file_id: usize) -> Option<std::ops::Range<u64>> {
+        self.underlying.gone_from_disk(file_id)
+    }
+
+    fn files_changed(&self) -> u64 {
+        self.underlying.files_changed()
+    }
+
+    fn file_stamp(&self, file_id: usize) -> Option<crate::storage::FileStamp> {
+        self.underlying.file_stamp(file_id)
+    }
 }
 
 #[cfg(test)]

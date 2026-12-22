@@ -34,6 +34,8 @@ const EDIT: char = '\u{E70F}';
 pub struct Extra {
     /// The peer menu: where it opened and for which peer.
     menu: Option<PeerMenu>,
+    /// The menu of a line of the file list (`delete_files.rs`).
+    pub file_menu: Option<super::delete_files::FileMenu>,
     /// How many connected peers have each piece (Overview and General).
     pub avail: Option<Vec<u32>>,
     /// The HTTP sources of the torrent, once loaded.
@@ -340,6 +342,21 @@ impl DetailsView {
                 })),
             );
         }
+        card = card.child({
+            let addr = addr.clone();
+            ui::popup_item(
+                "peer-menu-log",
+                L("Log of this peer", "Журнал этого пира"),
+                false,
+                true,
+                p,
+            )
+            .debug_selector(|| "peer-menu-log".into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.extra.menu = None;
+                this.open_peer_log(addr.clone(), cx);
+            }))
+        });
         card = card.when(!i2p, |card| {
             card.child(
                 ui::popup_item(

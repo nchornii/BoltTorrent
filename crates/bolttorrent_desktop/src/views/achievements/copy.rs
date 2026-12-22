@@ -439,7 +439,7 @@ fn amount(unit: Unit, v: u64) -> String {
 }
 
 /// A whole number; five digits and more stand in threes: "10 000", "10,000".
-fn grouped(v: u64) -> String {
+pub fn grouped(v: u64) -> String {
     let digits = v.to_string();
     if digits.len() < 5 {
         return digits;

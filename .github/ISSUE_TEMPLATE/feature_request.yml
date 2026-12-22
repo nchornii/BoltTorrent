@@ -1,29 +1,49 @@
 name: Feature request
-description: An idea for something BoltTorrent could do or do better
+description: Something BoltTorrent could do, or do better
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Somebody may have asked for it already: [search the issues](https://github.com/Piwqust/BoltTorrent/issues?q=is%3Aissue), the closed ones too. One idea per issue, please: each gets its own status and ships when it is ready.
   - type: textarea
     id: problem
     attributes:
       label: What are you trying to do?
-      description: The task or the annoyance, in your own words. The problem matters more than the solution.
+      description: The task or the annoyance, in your own words, with an example from your own list if you have one.
     validations:
       required: true
   - type: textarea
     id: idea
     attributes:
       label: What would help
-      description: How you imagine it. If another client (qBittorrent, Transmission, …) does it, say which and how.
+      description: How you imagine it. If another client (qBittorrent, Transmission, Tixati, …) does it, say which one and where to find it there.
   - type: dropdown
-    id: network
+    id: area
     attributes:
-      label: Which network is it about?
-      description: Anything new on Air has to go through the adapter only; some features can only be Intake's.
-      options: ["Air (seeding through the adapter)", "Intake (downloads)", "Both", "The window, not a network"]
+      label: Which part of BoltTorrent
+      options:
+        - Not sure
+        - The window (lists, menus, dialogs, settings)
+        - Adding torrents, RSS, search, folders, files, categories
+        - Checking files and starting up
+        - Trackers, peers, speed, VPN
+        - Import from another client
+        - Web UI, Web API, remote control
+        - Installing and updating
     validations:
       required: true
   - type: dropdown
-    id: look
+    id: system
     attributes:
-      label: Which look?
-      options: ["Tablo", "Classic", "Both", "Not about the window"]
+      label: Is it for one system only?
+      description: Leave it empty if it is for all of them.
+      options: ["Windows", "macOS", "Linux"]
+  - type: upload
+    id: files
+    attributes:
+      label: Pictures
+      description: A sketch, or a screenshot of how another client does it.
+    validations:
+      required: false
+      accept: ".png,.jpg,.jpeg,.gif,.webp,.mp4,.mov,.webm"

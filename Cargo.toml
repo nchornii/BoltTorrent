@@ -30,6 +30,20 @@ version = "9.1.0"
 
 [profile.dev]
 
+# The window's own machinery with optimisations: the UI tests draw thousands of frames, and in plain
+# debug code three quarters of a test's time went into laying them out. Our own crates stay as they
+# are, quick to build and easy to step through.
+[profile.dev.package.gpui]
+opt-level = 2
+[profile.dev.package.gpui-base]
+opt-level = 2
+[profile.dev.package.gpui-component]
+opt-level = 2
+[profile.dev.package.taffy]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
 [profile.release]
 debug = false
 lto = "thin"

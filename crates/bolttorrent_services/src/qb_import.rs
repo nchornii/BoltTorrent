@@ -47,9 +47,15 @@ pub struct QbImported {
     pub already: usize,
     /// Name and reason of the ones left out.
     pub failed: Vec<(String, String)>,
-    /// Only categories used by torrents actually brought over, once per category.
-    pub skipped_category_limits: BTreeSet<String>,
+    /// Categories the import made whose action removed torrents (with or without their files)
+    /// in qBittorrent: here they stop them. Only categories of torrents brought over.
+    pub stopped_category_removals: BTreeSet<String>,
+    /// Categories the import made whose folder for incomplete downloads could not come over
+    /// (relative to qBittorrent's own, while BoltTorrent has none): they follow the global one.
     pub skipped_category_download_paths: BTreeSet<String>,
+    /// Torrents qBittorrent managed automatically that stay in manual mode here: their category
+    /// folder here is not where their files are, and automatic mode would move them.
+    pub kept_manual: usize,
 }
 
 /// A torrent brought over stopped because its files are not where qBittorrent had them: the
@@ -131,40 +137,19 @@ fn category_options<'a>(all: &'a Map<String, Value>, name: &str) -> Option<(&'a 
         .or_else(|| all.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
 }
 
-fn category_folder(one: &Value) -> Option<PathBuf> {
-    let folder = one.get("save_path")?.as_str()?;
-    let folder = PathBuf::from(if cfg!(windows) {
-        folder.trim().replace('/', "\\")
-    } else {
-        folder.trim().to_owned()
-    });
-    folder.is_absolute().then_some(folder)
-}
-
 impl QbImported {
-    /// qBittorrent's CategoryOptions: -2 and Default inherit, -1 explicitly disables a limit.
-    /// An action or match mode can override the default even when every number inherits.
-    fn note_category(&mut self, name: &str, one: &Value) {
-        let minutes = |key: &str| one[key].as_i64().is_some_and(|n| n >= -1);
-        let limits = one["ratio_limit"].as_f64().is_some_and(|r| r == -1. || r >= 0.)
-            || minutes("seeding_time_limit")
-            || minutes("inactive_seeding_time_limit")
-            || matches!(
-                one["share_limit_action"].as_str(),
-                Some("Stop" | "Remove" | "RemoveWithContent" | "EnableSuperSeeding")
-            )
-            || matches!(one["share_limits_mode"].as_str(), Some("MatchAll" | "MatchAny"));
-        if limits && self.skipped_category_limits.insert(name.to_owned()) {
+    /// What of a category the import made could not come over as it was, once per category.
+    #[cfg(not(target_family = "wasm"))]
+    fn note_category(&mut self, name: &str, made: &qb_import::QbCategory) {
+        if made.removal_stopped && self.stopped_category_removals.insert(name.to_owned()) {
             tracing::warn!(
-                "Import from qBittorrent: share rules of category {name:?} were not imported"
+                "Import from qBittorrent: category {name:?} removed torrents at their share limits; here it stops them"
             );
         }
-        // null inherits. A boolean explicitly switches the incomplete folder on or off.
-        if matches!(one.get("download_path"), Some(Value::Bool(_) | Value::String(_)))
-            && self.skipped_category_download_paths.insert(name.to_owned())
+        if made.download_path_lost && self.skipped_category_download_paths.insert(name.to_owned())
         {
             tracing::warn!(
-                "Import from qBittorrent: download path setting of category {name:?} was not imported"
+                "Import from qBittorrent: the folder for incomplete downloads of category {name:?} was not imported"
             );
         }
     }
@@ -268,15 +253,16 @@ async fn import(state: &Arc<AppState>, places: Places, stopped: bool) -> Result<
                 let options = found
                     .category
                     .as_deref()
-                    .and_then(|n| category_options(&categories, n));
-                let folder = options.and_then(|(_, one)| category_folder(one));
-                let result = add(state, folder, found, lost, stopped).await;
-                if matches!(result, Ok(Added::New | Added::WithoutFiles(_)))
-                    && let Some((name, one)) = options
-                {
-                    out.note_category(name, one);
+                    .and_then(|n| category_options(&categories, n))
+                    .map(|(_, one)| one);
+                let result = add(state, options, found, lost, stopped).await;
+                if let Ok(one) = &result {
+                    if let Some((name, made)) = &one.made {
+                        out.note_category(name, made);
+                    }
+                    out.kept_manual += usize::from(one.kept_manual);
                 }
-                (name, result)
+                (name, result.map(|one| one.added))
             }
             Err(e) => (hash.clone(), Err(e)),
         };
@@ -309,18 +295,33 @@ enum Added {
 }
 
 #[cfg(not(target_family = "wasm"))]
+/// One torrent brought over.
+struct AddedOne {
+    added: Added,
+    /// The category the import made for it, by its name here, and what of it did not come over.
+    made: Option<(String, qb_import::QbCategory)>,
+    /// qBittorrent managed it automatically; here it stays in manual mode.
+    kept_manual: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// `lost`: its files are not where qBittorrent had them, with the folder beside that holds
-/// them when there is one.
+/// them when there is one. `options`: its category in qBittorrent's `categories.json`.
 async fn add(
     state: &Arc<AppState>,
-    category_folder: Option<PathBuf>,
-    found: Found,
+    options: Option<&Value>,
+    mut found: Found,
     lost: Option<Option<PathBuf>>,
     stopped: bool,
-) -> Result<Added> {
+) -> Result<AddedOne> {
+    let mut one = AddedOne {
+        added: Added::Already,
+        made: None,
+        kept_manual: false,
+    };
     // qBittorrent files a hybrid torrent under its other hash, so its name alone does not say.
     if listed(state).contains(&found.info_hash) {
-        return Ok(Added::Already);
+        return Ok(one);
     }
     let lost = lost.map(|beside| QbLost {
         info_hash: found.info_hash.clone(),
@@ -328,15 +329,53 @@ async fn add(
         folder: found.content().to_owned(),
         beside,
     });
+    let mut here = None;
+    if let Some(name) = found.category.clone() {
+        let (name, made) = category(state, &name, options).await?;
+        one.made = made.map(|m| (name.clone(), m));
+        // Its "Default" limits follow the category as it is here (made now, or there before).
+        let settings = state.engine.snapshot().settings.clone();
+        if let Some(c) = settings.categories.iter().find(|c| c.name == name) {
+            found.follow_category(&c.rules.share);
+        }
+        here = Some(name);
+    }
+    // Automatic mode only where it leaves the files where they are: their category's folder
+    // here (or the download folder) is the one qBittorrent had them in.
+    if found.auto_tmm {
+        let settings = state.engine.snapshot().settings.clone();
+        let auto = match &here {
+            Some(c) => bolttorrent_core::adding::category_folder(
+                &settings.categories,
+                c,
+                settings.adding.save_path.as_deref(),
+            ),
+            None => settings.adding.save_path.clone(),
+        };
+        let same = auto.is_some_and(|a| bolttorrent_core::adding::same_folder(&a, &found.request.folder));
+        if same && lost.is_none() {
+            found.request.opts.auto_tmm = Some(true);
+        } else {
+            one.kept_manual = true;
+            tracing::info!(
+                "Import from qBittorrent: \"{}\" was in automatic mode there; it stays in manual mode \
+                 in {}, since its category's folder here is another one",
+                found.name,
+                found.request.folder.display()
+            );
+        }
+    }
     let mut request = found.request;
-    if let Some(name) = &found.category {
-        let name = category(state, name, category_folder).await?;
+    if let Some(name) = here {
         request.opts.category = Some(name);
     }
     request.start_paused |= stopped || lost.is_some();
     if let Some(lost) = &lost {
         // What qBittorrent had is not there: nothing of it is taken as checked.
         request.opts.skip_check = false;
+        if let Some(carried) = request.opts.carried.as_deref_mut() {
+            carried.have = None;
+        }
         let beside = match &lost.beside {
             Some(dir) => format!("; {} holds files of the same names and sizes", dir.display()),
             None => String::new(),
@@ -360,7 +399,8 @@ async fn add(
         .with_context(|| format!("Could not save {}", file.0.display()))?;
     request.source = Source::File(file.0.clone());
     state.engine.add_request(request).await?;
-    Ok(lost.map_or(Added::New, Added::WithoutFiles))
+    one.added = lost.map_or(Added::New, Added::WithoutFiles);
+    Ok(one)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -376,19 +416,26 @@ impl Drop for Temp {
 
 #[cfg(not(target_family = "wasm"))]
 /// The category of that name here (names that differ only in capital letters are one category
-/// in BoltTorrent); made when there is none.
-async fn category(state: &Arc<AppState>, name: &str, folder: Option<PathBuf>) -> Result<String> {
+/// in BoltTorrent); made when there is none, with its folder, its folder for incomplete
+/// downloads and its share limits from qBittorrent's `categories.json` (`options`). One that
+/// is here already keeps what it has. Returns its name, and what was made.
+async fn category(
+    state: &Arc<AppState>,
+    name: &str,
+    options: Option<&Value>,
+) -> Result<(String, Option<qb_import::QbCategory>)> {
     let name = name.trim();
-    let mut all = state.engine.snapshot().settings.categories.clone();
+    let settings = state.engine.snapshot().settings.clone();
+    let mut all = settings.categories.clone();
     if let Some(here) = all.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
-        return Ok(here.name.clone());
+        return Ok((here.name.clone(), None));
     }
-    all.push(Category {
-        name: name.to_owned(),
-        folder,
-    });
+    let made = options
+        .map(|one| qb_import::category(name, one, settings.incomplete_folder.as_deref()))
+        .unwrap_or_default();
+    all.push(Category { rules: made.rules.clone(), ..Category::new(name, made.folder.clone()) });
     state.engine.set_categories(all).await?;
-    Ok(name.to_owned())
+    Ok((name.to_owned(), Some(made)))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -476,45 +523,31 @@ mod tests {
         hash
     }
 
+    /// Only what did not come over is said: limits, actions and folders that did are quiet.
     #[test]
-    fn only_explicit_category_rules_are_reported() {
+    fn only_what_a_category_lost_is_reported() {
         let mut done = QbImported::default();
-        done.note_category("Old", &serde_json::json!({"save_path": "Films"}));
-        done.note_category("Other", &serde_json::json!({
-            "ratio_limit": -2.0,
-            "seeding_time_limit": -2,
-            "inactive_seeding_time_limit": -2,
-            "share_limit_action": "Default",
-            "share_limits_mode": "Default",
-            "download_path": null
-        }));
-        done.note_category("Broken", &serde_json::json!({
-            "ratio_limit": "three",
-            "seeding_time_limit": -5,
-            "share_limit_action": "Unknown",
-            "download_path": {}
-        }));
-        assert!(done.skipped_category_limits.is_empty());
-        assert!(done.skipped_category_download_paths.is_empty());
-        for rule in [
-            serde_json::json!({"ratio_limit": 3.0}),
-            serde_json::json!({"ratio_limit": -1}),
-            serde_json::json!({"seeding_time_limit": 0}),
-            serde_json::json!({"inactive_seeding_time_limit": 60}),
-            serde_json::json!({"share_limit_action": "EnableSuperSeeding"}),
-            serde_json::json!({"share_limit_action": "RemoveWithContent"}),
-            serde_json::json!({"share_limits_mode": "MatchAll"}),
-            serde_json::json!({"share_limits_mode": "MatchAny"}),
+        let made = |one: Value| qb_import::category("x", &one, None);
+        for one in [
+            serde_json::json!({"save_path": "Films"}),
+            serde_json::json!({"ratio_limit": 3.0, "share_limit_action": "EnableSuperSeeding",
+                               "share_limits_mode": "MatchAll", "download_path": false}),
+            serde_json::json!({"ratio_limit": "three", "seeding_time_limit": -5,
+                               "share_limit_action": "Unknown", "download_path": {}}),
         ] {
-            done.note_category("Films", &rule);
-            assert!(done.skipped_category_limits.remove("Films"), "{rule}");
-            assert!(done.skipped_category_download_paths.is_empty());
+            done.note_category("Quiet", &made(one));
         }
-        for path in [Value::Bool(false), Value::Bool(true), Value::String("Temp".into())] {
-            done.note_category("Shows", &serde_json::json!({"download_path": path}));
+        assert!(done.stopped_category_removals.is_empty());
+        assert!(done.skipped_category_download_paths.is_empty());
+        for action in ["Remove", "RemoveWithContent"] {
+            done.note_category("Films", &made(serde_json::json!({"share_limit_action": action})));
+            assert!(done.stopped_category_removals.remove("Films"), "{action}");
+        }
+        for path in [Value::Bool(true), Value::String("Temp".into())] {
+            done.note_category("Shows", &made(serde_json::json!({"download_path": path})));
             assert!(done.skipped_category_download_paths.remove("Shows"));
-            assert!(done.skipped_category_limits.is_empty());
         }
+        assert!(done.stopped_category_removals.is_empty());
     }
 
     #[tokio::test]
@@ -571,8 +604,11 @@ mod tests {
 
         let done = import(&services.state, places.clone(), false).await.unwrap();
         assert_eq!((done.added, done.lost.len(), done.already), (2, 1, 0));
-        assert_eq!(done.skipped_category_limits, BTreeSet::from(["Movies".to_owned()]));
-        assert_eq!(done.skipped_category_download_paths, done.skipped_category_limits);
+        // Named as the first of its torrents spells it: which one comes first is not fixed.
+        let stopped: Vec<_> = done.stopped_category_removals.iter().collect();
+        assert!(matches!(stopped[..], [name] if name.eq_ignore_ascii_case("movies")), "{stopped:?}");
+        assert_eq!(done.skipped_category_download_paths, done.stopped_category_removals);
+        assert_eq!(done.kept_manual, 1, "the one without its files stays manual");
         let without = &done.lost[0];
         assert_eq!((&without.info_hash, &without.folder), (&lost, &films));
         assert_eq!(without.beside, None, "no folder beside holds gone.mkv");
@@ -594,17 +630,33 @@ mod tests {
         let category = Some(snap.settings.categories[0].name.clone());
         assert_eq!((&film.category, &row(&lost).category), (&category, &category));
         assert_eq!(film.uploaded_bytes, 9);
-        assert_eq!(film.share.ratio, LimitChoice::Own(2.));
-        assert_eq!(film.share.action, Some(bolttorrent_core::ShareAction::Stop));
+        // Issue #27: its "Default" limits follow its category, which came over with them; the
+        // category's "remove with files" stops it here.
+        assert_eq!(film.share.ratio, LimitChoice::Global);
+        assert_eq!(film.ratio_limit, Some(3.));
+        assert_eq!(film.share.action, None);
+        assert_eq!(film.share_action, bolttorrent_core::ShareAction::Stop);
+        let movies = &snap.settings.categories[0];
+        assert_eq!(movies.rules.share.ratio, LimitChoice::Own(3.));
+        assert_eq!(movies.rules.share.action, Some(bolttorrent_core::ShareAction::Stop));
         assert_eq!(snap.settings.categories[0].folder.as_deref(), Some(films.as_path()));
+        // Automatic there and its category's folder is where its files are: automatic here.
+        assert!(film.auto_tmm);
+        assert!(!row(&lost).auto_tmm);
         assert_eq!(std::fs::read(films.join("film.mkv")).unwrap(), b"12345");
+        // Its map of pieces is saved without Intake's session (issue #30); none for the lost one.
+        let map = |hash: &str| {
+            std::fs::read(at("data").join("session-intake").join(format!("{hash}.bitv")))
+        };
+        assert_eq!(map(&there).unwrap(), [0x80]);
+        assert!(map(&lost).is_err());
 
         // A second time only the damaged one is left to try, and qBittorrent's files are as
         // they were.
         assert_eq!(look().fresh, 1);
         let again = import(&services.state, places.clone(), false).await.unwrap();
         assert_eq!((again.added, again.failed.len()), (0, 1));
-        assert!(again.skipped_category_limits.is_empty());
+        assert!(again.stopped_category_removals.is_empty());
         assert!(again.skipped_category_download_paths.is_empty());
         assert_eq!(std::fs::read_dir(places.backup()).unwrap().count(), 5);
         // A category from before share rules existed still brings its folder over quietly.
@@ -617,7 +669,7 @@ mod tests {
         put(&places, "old.mkv", &films, "Old");
         let old = import(&services.state, places, true).await.unwrap();
         assert_eq!(old.added, 1);
-        assert!(old.skipped_category_limits.is_empty());
+        assert!(old.stopped_category_removals.is_empty());
         assert!(old.skipped_category_download_paths.is_empty());
         assert!(services.snapshot().settings.categories.iter().any(|c| {
             c.name == "Old" && c.folder.as_deref() == Some(films.as_path())

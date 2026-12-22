@@ -7,8 +7,8 @@ use hyper::StatusCode;
 use serde_json::{Map, Value, json};
 
 use bolttorrent_core::{
-    ContentLayout, EncryptionMode, EngineOptions, Kind, ShareAction, StopCondition, TmmChange,
-    TorrentFileAfter,
+    ContentLayout, EncryptionMode, EngineOptions, Kind, ReadMode, ShareAction, StopCondition,
+    TmmChange, TorrentFileAfter, behaviour::Behaviour, rotation::RotationSettings,
 };
 
 use super::{
@@ -18,7 +18,10 @@ use super::{
     password,
     settings::{DynDnsService, WebUiSettings},
 };
-use crate::{MailSecurity, RssOptions, log_file::AgeUnit, state::AppState};
+use crate::{
+    BackupPart, BackupParts, BackupSource, BackupTake, MailSecurity, RssOptions,
+    log_file::AgeUnit, state::AppState,
+};
 
 pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
     match name {
@@ -42,6 +45,8 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         }
         "preferences" => Ok(Reply::json(&preferences(ctx.state))),
         "setPreferences" => set_preferences(ctx).await,
+        "exportSettings" => export_settings(ctx).await,
+        "importSettings" => import_settings(ctx).await,
         "defaultSavePath" => Ok(Reply::text(
             StatusCode::OK,
             ctx.state.settings.lock().download_dir.clone(),
@@ -302,6 +307,7 @@ pub fn preferences(state: &AppState) -> Map<String, Value> {
         },
         "preallocate_all": s.preallocate,
         "incomplete_files_ext": s.incomplete_ext,
+        "bolttorrent_incomplete_files_ext": s.incomplete_suffix,
         "move_completed_files_early": s.move_completed_files,
         "use_unwanted_folder": false,
         "auto_tmm_enabled": ad.auto_tmm,
@@ -412,6 +418,12 @@ pub fn preferences(state: &AppState) -> Map<String, Value> {
         "encryption": encryption_number(s.intake_encryption),
         "anonymous_mode": net.anonymous,
         "max_active_checking_torrents": s.behaviour.max_checking,
+        // Issue #21: seed at once, each piece hashed before its first upload.
+        "bolttorrent_verify_on_upload": s.behaviour.verify_on_upload,
+        // Issue #37: "off", "asked", "ahead" or "whole", MiB of RAM and KiB of one read.
+        "bolttorrent_read_mode": s.behaviour.read_mode,
+        "bolttorrent_read_cache_mib": s.behaviour.read_cache_mib,
+        "bolttorrent_longest_read_kib": s.behaviour.longest_read_kib,
         "queueing_enabled": true,
         "max_active_downloads": if s.max_active_downloads >= ANY_DOWNLOADS {
             -1
@@ -424,6 +436,10 @@ pub fn preferences(state: &AppState) -> Map<String, Value> {
         "slow_torrent_dl_rate_threshold": s.share.slow_down_kib,
         "slow_torrent_ul_rate_threshold": s.share.slow_up_kib,
         "slow_torrent_inactive_timer": s.share.slow_secs,
+        // Issue #37: of the finished torrents the rarest seed first; minutes.
+        "bolttorrent_seed_rotation": s.share.rotation.enabled,
+        "bolttorrent_seed_rotation_interval": s.share.rotation.interval_mins,
+        "bolttorrent_seed_rotation_min_active": s.share.rotation.min_active_mins,
     })));
     m.extend(obj(json!({
         "max_ratio_enabled": s.default_ratio_limit.is_some(),
@@ -519,8 +535,9 @@ pub fn preferences(state: &AppState) -> Map<String, Value> {
         "hashing_threads": 1,
         "file_pool_size": 100,
         "checking_memory_use": 32,
-        "disk_cache": -1,
-        "disk_cache_ttl": 60,
+        // MiB; 0: no cache. What is read for peers is kept for a minute at most.
+        "disk_cache": if s.behaviour.read_mode == ReadMode::Off { 0 } else { s.behaviour.read_cache_mib },
+        "disk_cache_ttl": bolttorrent_core::READ_CACHE_TTL.as_secs(),
         "disk_queue_size": 1048576,
         "disk_io_type": 0,
         "disk_io_read_mode": 1,
@@ -1047,6 +1064,15 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
             .await
             .map_err(err)?;
     }
+    // BoltTorrent's own: the ending itself, a string beside qBittorrent's boolean (issue #37).
+    if let Some(suffix) = j.str("bolttorrent_incomplete_files_ext")
+        && suffix.trim() != s.incomplete_suffix
+    {
+        engine
+            .set_incomplete_suffix(suffix.to_owned())
+            .await
+            .map_err(err)?;
+    }
 
     // ---- Intake's network
     if let Some(port) = j.i64("listen_port")
@@ -1128,14 +1154,24 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
     }
 
     // ---- queue and share limits
-    if let Some(n) = j.i64("max_active_checking_torrents")
-        && j.changed("max_active_checking_torrents")
-    {
-        // -1 (qBittorrent's "no limit") and anything above are the most BoltTorrent runs.
-        let most = bolttorrent_core::behaviour::MAX_CHECKING;
-        let mut b = s.behaviour.clone();
-        b.max_checking = u32::try_from(n).map_or(most, |n| n.clamp(1, most));
-        engine.set_behaviour(b).await.map_err(err)?;
+    let checking = j
+        .i64("max_active_checking_torrents")
+        .filter(|_| j.changed("max_active_checking_torrents"));
+    let on_upload = j.bool("bolttorrent_verify_on_upload");
+    let mut b = s.behaviour.clone();
+    read_cache_preferences(&j, &mut b)?;
+    if checking.is_some() || on_upload.is_some() || b != s.behaviour {
+        if let Some(n) = checking {
+            // -1 (qBittorrent's "no limit") and anything above are the most BoltTorrent runs.
+            let most = bolttorrent_core::behaviour::MAX_CHECKING;
+            b.max_checking = u32::try_from(n).map_or(most, |n| n.clamp(1, most));
+        }
+        if let Some(on) = on_upload {
+            b.verify_on_upload = on;
+        }
+        if b != s.behaviour {
+            engine.set_behaviour(b).await.map_err(err)?;
+        }
     }
     if let Some(n) = j.i64("max_active_downloads")
         && j.changed("max_active_downloads")
@@ -1269,6 +1305,9 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
         "slow_torrent_dl_rate_threshold",
         "slow_torrent_ul_rate_threshold",
         "slow_torrent_inactive_timer",
+        "bolttorrent_seed_rotation",
+        "bolttorrent_seed_rotation_interval",
+        "bolttorrent_seed_rotation_min_active",
     ];
     if j.any(&share_keys) {
         let mut sh = s.share.clone();
@@ -1309,6 +1348,12 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
         sh.slow_down_kib = u("slow_torrent_dl_rate_threshold", sh.slow_down_kib);
         sh.slow_up_kib = u("slow_torrent_ul_rate_threshold", sh.slow_up_kib);
         sh.slow_secs = u("slow_torrent_inactive_timer", sh.slow_secs);
+        let r = sh.rotation;
+        sh.rotation = RotationSettings {
+            enabled: j.bool("bolttorrent_seed_rotation").unwrap_or(r.enabled),
+            interval_mins: u("bolttorrent_seed_rotation_interval", r.interval_mins),
+            min_active_mins: u("bolttorrent_seed_rotation_min_active", r.min_active_mins),
+        };
         engine.set_share_settings(sh).await.map_err(err)?;
     }
     let rule_keys = [
@@ -1441,6 +1486,63 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
     Ok(Reply::ok())
 }
 
+/// The parts of a copy of the settings named by `parts` (`settings,tags`); None when it is missing.
+fn backup_parts(ctx: &Ctx<'_>) -> Result<Option<BackupParts>, super::api::ApiError> {
+    let Some(names) = ctx.p.text("parts") else {
+        return Ok(None);
+    };
+    let of = |name: &str| {
+        let known = BackupPart::ALL.into_iter().find(|p| p.name() == name);
+        known.ok_or_else(|| {
+            let all: Vec<&str> = BackupPart::ALL.iter().map(|p| p.name()).collect();
+            bad(format!("\"{name}\" is no part of the settings: use {}", all.join(", ")))
+        })
+    };
+    let names = names.split([',', '|']).map(str::trim).filter(|n| !n.is_empty());
+    names.map(of).collect::<Result<_, _>>().map(Some)
+}
+
+/// BoltTorrent's own call: the file of the window's "Export settings" (`parts`: all but the
+/// torrents when missing). It never has the passwords.
+async fn export_settings(ctx: &Ctx<'_>) -> ApiResult {
+    let all = || BackupPart::ALL.into_iter().filter(|p| *p != BackupPart::Torrents).collect();
+    let parts = backup_parts(ctx)?.unwrap_or_else(all);
+    let text = ctx.services().backup_text(parts).await?;
+    let mut r = Reply::new(StatusCode::OK, "application/json", text);
+    r.headers.push((
+        hyper::header::CONTENT_DISPOSITION,
+        super::api_torrents::attachment("BoltTorrent settings.json"),
+    ));
+    Ok(r)
+}
+
+/// BoltTorrent's own call: brings in the file sent with it. `parts`: what of it (all it has when
+/// missing); `secrets=true`: its passwords too; `folders`: `{"D:\\Films": "E:\\Films"}`, folders of
+/// the file and the ones here; `preview=true`: only says what would change.
+async fn import_settings(ctx: &mut Ctx<'_>) -> ApiResult {
+    let parts = backup_parts(ctx)?;
+    let folders = match ctx.p.text("folders") {
+        Some(text) => serde_json::from_str::<std::collections::BTreeMap<String, PathBuf>>(text)
+            .map_err(|e| bad(format!("'folders' is not an object of paths: {e}")))?,
+        None => Default::default(),
+    };
+    let folders: Vec<(String, PathBuf)> = folders.into_iter().collect();
+    let mut files = std::mem::take(&mut ctx.p.files).into_values().flatten();
+    let (Some(file), None) = (files.next(), files.next()) else {
+        return Err(bad("Send one file of BoltTorrent's settings"));
+    };
+    let services = ctx.services();
+    let from = BackupSource::Sent(file.data);
+    if ctx.p.bool("preview").unwrap_or(false) {
+        return Ok(Reply::json(&services.backup_look(from, folders).await?));
+    }
+    let parts = parts.unwrap_or_else(|| BackupPart::ALL.into());
+    let secrets = ctx.p.bool("secrets").unwrap_or(false);
+    tracing::info!("Web UI: {} sent settings to import", ctx.caller.ip);
+    let take = BackupTake { parts, secrets, folders };
+    Ok(Reply::json(&services.backup_import(from, None, take).await?))
+}
+
 /// The Web UI's own settings among the preferences, checked and with their listener ready; None
 /// when there is nothing new.
 async fn new_web_settings(
@@ -1505,6 +1607,39 @@ async fn new_web_settings(
 
 fn err(e: anyhow::Error) -> super::api::ApiError {
     bad(bolttorrent_core::status::sanitize(&format!("{e:#}")))
+}
+
+/// Issue #37: `disk_cache` is qBittorrent's own size in MiB (0: none, -1: as the program thinks
+/// best), taken only when it changed; BoltTorrent's keys say more. A number out of range is
+/// refused by the engine, which says which it takes.
+fn read_cache_preferences(j: &Json, b: &mut Behaviour) -> Result<(), super::api::ApiError> {
+    if let Some(mib) = j.i64("disk_cache")
+        && j.changed("disk_cache")
+    {
+        if mib == 0 {
+            b.read_mode = ReadMode::Off;
+        } else {
+            if b.read_mode == ReadMode::Off {
+                b.read_mode = ReadMode::Ahead;
+            }
+            b.read_cache_mib = u32::try_from(mib).map_or(
+                bolttorrent_core::behaviour::DEFAULT_READ_CACHE_MIB,
+                |mib| mib.min(bolttorrent_core::behaviour::MAX_READ_CACHE_MIB),
+            );
+        }
+    }
+    if let Some(mode) = j.str("bolttorrent_read_mode") {
+        b.read_mode = serde_json::from_value(mode.into())
+            .map_err(|_| bad("bolttorrent_read_mode must be off, asked, ahead or whole"))?;
+    }
+    let whole = |v: i64| u32::try_from(v.max(0)).unwrap_or(u32::MAX);
+    if let Some(v) = j.i64("bolttorrent_read_cache_mib") {
+        b.read_cache_mib = whole(v);
+    }
+    if let Some(v) = j.i64("bolttorrent_longest_read_kib") {
+        b.longest_read_kib = whole(v);
+    }
+    Ok(())
 }
 
 fn apply_web(j: &Json, w: &mut WebUiSettings) -> Result<(), super::api::ApiError> {

@@ -86,6 +86,16 @@ impl CheckProgress {
         self.position.store(now, Ordering::Relaxed);
     }
 
+    /// The check of single pieces (issue #32) reads the one that starts at `position`.
+    pub fn read_at(&self, position: u64) {
+        self.position.store(position, Ordering::Relaxed);
+    }
+
+    /// It has read so much more.
+    pub fn advance_bytes(&self, len: u64) {
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+    }
+
     /// A sample reads its piece number `done` (from 0) of `total`, which starts at `position`.
     pub fn sample_at(&self, done: u32, total: u32, position: u64) {
         self.sample_total.store(total, Ordering::Relaxed);
@@ -177,7 +187,11 @@ pub(crate) fn reading_at(files: &[FileInfo], position: u64) -> Option<usize> {
 }
 
 /// The files (and their indices) with a byte in `start..end`.
-fn files_in(files: &[FileInfo], start: u64, end: u64) -> impl Iterator<Item = (usize, &FileInfo)> {
+pub(crate) fn files_in(
+    files: &[FileInfo],
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (usize, &FileInfo)> {
     let first = files.partition_point(|f| f.offset_in_torrent + f.len <= start);
     files
         .iter()

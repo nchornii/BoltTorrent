@@ -12,6 +12,8 @@ pub enum WindowAction {
     #[cfg(windows)]
     TaskbarCreated,
     SettingsChanged,
+    /// The settings of a file were brought in: the window reads its own again.
+    SettingsImported,
     /// Asks first when "Ask before quitting" says so.
     Quit,
     /// The web interface, or the shutdown after the downloads, ended the program: nobody is

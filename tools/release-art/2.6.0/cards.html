@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- BoltTorrent 2.6.0: a window on your server. On the cover the bolt runs from the window on the desk to the machine that
+     downloads, and lights it. Drawn by tools/release-art/render.py, one <section> a picture. -->
+<meta charset="utf-8">
+<title>BoltTorrent 2.6.0</title>
+<link rel="stylesheet" href="../kit.css">
+<style>
+  #cover svg { position: absolute; inset: 0; }
+  #cover .logo { position: absolute; left: 56px; top: 44px; width: 214px; }
+  #cover .number { position: absolute; left: 47px; top: 78px; font: 700 190px/1 Display; letter-spacing: -0.05em; color: var(--lemon); }
+  #cover .words { position: absolute; left: 56px; top: 292px; font: 700 46px/1 Display; letter-spacing: -0.02em; }
+  #cache .title { position: absolute; left: 36px; top: 34px; font: 700 34px/1.1 Display; letter-spacing: -0.02em; }
+  #cache .sub { position: absolute; left: 36px; top: 78px; font: 400 21px/1.2 Text; color: var(--soft); }
+  #cache .row { position: absolute; left: 36px; right: 36px; height: 50px; }
+  #cache .row i { position: absolute; left: 160px; top: 0; height: 50px; border-radius: 10px; background: var(--ink); }
+  #cache .row.off i { background: none; border: 3px solid var(--ink); }
+  #cache .row b, #cache .row span { position: absolute; top: 12px; font: 600 22px/26px Text; white-space: nowrap; }
+</style>
+
+<section class="card wide ink" id="cover" data-full>
+  <svg viewBox="0 0 1200 400" width="1200" height="400"></svg>
+  <img class="logo" src="../../../docs/media/logo-dark.svg" alt="">
+  <div class="number">2.6</div>
+  <div class="words">A window on your server</div>
+</section>
+
+<section class="card paper" id="remote">
+  <figure class="win" data-shot="remote" data-of="1200" data-box="0,0,626,410" style="left:28px;top:28px;width:576px;border-radius:14px 0 0 0"></figure>
+</section>
+
+<section class="card lemon" id="delete">
+  <figure class="win" data-film="delete" data-of="972" data-box="206,226,604,402" style="left:14px;top:9px;width:572px;border-radius:14px"></figure>
+</section>
+
+<section class="card ink" id="category">
+  <figure class="win" data-film="category" data-of="1200" data-box="273,346,480,306" style="left:24px;top:16px;width:552px;border-radius:14px"></figure>
+</section>
+
+<section class="card lemon" id="rename">
+  <figure class="win" data-film="rename" data-of="1200" data-box="290,366,610,340" style="left:14px;top:40px;width:572px;border-radius:14px"></figure>
+</section>
+
+<section class="card paper" id="stops">
+  <figure class="win" data-shot="stops" data-of="1200" data-box="218,90,560,373" style="left:14px;top:10px;width:572px;border-radius:14px"></figure>
+</section>
+
+<section class="card lemon" id="log">
+  <figure class="win" data-film="log" data-of="1200" data-box="800,212,386,262" style="left:30px;top:17px;width:540px;border-radius:14px"></figure>
+</section>
+
+<section class="card ink" id="import">
+  <figure class="win" data-shot="import" data-of="1200" data-box="290,58,616,384" style="left:14px;top:22px;width:572px;border-radius:14px"></figure>
+</section>
+
+<!-- The time a hard disk took for the same reads: 32 peers, 256 MB in pieces of 1 MB (issue #37, measured with read_cache_tests) -->
+<section class="card lemon" id="cache">
+  <div class="title">One hard disk, 32 peers</div>
+  <div class="sub">seconds to read the same data</div>
+</section>
+
+<script>
+  {
+    const ink = "#0a0a0b", lemon = "#e4f21a", grey = "#3a3a40", mid = "#6d6d76", out = [];
+    const rnd = (i) => { const v = Math.sin(i * 12.9898 + 4.1) * 43758.5453; return v - Math.floor(v); };
+    // the window on the desk: a list of torrents
+    const wx = 632, wy = 66, ww = 300, wh = 214;
+    out.push(`<path d="M${wx + 110} ${wy + wh} l-14 46 h108 l-14 -46 z" fill="${grey}"/>`);
+    out.push(`<rect x="${wx + 70}" y="${wy + wh + 42}" width="160" height="14" rx="7" fill="${grey}"/>`);
+    out.push(`<rect x="${wx}" y="${wy}" width="${ww}" height="${wh}" rx="16" fill="${ink}" stroke="#f4f4f5" stroke-width="7"/>`);
+    out.push(`<path d="M${wx} ${wy + 34} h${ww}" stroke="#f4f4f5" stroke-width="5"/>`);
+    for (let i = 0; i < 3; i++) out.push(`<circle cx="${wx + 22 + i * 17}" cy="${wy + 18}" r="4.5" fill="#f4f4f5"/>`);
+    for (let i = 0; i < 4; i++) {
+      const y = wy + 58 + i * 38, part = [0.86, 0.62, 1, 0.38][i];
+      out.push(`<circle cx="${wx + 28}" cy="${y + 6}" r="7" fill="${lemon}"/>`);
+      out.push(`<rect x="${wx + 48}" y="${y}" width="${70 + rnd(i) * 40}" height="12" rx="6" fill="#f4f4f5"/>`);
+      out.push(`<rect x="${wx + 178}" y="${y}" width="96" height="12" rx="6" fill="${grey}"/>`);
+      out.push(`<rect x="${wx + 178}" y="${y}" width="${96 * part}" height="12" rx="6" fill="${lemon}"/>`);
+    }
+    // the machine that downloads: four drawers, lit by the bolt
+    const sx = 1036, sy = 52, sw = 128, sh = 296;
+    out.push(`<rect x="${sx}" y="${sy}" width="${sw}" height="${sh}" rx="16" fill="${lemon}"/>`);
+    for (let i = 0; i < 4; i++) {
+      const y = sy + 14 + i * 68;
+      out.push(`<rect x="${sx + 14}" y="${y}" width="${sw - 28}" height="56" rx="8" fill="${ink}"/>`);
+      out.push(`<circle cx="${sx + 34}" cy="${y + 28}" r="6.5" fill="${lemon}"/>`);
+      out.push(`<rect x="${sx + 50}" y="${y + 18}" width="50" height="6" rx="3" fill="${mid}"/>`);
+      out.push(`<rect x="${sx + 50}" y="${y + 32}" width="50" height="6" rx="3" fill="${mid}"/>`);
+    }
+    // the bolt between them, with a halo of the ground
+    const bolt = "M902 206 L994 112 L980 176 L1040 176 L948 270 L962 206 Z";
+    out.push(`<path d="${bolt}" fill="${ink}" stroke="${ink}" stroke-width="26" stroke-linejoin="round"/>`);
+    out.push(`<path d="${bolt}" fill="${lemon}" stroke="${lemon}" stroke-width="7" stroke-linejoin="round"/>`);
+    document.querySelector("#cover svg").innerHTML = out.join("");
+  }
+  {
+    const rows = [["Off", 17.8], ["Asked blocks", 5.8], ["Read ahead", 5.1], ["Whole pieces", 3.2]];
+    const room = 528 - 160 - 74;
+    document.querySelector("#cache").insertAdjacentHTML("beforeend", rows.map(([name, s], i) =>
+      `<div class="row ${i ? "" : "off"}" style="top:${128 + i * 62}px"><b>${name}</b><i style="width:${room * s / 17.8}px"></i><span style="left:${160 + room * s / 17.8 + 14}px">${s} s</span></div>`).join(""));
+  }
+</script>
+<script src="../kit.js"></script>

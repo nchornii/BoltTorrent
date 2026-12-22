@@ -35,7 +35,7 @@ pub fn tab_look(t: PaneTab) -> (&'static str, &'static str) {
         PaneTab::Files => ("files", L("Files", "Файлы")),
         PaneTab::Speed => ("gauge", L("Speed", "Скорость")),
         PaneTab::Options => ("settings-2", L("Options", "Параметры")),
-        PaneTab::Journal => ("notebook", L("Journal", "Журнал")),
+        PaneTab::Journal => ("notebook", L("Log", "Журнал")),
         PaneTab::Sources => ("cloud", L("HTTP sources", "HTTP-источники")),
     }
 }

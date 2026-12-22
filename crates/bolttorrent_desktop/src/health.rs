@@ -1200,6 +1200,7 @@ mod tests {
             next_announce_secs: None,
             error: error.then(|| "timed out".to_owned()),
             contacted: true,
+            updating: false,
             warning: None,
         });
     }

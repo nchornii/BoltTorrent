@@ -482,6 +482,13 @@ impl Prefs {
     }
 
     /// The saved choices; the file is created with the defaults when it is missing.
+    /// window.json as it is now; unlike `load_from`, a file that cannot be read is an error.
+    pub fn read(path: Option<&std::path::Path>) -> anyhow::Result<Prefs> {
+        let owned = path.map(PathBuf::from).or_else(self::path);
+        let path = owned.ok_or_else(|| anyhow::anyhow!("APPDATA is not set"))?;
+        Ok(Prefs::from_json(&std::fs::read_to_string(&path)?))
+    }
+
     pub fn load_from(path: Option<&std::path::Path>) -> Prefs {
         let owned = path.map(PathBuf::from).or_else(self::path);
         let Some(path) = owned else {
@@ -616,6 +623,20 @@ mod tests {
         );
         let unset: Value = serde_json::from_str(&Prefs::default().merged_into(None)).unwrap();
         assert!(unset.get("look").is_none());
+    }
+
+    /// After an import the window reads its file again; one that is not there changes nothing, where
+    /// a start would take the defaults and write them.
+    #[test]
+    fn reading_again_needs_the_file() {
+        let dir = std::env::temp_dir().join(format!("sb-prefs-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("window.json");
+        assert!(Prefs::read(Some(&path)).is_err() && !path.exists());
+        std::fs::write(&path, r#"{"look":"classic","theme":"light"}"#).unwrap();
+        let p = Prefs::read(Some(&path)).unwrap();
+        assert_eq!((p.look, p.theme), (Some(Look::Classic), ThemePref::Light));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

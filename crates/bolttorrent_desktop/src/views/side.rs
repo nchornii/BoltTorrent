@@ -11,7 +11,7 @@
 //! for now; other regions have their own until they move into a shared module.
 
 use crate::theme::KeyStop as _;
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
@@ -94,9 +94,11 @@ fn card(title: &str, svg: Option<&'static str>, aside: Option<String>, p: &Palet
         .child(
             div()
                 .flex()
+                // The note goes under a title it has no room beside (big text).
+                .flex_wrap()
                 .items_baseline()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
                 .mb(px(8.))
                 .child(
                     div()
@@ -148,7 +150,8 @@ fn kv(label: &str, p: &Palette) -> Div {
         .min_h(px(34.))
         .text_size(theme::fs(13.))
         .text_color(p.text_2)
-        .child(label.to_owned())
+        // The words wrap: the control beside them stays whole.
+        .child(div().flex_1().min_w_0().child(label.to_owned()))
 }
 
 struct Seg<T> {
@@ -168,8 +171,10 @@ fn segmented<T: Copy + PartialEq + 'static>(
     model: &Entity<AppModel>,
     pick: fn(&mut AppModel, T, &mut Context<AppModel>),
 ) -> Div {
+    // Words that do not fit in one line of the column go on to a second one.
     let mut row = div()
         .flex()
+        .flex_wrap()
         .gap(px(2.))
         .p(px(3.))
         .rounded(theme::r(11.))
@@ -183,12 +188,12 @@ fn segmented<T: Copy + PartialEq + 'static>(
         let v = o.value;
         let button = div()
             .id(SharedString::from(format!("{id}-{i}")))
-            .flex_1()
+            .flex_auto()
             .flex()
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .px_2()
+            .px(px(5.))
             .py(px(5.))
             .rounded(theme::r(6.))
             .text_size(theme::fs(13.))
@@ -278,7 +283,7 @@ fn same_ratio(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
@@ -777,6 +782,7 @@ impl SideView {
                 share: s.share,
                 ratio: r,
                 seed_time_mins: s.default_seed_time_mins,
+                categories: None,
             };
             if !removals::possible(m, &next) {
                 return save(m, cx);
@@ -959,7 +965,8 @@ impl SideView {
                     .relative()
                     .flex_1()
                     .min_w_0()
-                    .min_h(px(66.))
+                    // As high as its two lines need under the icon, in the user's text size.
+                    .min_h(theme::fs(16.) * (66. / 16.))
                     .rounded(theme::r(12.))
                     .flex()
                     .flex_col()

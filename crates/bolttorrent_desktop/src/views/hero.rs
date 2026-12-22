@@ -18,7 +18,7 @@ use std::{
     cell::Cell,
     rc::Rc,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
@@ -51,7 +51,7 @@ use crate::{
             anim,
             figure::{figure, split_sign, with_unit},
             meters::{self, Snap},
-            text_width,
+            figures_width, text_width,
         },
     },
 };
@@ -141,6 +141,8 @@ fn small_size() -> f32 {
     (30. * k()).round()
 }
 const UNIT: f32 = 13.;
+/// The button of the chart's span without its words: the padding, the gap and the arrow.
+const SPAN_REST: f32 = 7. + 3. + 12. + 5.;
 
 /// The steps of the history a column of `n` shows, out of `total`.
 fn steps_of(c: usize, n: usize, total: usize) -> std::ops::Range<usize> {
@@ -248,13 +250,13 @@ fn tone_color(t: EventTone, p: &Palette) -> Hsla {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 fn today_key() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    crate::clock::local().format("%Y-%m-%d").to_string()
 }
 
 /// "18.7 GB" as ("18.7", "GB").
@@ -276,7 +278,7 @@ fn air_speed(s: &Snapshot) -> u64 {
 
 /// The last `n` days of `daily`, oldest first, as shares of the busiest one.
 fn days(daily: &[crate::api::DayTotal], n: usize, up: bool) -> Vec<f32> {
-    let today = chrono::Local::now().date_naive();
+    let today = crate::clock::local().date_naive();
     let vals: Vec<u64> = (0..n)
         .rev()
         .map(|back| {
@@ -590,7 +592,7 @@ impl HeroView {
             .flex_shrink_0()
             .h(theme::fs(20.))
             .pl(px(7.))
-            .pr(px(5.))
+            .pr(px(SPAN_REST - 7. - 3. - 12.))
             .rounded(theme::r(6.))
             .flex()
             .items_center()
@@ -1001,6 +1003,19 @@ fn small_room() -> f32 {
     TILE_W - 2. * theme::pad(14.).as_f32() - 2.
 }
 
+/// The first of `words` that is no wider than `room` at this size, longest first; the last one
+/// where none is.
+fn first_that_fits<'a>(
+    window: &Window,
+    words: &[&'a str],
+    size: f32,
+    weight: FontWeight,
+    room: f32,
+) -> &'a str {
+    let fits = |w: &&&str| figures_width(window, w, theme::fs(size), weight) <= room;
+    words.iter().find(fits).or(words.last()).copied().unwrap_or_default()
+}
+
 /// How wide a small tile's figure and its unit are drawn (`readout` at `small_size()`).
 fn readout_width(window: &mut Window, num: &str, unit: &str) -> f32 {
     let figure = text_width(window, num, theme::fs(small_size()), FontWeight::SEMIBOLD);
@@ -1053,6 +1068,8 @@ struct AdapterInfo {
     up: Option<bool>,
     status: String,
     note: Option<String>,
+    /// The note in a few words, for a tile with one line for it.
+    brief: Option<String>,
     warn: bool,
     incoming: u64,
     /// The adapter is gone: the foot is the way to choose another (Settings → Network).
@@ -1386,7 +1403,9 @@ impl Render for HeroView {
                                 .up_since_unix
                                 .is_some_and(|t| now.saturating_sub(t) > 600)
                             && list.iter().any(|t| t.state == StateName::Seeding);
+                        let mut brief = None;
                         let note = if unreachable {
+                            brief = Some(L("Nobody came in ›", "Входящих нет ›").to_owned());
                             Some(
                                 L(
                                     "No peer has connected in yet. Why?",
@@ -1396,6 +1415,7 @@ impl Render for HeroView {
                             )
                         } else if let Some((lost_at, back_at)) = loss {
                             let lasted = duration(back_at.saturating_sub(lost_at).max(1));
+                            brief = Some(format!("{} {lasted}", L("Lost for", "Пропадал на")));
                             // The clock for today, the date for an older day.
                             let at = since(lost_at, now);
                             let today = at == clock(lost_at, false);
@@ -1425,6 +1445,7 @@ impl Render for HeroView {
                             status: L("Up · kill switch on", "Работает · с защитой")
                                 .to_owned(),
                             note,
+                            brief,
                             warn: unreachable,
                             incoming: reach.incoming,
                             pick: false,
@@ -1437,6 +1458,7 @@ impl Render for HeroView {
                         status: L("No adapter chosen", "Адаптер не выбран").to_owned(),
                         // The bar over the list says what it is for.
                         note: None,
+                        brief: None,
                         warn: false,
                         incoming: reach.incoming,
                         pick: true,
@@ -1457,6 +1479,7 @@ impl Render for HeroView {
                             up: Some(false),
                             status: L("No adapter · Air stopped", "Адаптера нет · Эфир стоит")
                                 .to_owned(),
+                            brief: gone.as_ref().map(|a| format!("{} {a}", L("Gone for", "Нет уже"))),
                             // Two lines at the most: the tile's footer stays on the row's line.
                             note: Some(match (lang(), gone) {
                                 (Lang::En, Some(a)) => {
@@ -1479,6 +1502,7 @@ impl Render for HeroView {
                         up: None,
                         status: L("Checking…", "Проверка…").to_owned(),
                         note: None,
+                        brief: None,
                         warn: false,
                         incoming: 0,
                         pick: false,
@@ -1626,30 +1650,33 @@ impl Render for HeroView {
             })
             .children(bubble.map(|b| deferred(b).with_priority(2)));
 
+        let title = if mode == Kind::Air {
+            L("Upload", "Отдача")
+        } else {
+            L("Download", "Приём")
+        };
+        // Beside the title: whole or not at all. The chart below is as wide as this line.
+        let mut beside = w - text_width(window, title, theme::fs(12.5), FontWeight::SEMIBOLD) - 16.;
         let caption = if self.cursor.is_some() {
             let hint = L(
                 "← → time · Shift to select · Esc to clear",
                 "← → время · Shift — выделить · Esc — снять",
             );
-            Some(hint.to_owned())
+            let clear = L("Esc to clear", "Esc — снять");
+            Some(first_that_fits(window, &[hint, clear], 11.5, FontWeight::NORMAL, beside).to_owned())
         } else {
-            has_data.then(|| format!("{} {}", L("peak", "пик"), speed(fastest)))
+            // The last pixels are the layout's rounding.
+            beside -= 8. + 3. + SPAN_REST + text_width(window, span_short(span), theme::fs(11.5), FontWeight::NORMAL);
+            has_data
+                .then(|| format!("{} {}", L("peak", "пик"), speed(fastest)))
+                .filter(|c| figures_width(window, c, theme::fs(11.5), FontWeight::NORMAL) <= beside)
         };
         let span_button = self.cursor.is_none().then(|| self.span_button(span, &p, cx));
         let main = tile(&p)
             .flex_1()
             .min_w(px(250.))
             .child(
-                tile_head(
-                    if mode == Kind::Air {
-                        L("Upload", "Отдача")
-                    } else {
-                        L("Download", "Приём")
-                    },
-                    None,
-                    true,
-                    &p,
-                )
+                tile_head(title, None, true, &p)
                 .children(span_button)
                 .children(caption.map(|text| {
                     div()
@@ -1693,20 +1720,19 @@ impl Render for HeroView {
                 .map(|d| d.rounded(theme::r(16.))),
             );
 
+        let sent = if mode == Kind::Air {
+            L("sent since midnight", "отдано с полуночи")
+        } else {
+            L("received since midnight", "принято с полуночи")
+        };
+        let short = L("since midnight", "с полуночи");
+        let sent = first_that_fits(window, &[sent, short], 11.5, FontWeight::NORMAL, small_room());
         let today_tile = tile(&p)
             .map(sized)
             .flex_shrink_0()
             .child(tile_head(
                 L("Today", "Сегодня"),
-                Some((
-                    if mode == Kind::Air {
-                        L("sent since midnight", "отдано с полуночи")
-                    } else {
-                        L("received since midnight", "принято с полуночи")
-                    }
-                    .to_owned(),
-                    false,
-                )),
+                Some((sent.to_owned(), false)),
                 false,
                 &p,
             ))
@@ -1796,6 +1822,11 @@ impl Render for HeroView {
                     .child(readout(up_led, up_unit, small_size(), &p))
                     .child(tile_foot(L("peers", "пиры"), peers.to_string(), false, &p));
                 let (shown, on, hot) = blocks;
+                let what = format!("{} ▾", after_label(after));
+                let when = [L("when done", "когда всё"), L("after", "потом")];
+                let room = small_room() - 6.
+                    - text_width(window, &what, theme::fs(11.), FontWeight::SEMIBOLD);
+                let when = first_that_fits(window, &when, 11., FontWeight::NORMAL, room);
                 let queue_tile = tile(&p)
                     .map(sized)
                     .flex_shrink_0()
@@ -1820,8 +1851,8 @@ impl Render for HeroView {
                     })
                     .child(
                         tile_foot(
-                            L("when done", "когда всё"),
-                            format!("{} ▾", after_label(after)),
+                            when,
+                            what,
                             false,
                             &p,
                         )
@@ -1914,6 +1945,12 @@ impl Render for HeroView {
                 // A warning keeps a line (it says why to press the tile); the foot gives way.
                 let squeezed = warn && fit == 0 && adapter.note.is_some();
                 let note_lines = if squeezed { 1 } else { fit };
+                // One line rarely has the room for a sentence: it says the same in a few words, and
+                // the tooltip has it whole.
+                let fits = adapter.note.as_ref().is_none_or(|n| {
+                    figures_width(window, n, theme::fs(11.), FontWeight::NORMAL) <= small_room()
+                });
+                let brief = adapter.brief.clone().filter(|_| note_lines == 1 && !fits);
                 // A note with no room at all is the status's tooltip.
                 let note_tip = adapter.note.clone().filter(|_| note_lines == 0);
                 let adapter_tile =
@@ -1981,7 +2018,7 @@ impl Render for HeroView {
                                 .text_color(if warn { p.amber } else { p.text_2 })
                                 // «Почему?»: the tile's own click answers it.
                                 .when(warn, |d| d.underline())
-                                .child(n)
+                                .child(brief.unwrap_or(n))
                         }))
                         .when(!squeezed && !adapter.pick, |d| {
                             d.child(tile_foot(

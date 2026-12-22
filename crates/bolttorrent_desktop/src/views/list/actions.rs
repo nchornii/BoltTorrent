@@ -23,6 +23,7 @@ use crate::{
 };
 
 use super::{
+    dht_search::can_search_dht,
     menu::{RowAct, can_force, can_order, can_super_seed, playable},
     sort::starts,
 };
@@ -58,6 +59,8 @@ actions!(
         PlayTorrent,
         SuperSeed,
         AddPeersTo,
+        /// «Заменить адрес трекера…» of the targets (issue #28)
+        ReplaceTrackerAddress,
         /// Alt+Home / Alt+End in the list
         QueueTop,
         QueueBottom,
@@ -196,6 +199,9 @@ pub fn wire<E: InteractiveElement, V: 'static>(
         PlayTorrent => |m: &Entity<AppModel>, cx: &mut Context<V>| run(m, RowAct::Play, None, cx),
         SuperSeed => |m: &Entity<AppModel>, cx: &mut Context<V>| run(m, RowAct::SuperSeed, None, cx),
         AddPeersTo => |m: &Entity<AppModel>, cx: &mut Context<V>| run(m, RowAct::AddPeers, None, cx),
+        ReplaceTrackerAddress => |m: &Entity<AppModel>, cx: &mut Context<V>| {
+            run(m, RowAct::ReplaceTrackers, None, cx)
+        },
         QueueTop => |m: &Entity<AppModel>, cx: &mut Context<V>| run(m, RowAct::QueueTop, None, cx),
         QueueBottom => |m: &Entity<AppModel>, cx: &mut Context<V>| run(m, RowAct::QueueBottom, None, cx),
         PauseAll => |m: &Entity<AppModel>, cx: &mut Context<V>| pause_all(m, true, cx),
@@ -353,6 +359,8 @@ pub(crate) fn report_batch(
     if let Some(text) = &left {
         m.toast(text.clone(), ToastTone::Error, None, None, cx);
     }
+    // Past their limits, they were not started: one question about all of them (issue #39).
+    crate::stops::ask(m, batch.past_limit.clone(), batch.done.len(), crate::stops::Go::Resume, cx);
     match batch_trouble(m, what, &batch) {
         Some(text) => m.toast(text, ToastTone::Error, None, None, cx),
         None if left.is_some() => return,
@@ -363,7 +371,7 @@ pub(crate) fn report_batch(
     };
 }
 
-fn l2(en: String, ru: String) -> String {
+pub(super) fn l2(en: String, ru: String) -> String {
     match lang() {
         Lang::En => en,
         Lang::Ru => ru,
@@ -411,11 +419,11 @@ fn unlimited_text(m: &AppModel, hashes: &[String]) -> Option<String> {
     Some(match (m.torrent(first), hashes.len()) {
         (Some(t), 1) => l2(
             format!("“{}” seeds on with no limit. You can set a new one in its options", t.name),
-            format!("«{}» раздаётся дальше, без предела. Новый можно задать в её настройках", t.name),
+            format!("«{}» раздаётся дальше, без лимита. Новый можно задать в её настройках", t.name),
         ),
         (_, n) => l2(
             format!("Seeding on with no limit: {n}"),
-            format!("Раздаются дальше, без предела: {n}"),
+            format!("Раздаются дальше, без лимита: {n}"),
         ),
     })
 }
@@ -544,6 +552,26 @@ pub(crate) fn set_paused<V: 'static>(
         let what = pause_what(paused);
         batch(model, what, |b| b.set_paused(hashes, paused), None, cx);
     }
+}
+
+/// Starts `hashes` past the queues, or puts them back in line; of those `past` their share limits
+/// it asks first, as a plain resume does.
+pub(crate) fn force<V: 'static>(
+    model: &Entity<AppModel>,
+    hashes: Vec<String>,
+    past: Vec<String>,
+    on: bool,
+    cx: &mut Context<V>,
+) {
+    let started = hashes.len();
+    bulk(model, force_what(), hashes, move |b, h| b.set_forced(h, on), None, cx);
+    model.update(cx, |m, cx| {
+        crate::stops::ask(m, past, started, crate::stops::Go::Force, cx);
+    });
+}
+
+pub(crate) fn force_what() -> &'static str {
+    L("Couldn't change forced start", "Не удалось изменить запуск вне очереди")
 }
 
 pub(crate) fn pause_what(paused: bool) -> &'static str {
@@ -697,7 +725,7 @@ pub(crate) fn run<V: 'static>(
         RowAct::Rename => model.update(cx, |m, cx| m.rename_torrent(h, cx)),
         RowAct::OpenFolder => reveal(model, &t, cx),
         RowAct::CheckFirst => {
-            let list = hashes(&|x| x.check_waits());
+            let list = hashes(&|x| x.in_check_line());
             if !list.is_empty() {
                 let what = L("Couldn't move the check up", "Не удалось поднять проверку");
                 call(model, what, |b| b.check_first(list), cx).detach();
@@ -729,6 +757,10 @@ pub(crate) fn run<V: 'static>(
                 batch(model, what, |b| b.recheck_many(list), None, cx)
             }
         }
+        RowAct::MarkComplete => {
+            let list = hashes(&super::menu::can_mark_complete);
+            crate::views::mark_complete::ask(model, list, cx);
+        }
         RowAct::Announce => bulk(
             model,
             L("Couldn't announce", "Не удалось обратиться к трекерам"),
@@ -737,6 +769,7 @@ pub(crate) fn run<V: 'static>(
             Some(L("Asking the trackers now", "Спрашиваем трекеры сейчас").to_owned()),
             cx,
         ),
+        RowAct::SearchDht => super::dht_search::run(model, hashes(&can_search_dht), cx),
         // The shortcut on Air's torrents alone: say why nothing happens.
         RowAct::Force if !all.iter().any(can_force) => model.update(cx, |m, cx| {
             m.toast(
@@ -757,17 +790,10 @@ pub(crate) fn run<V: 'static>(
             } else {
                 all.iter().any(|x| can_force(x) && !x.forced)
             };
-            bulk(
-                model,
-                L(
-                    "Couldn't change forced start",
-                    "Не удалось изменить запуск вне очереди",
-                ),
-                hashes(&|x| can_force(x) && x.forced != on),
-                move |b, h| b.set_forced(h, on),
-                None,
-                cx,
-            );
+            let of = |past: bool| {
+                hashes(&|x| can_force(x) && x.forced != on && (on && crate::stops::asks(x)) == past)
+            };
+            force(model, of(false), of(true), on, cx);
         }
         RowAct::SuperSeed => {
             let on = !t.super_seeding;
@@ -887,6 +913,10 @@ pub(crate) fn run<V: 'static>(
             cx,
         ),
         RowAct::AddPeers => model.update(cx, |m, cx| m.ask_add_peers(Some(h), cx)),
+        RowAct::ReplaceTrackers => {
+            let list = hashes(&|x| !x.trackers.is_empty());
+            model.update(cx, |m, cx| m.ask_replace_trackers(Some(list), cx));
+        }
         // One has them among its Options; the dialog with «don't change» is for several.
         RowAct::Edit if all.len() == 1 => model.update(cx, |m, cx| m.open_options(h, cx)),
         RowAct::Edit => {

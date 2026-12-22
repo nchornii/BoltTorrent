@@ -19,10 +19,12 @@ use librqbit_core::torrent_metainfo::NameRules;
 
 use crate::{
     file_ops::FileOps,
-    storage::readonly::ReadOnlyStorage,
+    storage::{kept::KeptEnds, readonly::ReadOnlyStorage},
     torrent_state::{
         CheckFiles, CheckPhase, CheckStats, TorrentMetadata, check_progress::CheckProgress,
+        on_disk,
     },
+    type_aliases::BF,
 };
 
 /// What a [`ReadOnlyCheck`] found.
@@ -48,6 +50,8 @@ impl CheckedPieces {
 pub struct ReadOnlyCheck {
     metadata: TorrentMetadata,
     storage: ReadOnlyStorage,
+    /// Some of the files were deleted (`kept`).
+    has_kept: bool,
     progress: CheckProgress,
     stop: AtomicBool,
 }
@@ -82,7 +86,31 @@ impl ReadOnlyCheck {
             progress: CheckProgress::new(metadata.file_infos.len()),
             storage: ReadOnlyStorage::at(paths),
             metadata,
+            has_kept: false,
             stop: AtomicBool::new(false),
+        })
+    }
+
+    /// Issue #34: these files were deleted from the disk, and `path` said where the ends kept of
+    /// each are. Their other pieces are not read: they are missing.
+    pub fn kept(mut self, kept: impl IntoIterator<Item = (usize, KeptEnds)>) -> Self {
+        for (index, ends) in kept {
+            if let Some(length) = self.metadata.file_infos.get(index).map(|f| f.len) {
+                self.storage = self.storage.kept(index, ends, length);
+                self.has_kept = true;
+            }
+        }
+        self
+    }
+
+    /// The pieces known to be missing without a read; None when no file was deleted.
+    fn known_missing(&self) -> Option<BF> {
+        let (lengths, files) = (self.metadata.lengths(), &self.metadata.file_infos);
+        self.has_kept.then(|| {
+            let (there, _) = on_disk::lengths_now(&self.storage, files);
+            let mut missing = on_disk::missing_pieces(lengths, files, &there);
+            on_disk::mark_gone(&mut missing, lengths, files, &self.storage);
+            missing
         })
     }
 
@@ -96,7 +124,7 @@ impl ReadOnlyCheck {
             &self.storage,
             &self.metadata.file_infos,
         )
-        .initial_check(&self.progress, &self.stop);
+        .initial_check(&self.progress, &self.stop, self.known_missing().as_ref());
         self.progress.set_phase(CheckPhase::Waiting);
         if self.stop.load(Ordering::Relaxed) {
             anyhow::bail!("The check was stopped");
@@ -137,6 +165,108 @@ impl ReadOnlyCheck {
     /// The torrent's files, padding files included, by index.
     pub fn file_infos(&self) -> &crate::FileInfos {
         &self.metadata.file_infos
+    }
+
+    /// BoltTorrent (issue #34): reads only these pieces and checks each against its hash (v1,
+    /// v2 or both, as a session checks a piece it downloaded). By piece, in the order given:
+    /// whole or not. A piece that cannot be read (a file missing or short) is not whole; a
+    /// number past the last piece is refused.
+    pub fn check_pieces(&self, pieces: &[u32]) -> anyhow::Result<Vec<bool>> {
+        let ops = FileOps::new(
+            &self.metadata.info,
+            &self.storage,
+            &self.metadata.file_infos,
+        );
+        let lengths = self.metadata.lengths();
+        pieces
+            .iter()
+            .map(|&piece| {
+                if self.stop.load(Ordering::Relaxed) {
+                    anyhow::bail!("The check was stopped");
+                }
+                let index = lengths
+                    .validate_piece_index(piece)
+                    .with_context(|| format!("no piece {piece} in the torrent"))?;
+                Ok(ops.check_piece(index).unwrap_or(false))
+            })
+            .collect()
+    }
+}
+
+/// BoltTorrent (issue #34): where a torrent's files lie in its bytes, as a session lays them
+/// out: padding files included, a v2 file starting at a piece boundary.
+#[derive(Debug, Clone)]
+pub struct TorrentLayout {
+    /// By file index, padding files included.
+    pub files: crate::FileInfos,
+    pub piece_length: u32,
+    pub total_length: u64,
+    pub pieces: u32,
+}
+
+impl TorrentLayout {
+    /// The torrent of `torrent_bytes`, its names read by `rules`. Nothing on the disk is asked.
+    pub fn of(torrent_bytes: Bytes, rules: NameRules) -> anyhow::Result<Self> {
+        let parsed = crate::session::torrent_from_bytes(torrent_bytes)?;
+        let info = parsed.meta.info.data.validate_with(rules)?;
+        let metadata =
+            TorrentMetadata::new(info, parsed.torrent_bytes, parsed.meta.info.raw_bytes.0)?;
+        let lengths = metadata.lengths();
+        Ok(Self {
+            piece_length: lengths.default_piece_length(),
+            total_length: lengths.total_length(),
+            pieces: lengths.total_pieces(),
+            files: metadata.file_infos,
+        })
+    }
+
+    /// The files, padding and empty ones left out, with a byte in piece `piece`.
+    pub fn files_of_piece(&self, piece: u32) -> impl Iterator<Item = usize> + '_ {
+        let start = u64::from(piece) * u64::from(self.piece_length);
+        let end = start + u64::from(self.piece_length);
+        let first = self.files.partition_point(|f| f.offset_in_torrent + f.len <= start);
+        self.files
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(move |(_, f)| f.offset_in_torrent < end)
+            .filter(|(_, f)| !f.attrs.padding && f.len > 0)
+            .map(|(index, _)| index)
+    }
+
+    /// The pieces with a byte of file `index`.
+    pub fn pieces_of_file(&self, index: usize) -> std::ops::Range<u32> {
+        let Some(f) = self.files.get(index).filter(|f| f.len > 0) else {
+            return 0..0;
+        };
+        let piece = |at: u64| u32::try_from(at / u64::from(self.piece_length)).unwrap_or(u32::MAX);
+        piece(f.offset_in_torrent)..piece(f.offset_in_torrent + f.len - 1) + 1
+    }
+
+    /// What must stay of file `index` once it is deleted from the disk: its bytes in its first
+    /// and in its last piece, each only when another file has bytes in that piece too.
+    pub fn kept_ends(&self, index: usize) -> KeptEnds {
+        let pieces = self.pieces_of_file(index);
+        let Some(f) = self.files.get(index).filter(|f| !pieces.is_empty() && !f.attrs.padding)
+        else {
+            return KeptEnds::default();
+        };
+        let shared = |piece: u32| self.files_of_piece(piece).any(|other| other != index);
+        let (start, end) = (f.offset_in_torrent, f.offset_in_torrent + f.len);
+        let (first, last) = (pieces.start, pieces.end - 1);
+        let piece_length = u64::from(self.piece_length);
+        KeptEnds {
+            head: if shared(first) {
+                ((u64::from(first) + 1) * piece_length).min(end) - start
+            } else {
+                0
+            },
+            tail: if last > first && shared(last) {
+                end - u64::from(last) * piece_length
+            } else {
+                0
+            },
+        }
     }
 }
 
@@ -265,5 +395,118 @@ mod tests {
         let check = ReadOnlyCheck::new(torrent, NameRules::Utf8, at(&folder)).unwrap();
         check.stop();
         assert!(check.run().is_err());
+    }
+
+    /// Issue #34: files of lengths in units of a tenth of a piece.
+    fn layout(lens: &[u64], padding: &[usize]) -> TorrentLayout {
+        let total = lens.iter().sum::<u64>() * 100;
+        let mut offset = 0;
+        let files = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let mut f = crate::file_info::FileInfo {
+                    relative_filename: PathBuf::from(format!("{i}")),
+                    offset_in_torrent: offset,
+                    piece_range: 0..0,
+                    attrs: Default::default(),
+                    len: len * 100,
+                };
+                f.attrs.padding = padding.contains(&i);
+                offset += f.len;
+                f
+            })
+            .collect();
+        TorrentLayout {
+            files,
+            piece_length: 1000,
+            total_length: total,
+            pieces: u32::try_from(total.div_ceil(1000)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn only_the_ends_other_files_need_are_kept() {
+        let ends = |head: u64, tail: u64| KeptEnds { head: head * 100, tail: tail * 100 };
+        // a 0..25, b 25..47, c 47..60: a and b meet in piece 2, b and c in piece 4.
+        let l = layout(&[25, 22, 13], &[]);
+        assert_eq!(l.kept_ends(0), ends(0, 5));
+        assert_eq!(l.kept_ends(1), ends(5, 7));
+        assert_eq!(l.kept_ends(2), ends(3, 0));
+        assert_eq!(l.files_of_piece(2).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(l.files_of_piece(3).collect::<Vec<_>>(), [1]);
+        assert_eq!(l.pieces_of_file(1), 2..5);
+        // Files that end where a piece ends need nothing of each other.
+        let l = layout(&[20, 10, 5], &[]);
+        for index in 0..3 {
+            assert_eq!(l.kept_ends(index), KeptEnds::default(), "file {index}");
+        }
+        // Three small files in one piece, and one that lies in two pieces, both shared.
+        let l = layout(&[3, 4, 9, 4], &[]);
+        assert_eq!(l.kept_ends(0), ends(3, 0));
+        assert_eq!(l.kept_ends(1), ends(4, 0));
+        assert_eq!(l.kept_ends(2), ends(3, 6));
+        assert_eq!(l.kept_ends(3), ends(4, 0));
+        // Pad files and empty files have no bytes anyone seeds.
+        let l = layout(&[15, 5, 0, 12], &[1]);
+        for index in 0..4 {
+            assert_eq!(l.kept_ends(index), KeptEnds::default(), "file {index}");
+        }
+        // The empty one between two that share a piece hides neither.
+        let l = layout(&[15, 0, 12], &[]);
+        assert_eq!(l.kept_ends(0), ends(0, 5));
+        assert_eq!(l.kept_ends(1), KeptEnds::default());
+        assert_eq!(l.kept_ends(2), ends(5, 0));
+        assert_eq!(l.kept_ends(9), KeptEnds::default(), "no such file");
+    }
+
+    /// b/b.bin deleted, its ends in a small file of their own: the pieces it shares are whole,
+    /// the ones of its own are missing, and none of its missing bytes is ever read as another.
+    #[tokio::test]
+    async fn a_deleted_file_keeps_the_pieces_of_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Show");
+        std::fs::create_dir_all(&show).unwrap();
+        create_new_file_with_random_content(&show.join("a.bin"), PIECE + 100);
+        create_new_file_with_random_content(&show.join("b.bin"), PIECE * 3);
+        create_new_file_with_random_content(&show.join("c.bin"), PIECE + 100);
+        let torrent = crate::create_torrent(
+            &show,
+            CreateTorrentOptions {
+                piece_length: Some(u32::try_from(PIECE).unwrap()),
+                ..Default::default()
+            },
+            &crate::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap();
+        let ends = TorrentLayout::of(torrent.clone(), NameRules::Utf8).unwrap().kept_ends(1);
+        assert_eq!(ends, KeptEnds { head: PIECE as u64 - 100, tail: 100 });
+        let whole = std::fs::read(show.join("b.bin")).unwrap();
+        let small: Vec<u8> = [&whole[..PIECE - 100], &whole[PIECE * 3 - 100..]].concat();
+        std::fs::write(show.join("b.kept"), &small).unwrap();
+        std::fs::remove_file(show.join("b.bin")).unwrap();
+        let check = || {
+            ReadOnlyCheck::new(torrent.clone(), NameRules::Utf8, |index, rel| {
+                Some(show.join(if index == 1 { Path::new("b.kept") } else { rel }))
+            })
+            .unwrap()
+            .kept([(1, ends)])
+        };
+        let found = check().run().unwrap();
+        // Pieces: 0 (a), 1 (a and b), 2 and 3 (b), 4 (b and c), 5 (c).
+        assert_eq!(found.have[0], 0b1100_1100);
+        assert_eq!(found.unreadable, [false, false, false]);
+        assert_eq!(
+            check().check_pieces(&[0, 1, 2, 3, 4, 5]).unwrap(),
+            [true, true, false, false, true, true]
+        );
+        // The small file cut short: its tail is missing, the head it still has is not.
+        std::fs::write(show.join("b.kept"), &small[..small.len() - 1]).unwrap();
+        assert_eq!(check().run().unwrap().have[0], 0b1100_0100);
+        std::fs::remove_file(show.join("b.kept")).unwrap();
+        assert_eq!(check().run().unwrap().have[0], 0b1000_0100);
     }
 }

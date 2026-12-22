@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike as _, Days, Local, NaiveDate};
+use chrono::{Datelike as _, Days, NaiveDate};
 use gpui_kit::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
@@ -142,7 +142,7 @@ impl Render for HeatmapView {
         }
         let m = self.model.read(cx);
         let up = m.mode == Kind::Air;
-        let cells = cells(&m.daily, up, Local::now().date_naive());
+        let cells = cells(&m.daily, up, crate::clock::local().date_naive());
         let steps = steps(&cells);
         let last = last_day(&cells);
         let total: u64 = cells.iter().filter_map(|c| c.v).sum();
@@ -290,8 +290,9 @@ impl Render for HeatmapView {
                 div()
                     .mt(px(8.))
                     .flex()
+                    .flex_wrap()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap_x(px(8.))
                     .text_size(theme::fs(11.))
                     .text_color(p.text_3)
                     .whitespace_nowrap()

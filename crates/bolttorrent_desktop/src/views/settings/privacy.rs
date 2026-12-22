@@ -6,7 +6,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use super::{Key, SettingsView, defaults, fmt_num, help::Term, same_path, tr, ui};
+use super::{Key, SettingsView, category_rules::rules_line, defaults, fmt_num, help::Term, same_path, tr, ui};
 use crate::{
     api::{AppSettings, Category, EngineSettings, Filed},
     i18n::{L, plural},
@@ -390,7 +390,41 @@ impl SettingsView {
                 );
                 continue;
             }
+            let open = self.cat_page.open.as_deref() == Some(name.as_str());
             let mut acts = ui::acts().child(
+                ui::x_btn(
+                    SharedString::from(format!("set-cat-opts-{i}")),
+                    if open { "chevron-up" } else { "settings-2" },
+                    if open {
+                        tr(format!("Close the options of {name}"), format!("Закрыть параметры «{name}»"))
+                    } else {
+                        tr(
+                            format!("Options of {name}: limits, folder for unfinished files, names it takes"),
+                            format!("Параметры «{name}»: пределы, папка для недокачанного, какие торренты забирает"),
+                        )
+                    },
+                    p,
+                )
+                .on_click({
+                    let name = name.clone();
+                    cx.listener(move |this, _, _, cx| this.toggle_cat_rules(&name, cx))
+                }),
+            );
+            if i > 0 {
+                acts = acts.child(
+                    ui::x_btn(
+                        SharedString::from(format!("set-cat-up-{i}")),
+                        "arrow-up",
+                        tr(
+                            format!("Move {name} up: it wins when several categories take a new torrent"),
+                            format!("Поднять «{name}»: она важнее, если новый торрент подходит нескольким категориям"),
+                        ),
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.move_category_up(i, cx))),
+                );
+            }
+            acts = acts.child(
                 ui::x_btn(
                     SharedString::from(format!("set-cat-ren-{i}")),
                     "pencil",
@@ -467,10 +501,14 @@ impl SettingsView {
             );
             g = g.row(
                 ui::Row::new(SharedString::from(format!("set-cat-{i}")), c.name.clone())
-                    .hint(folder_line)
+                    .hint(rules_line(c, folder_line))
                     .keywords(words)
                     .control(acts),
             );
+            if open && let Some(s) = self.engine(cx) {
+                let rows = self.category_rule_rows(c, &s, p, window, cx);
+                g = g.rows(rows);
+            }
         }
 
         let state = self.field(Key::CatName, None, L("New category", "Новая категория"), window, cx);
@@ -553,7 +591,7 @@ impl SettingsView {
 
     /// Saves the list `new`. «Отменить» puts back what differs from `old`: a category removed
     /// comes back with its torrents.
-    fn send_categories(&mut self, old: Vec<Category>, new: Vec<Category>, cx: &mut Context<Self>) {
+    pub(super) fn send_categories(&mut self, old: Vec<Category>, new: Vec<Category>, cx: &mut Context<Self>) {
         if old == new {
             return;
         }
@@ -710,10 +748,7 @@ impl SettingsView {
             return;
         }
         self.cat_error = None;
-        let category = Category {
-            name: n,
-            folder: self.cat_folder.clone(),
-        };
+        let category = Category::new(n, self.cat_folder.clone());
         let mut next = s.categories.clone();
         next.push(category.clone());
         ui::touch(L("New category", "Новая категория").into());

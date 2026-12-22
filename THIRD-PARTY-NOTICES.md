@@ -26,12 +26,12 @@ Downloaded at run time, not part of the repository or the installer:
 
 | Crate | Licence | Origin |
 | --- | --- | --- |
-| bolttorrent 2.5.0 | GPL-3.0-or-later | BoltTorrent |
+| bolttorrent 2.6.0 | GPL-3.0-or-later | BoltTorrent |
 | bolttorrent-core 0.1.0 | GPL-3.0-or-later | BoltTorrent |
-| bolttorrent-desktop 2.5.0 | GPL-3.0-or-later | BoltTorrent |
-| bolttorrent-services 2.5.0 | GPL-3.0-or-later | BoltTorrent |
-| bolttorrent-setup 2.5.0 | GPL-3.0-or-later | BoltTorrent |
-| bolttorrent-winint 2.5.0 | GPL-3.0-or-later | BoltTorrent |
+| bolttorrent-desktop 2.6.0 | GPL-3.0-or-later | BoltTorrent |
+| bolttorrent-services 2.6.0 | GPL-3.0-or-later | BoltTorrent |
+| bolttorrent-setup 2.6.0 | GPL-3.0-or-later | BoltTorrent |
+| bolttorrent-winint 2.6.0 | GPL-3.0-or-later | BoltTorrent |
 | librqbit 9.1.0 | Apache-2.0 | https://github.com/ikatson/rqbit |
 | librqbit-bencode 9.1.0 | Apache-2.0 | https://github.com/ikatson/rqbit |
 | librqbit-buffers 9.1.0 | Apache-2.0 | BoltTorrent |

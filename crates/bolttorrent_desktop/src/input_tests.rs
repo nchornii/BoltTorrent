@@ -23,11 +23,15 @@ use crate::{
     prefs::{Look, Prefs},
 };
 
+/// Issue #40: names given to files in the add dialog.
+mod add_names;
 /// Round 21: big lists draw only what is in sight.
 mod awards;
 mod big;
 /// Round 25: how much time the speed charts show.
 mod chart;
+/// Issues #33 and #19: a category's options in Settings.
+mod category_rules;
 /// Round 21: the details, their share limits, boxes, trackers and HTTP sources.
 mod classic;
 mod details;
@@ -39,8 +43,12 @@ mod vpn;
 mod keyboard;
 /// Selection, filtering and row commands on the demo engine.
 mod list;
+/// Issue #37: a torrent's log and a peer's, "Search DHT now".
+mod log;
 /// Round 25: the road of copies.
 mod miles;
+/// Issue #16: the page of a qBittorrent on another computer.
+mod remote;
 /// Issue #31: the thumb of every list taken with the mouse.
 mod scrollbar;
 /// Round 25: Tablo's table.
@@ -59,8 +67,16 @@ mod review25;
 mod flow25;
 /// Rounds 25 and 26: the size of Settings, its table of contents and Appearance's preview.
 mod settings;
+/// Issue #37: «Экспорт настроек», «Импорт настроек» and what an import changes in the window.
+mod settings_file;
 /// Round 25: Statistics of one direction alone.
 mod stats;
+/// Issues #36 and #28: the tracker column in both looks, «Заменить адрес трекера».
+mod trackers;
+/// Issue #34: files deleted from the disk, the torrent seeding the rest.
+mod delete_files;
+/// Issue #23: every text of the window seen whole, in every language.
+mod fit;
 
 /// The text boxes made so far, in the order they were made.
 #[derive(Clone, Default)]
@@ -240,13 +256,19 @@ impl Win {
         let lines = self.boxes.lines.borrow().clone();
         let areas = self.boxes.areas.borrow().clone();
         let shown = |b: gpui_kit::Bounds<Pixels>| b.size.width > Pixels::ZERO;
+        // The list's search says one word where it has no room for three.
+        let called = |p: &str| {
+            let whole = match p {
+                "Find" => "Find in the list",
+                "Найти" => "Найти в списке",
+                p => p,
+            };
+            names.contains(&p) || names.contains(&whole)
+        };
         let hit = self.cx.update(|_, cx| {
             let line = lines.iter().rev().find(|s| {
                 let s = s.read(cx);
-                shown(s.input_bounds())
-                    && names
-                        .iter()
-                        .any(|n| s.presentation().placeholder().as_ref() == *n)
+                shown(s.input_bounds()) && called(s.presentation().placeholder().as_ref())
             });
             if let Some(s) = line {
                 return Some(TextBox::Line(s.clone()));
@@ -256,10 +278,7 @@ impl Win {
                 .rev()
                 .find(|s| {
                     let s = s.read(cx);
-                    shown(s.input_bounds())
-                        && names
-                            .iter()
-                            .any(|n| s.presentation().placeholder().as_ref() == *n)
+                    shown(s.input_bounds()) && called(s.presentation().placeholder().as_ref())
                 })
                 .map(|s| TextBox::Area(s.clone()))
         });

@@ -188,8 +188,11 @@ fn f2_on_a_file_renames_the_file_and_tab_brings_its_controls(cx: &mut TestAppCon
         "the file's F2, not the torrent's"
     );
     let b = w.box_in_focus().expect("the name turned into a field");
+    // The ending is not selected: typing leaves it.
     let old = b.value(&mut w.cx);
-    assert!(!old.is_empty());
+    let (_, ending) = old.rsplit_once('.').expect("the demo's file has an ending");
+    w.type_text("lesson");
+    assert_eq!(b.value(&mut w.cx), format!("lesson.{ending}"));
     // Esc leaves the name as it was.
     w.keys("escape");
     w.frames(1);

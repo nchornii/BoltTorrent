@@ -18,7 +18,7 @@ fn yes() -> bool {
 /// How a file is told from another one: by its volume and number where the file system keeps
 /// one for each file, else by its size and time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Stamp {
+pub(in crate::engine) struct Stamp {
     volume: u64,
     id: u64,
     bytes: u64,
@@ -80,7 +80,7 @@ impl Stamp {
         })
     }
 
-    pub(super) fn at(path: &Path) -> anyhow::Result<Option<Self>> {
+    pub(in crate::engine) fn at(path: &Path) -> anyhow::Result<Option<Self>> {
         match fs::symlink_metadata(path) {
             Err(e) if super::super::paths::is_absent(&e) => Ok(None),
             Err(e) => Err(e.into()),
@@ -108,7 +108,7 @@ impl Stamp {
     }
 
     /// The same file, not written to since.
-    pub(super) fn unchanged(&self, other: &Self) -> bool {
+    pub(in crate::engine) fn unchanged(&self, other: &Self) -> bool {
         self.same_file(other) && self.modified == other.modified
     }
 }
@@ -146,7 +146,13 @@ pub(in crate::engine) struct Planned {
 /// A drive of the move is not there (or another disk has its letter): everything may still be
 /// well once it is connected again.
 #[derive(Debug)]
-pub(super) struct DriveAway(String);
+pub(in crate::engine) struct DriveAway(String);
+
+impl DriveAway {
+    pub(in crate::engine) fn new(text: String) -> Self {
+        Self(text)
+    }
+}
 
 impl std::fmt::Display for DriveAway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -158,7 +164,7 @@ impl std::error::Error for DriveAway {}
 
 /// A drive letter can be reused by an entirely different disk between launches.
 /// Record the volume hosting each folder, including when a new folder has no files.
-fn volume(path: &Path) -> anyhow::Result<u64> {
+pub(in crate::engine) fn volume(path: &Path) -> anyhow::Result<u64> {
     let existing = path
         .ancestors()
         .find(|p| p.is_dir())
@@ -210,7 +216,7 @@ pub(super) struct Journal {
     pub(super) share: Arc<MoveShare>,
 }
 
-pub(super) fn path_of(data: &Path, hash: &str) -> PathBuf {
+pub(in crate::engine) fn path_of(data: &Path, hash: &str) -> PathBuf {
     data.join("moves").join(format!("{hash}.json"))
 }
 
@@ -721,7 +727,8 @@ impl Journal {
         for (i, entry) in self.entries.iter().enumerate() {
             let Some(file) = entry.file else { continue };
             let named = meta.files.iter().find(|f| f.index == file).is_some_and(|f| {
-                crate::disk::both_names(&f.path.iter().collect::<PathBuf>()).contains(&entry.rel)
+                crate::disk::names_of(&f.path.iter().collect::<PathBuf>(), &meta.endings)
+                    .contains(&entry.rel)
             });
             let source = self.source(entry);
             let (why, again) = if !named {
@@ -1047,7 +1054,8 @@ impl Journal {
         files.contains(&index)
             && meta.files.iter().any(|f| {
                 f.index == index
-                    && !crate::disk::both_names(&f.path.iter().collect::<PathBuf>()).contains(&entry.rel)
+                    && !crate::disk::names_of(&f.path.iter().collect::<PathBuf>(), &meta.endings)
+                        .contains(&entry.rel)
             })
     }
 
@@ -1077,7 +1085,7 @@ impl Journal {
             .iter()
             .flat_map(|f| {
                 let rel: PathBuf = f.path.iter().collect();
-                crate::disk::both_names(&rel).map(|p| (p, f.index))
+                crate::disk::names_of(&rel, &meta.endings).into_iter().map(|p| (p, f.index))
             })
             .collect();
         let mut renamed = BTreeSet::new();

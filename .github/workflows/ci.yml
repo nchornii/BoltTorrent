@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  # Every branch, not only main: a broken one is seen before it is merged (issue #23). A tag is
+  # not a branch: the Release workflow calls this one.
   push:
-    branches: [main]
+    branches: ["**"]
     paths-ignore: ["**.md", "docs/**"]
   pull_request:
     paths-ignore: ["**.md", "docs/**"]
@@ -34,6 +36,8 @@ env:
 jobs:
   check:
     name: Tests and clippy (Windows)
+    # A pull request from a branch of this repository was checked when the branch was pushed.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-2025
     timeout-minutes: 120
     steps:
@@ -53,6 +57,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: windows
+          # The branches start from main's cache and keep none of their own: GitHub has 10 GB for all.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The code is not rustfmt-formatted yet (about 80 files differ). After one commit of
       # `cargo fmt --all`, switch this step on:
@@ -82,8 +88,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  web:
+    name: Web UI in each language
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Test the page's script and its words
+        run: node crates/bolttorrent_services/src/webui/app_test.js
+
+      # In the runner's own Chrome, over a made-up server: nothing is built for it.
+      - name: Take the page in each language and check that its words fit
+        run: node tools/webui-shots.mjs --out "$env:RUNNER_TEMP\webui"
+
+      - name: Keep the pictures of the page
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bolttorrent-webui
+          path: ${{ runner.temp }}/webui
+          if-no-files-found: error
+          retention-days: 7
+
   mac:
     name: Tests and clippy (macOS)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-26
     timeout-minutes: 120
     env:
@@ -103,6 +137,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test the app and the patched torrent libraries
         # GitHub's Macs have no network that carries multicast ("No route to host"): the three tests that

@@ -22,18 +22,18 @@ mod side;
 mod status;
 mod strip;
 pub(crate) mod table;
-mod title;
+pub(crate) mod title;
 #[cfg(target_os = "macos")]
 pub use title::mac as menu_bar;
 mod toolbar;
-mod ui;
+pub(crate) mod ui;
 
 use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::PopupMenu;
@@ -68,7 +68,9 @@ pub use strip::tab_look;
 pub use ui::{cat_color, text_w_in};
 pub use table::{Sort, leeches, seeds};
 pub use title::caption_buttons;
-pub use ui::grouped;
+pub use ui::{grouped, two};
+#[cfg(test)]
+pub(crate) use ui::look_of;
 
 actions!(
     bolttorrent_classic,
@@ -279,7 +281,8 @@ impl Status {
             Status::Downloading => L("Downloading", "Качаются"),
             Status::Seeding => L("Seeding", "Раздаются"),
             Status::Completed => L("Completed", "Завершены"),
-            Status::Paused => L("Paused", "На паузе"),
+            // One stopped at its share limit is here too, and it is not paused.
+            Status::Paused => L("Stopped", "Остановлены"),
             Status::Queued => L("Queued", "В очереди"),
             Status::Checking => L("Checking, moving", "Проверка, перенос"),
             Status::Errors => L("Errors", "Ошибки"),
@@ -588,7 +591,7 @@ pub struct ClassicView {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)

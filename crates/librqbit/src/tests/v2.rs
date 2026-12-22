@@ -13,7 +13,7 @@ use crate::{
     tests::test_util::create_new_file_with_random_content, torrent_state::ManagedTorrentHandle,
 };
 
-async fn session(dir: &Path) -> Arc<Session> {
+pub(super) async fn session(dir: &Path) -> Arc<Session> {
     Session::new_with_opts(
         dir.to_owned(),
         SessionOptions {
@@ -49,7 +49,7 @@ fn make_release(dir: &Path) -> PathBuf {
 
 const FILES: [&str; 5] = ["a.bin", "small.txt", "empty", "sub/b.bin", "sub/c.bin"];
 
-async fn seed(
+pub(super) async fn seed(
     dir: &Path,
     format: TorrentFormat,
 ) -> (
@@ -102,7 +102,7 @@ async fn add(
         .unwrap()
 }
 
-fn assert_same_files(from: &Path, to: &Path) {
+pub(super) fn assert_same_files(from: &Path, to: &Path) {
     for f in FILES {
         assert_eq!(
             std::fs::read(to.join(f)).unwrap(),

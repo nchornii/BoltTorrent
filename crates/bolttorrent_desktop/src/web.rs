@@ -134,10 +134,29 @@ fn follow(remote: Arc<Remote>, model: Entity<AppModel>, cx: &mut App) {
         let (m1, c1) = (model.clone(), cx.clone());
         let (m2, c2) = (model, cx.clone());
         let lost = std::cell::Cell::new(None);
+        let server = remote.clone();
         remote
             .follow(
-                move || {
-                    c1.clone().update(|cx| m1.update(cx, |m, cx| m.refresh_app_settings(cx)));
+                move |imported| {
+                    if !imported {
+                        c1.clone().update(|cx| m1.update(cx, |m, cx| m.refresh_app_settings(cx)));
+                        return;
+                    }
+                    // window.json is another one: it is read again before anything is shown.
+                    let (model, saved) = (m1.clone(), server.prefs(None));
+                    c1.clone().update(|cx| {
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            let came = saved.await.and_then(|saved| {
+                                let text = serde_json::to_string(&saved)?;
+                                bolttorrent_services::renew_window_json(saved);
+                                Ok(prefs::Prefs::from_json(&text))
+                            });
+                            cx.update(|cx| {
+                                model.update(cx, |m, cx| m.settings_came(Some(came), cx))
+                            });
+                        })
+                        .detach();
+                    });
                 },
                 move |online| {
                     c2.clone().update(|cx| {

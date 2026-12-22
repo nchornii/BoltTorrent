@@ -2,6 +2,7 @@
 use super::*;
 #[cfg(windows)]
 use crate::engine::paths::check_output_paths;
+use crate::adding::AddOptions;
 use crate::share::{LimitChoice, SeedLimits, ShareAction};
 use std::fs;
 
@@ -437,6 +438,7 @@ async fn downloads_already_at_their_limit_are_counted_and_can_be_kept() {
         share: crate::share::ShareSettings { action, ..Default::default() },
         ratio: None,
         seed_time_mins: mins,
+        categories: None,
     };
     let with = ShareAction::RemoveWithFiles;
     assert_eq!(engine.would_remove(&try_(with, Some(60))), [(hash.clone(), true)]);
@@ -1946,4 +1948,237 @@ async fn resume_all_leaves_the_finished_ones_and_their_limits_alone() {
     assert_eq!(batch.unlimited, only(&done));
     assert_eq!(reason(&done), None);
     assert!(!follows(&done));
+}
+
+/// Issue #39: for somebody at the window a finished download past its limits is not started to
+/// stop again at once: it stays as it is, whatever had stopped it, and is told, so that one
+/// question asks about all of them. The answer seeds them on without limits. "Resume all" leaves
+/// such ones paused too, and tells them.
+#[tokio::test]
+async fn the_window_hears_of_the_ones_past_their_limits() {
+    let (dir, engine, at_limit) = setup().await;
+    let by_hand = download(&engine, dir.path(), "by-hand", 2).await.unwrap();
+    let other = download(&engine, dir.path(), "other", 3).await.unwrap();
+    let limit = |v: Option<f32>| engine.shared.store.lock().settings.default_ratio_limit = v;
+    let edit = |hash: &str, f: &dyn Fn(&mut crate::store::Seed)| {
+        f(engine.shared.store.lock().find_mut(hash).unwrap())
+    };
+    limit(Some(2.0));
+    for (hash, reason) in [(&at_limit, PauseReason::Ratio), (&by_hand, PauseReason::Manual)] {
+        edit(hash, &|seed| {
+            seed.finished_unix = Some(5);
+            seed.uploaded_total = 1_000;
+            seed.share.ratio_global = true;
+            if reason == PauseReason::Manual {
+                // Started as it is, it would leave the list together with its files.
+                seed.share.action = Some(crate::ShareAction::RemoveWithFiles);
+            }
+            seed.set_pause_reason(Some(reason));
+        });
+    }
+    let reason = |hash: &str| engine.shared.seed(hash).unwrap().pause_reason;
+    let follows = |hash: &str| engine.shared.seed(hash).unwrap().share.ratio_global;
+    let hits = |hash: &str| {
+        engine.shared.publish();
+        let snap = engine.snapshot();
+        snap.torrents.iter().find(|t| t.info_hash == hash).unwrap().limits_hit
+    };
+    assert!(hits(&at_limit).ratio && hits(&by_hand).ratio && !hits(&other).any());
+
+    engine.set_paused(&other, true).await.unwrap();
+    let all = vec![at_limit.clone(), by_hand.clone(), other.clone()];
+    let batch = engine.resume(all).await.unwrap();
+    assert_eq!(batch.done, std::slice::from_ref(&other));
+    assert_eq!(batch.past_limit, [at_limit.clone(), by_hand.clone()]);
+    assert_eq!(reason(&at_limit), Some(PauseReason::Ratio));
+    assert_eq!(reason(&by_hand), Some(PauseReason::Manual));
+    assert_ne!(reason(&other), Some(PauseReason::Manual), "the others go on");
+
+    let batch = engine.pause_all(None, false).await.unwrap();
+    assert_eq!((batch.done.len(), batch.past_limit), (0, vec![by_hand.clone()]));
+    assert_eq!(reason(&by_hand), Some(PauseReason::Manual));
+
+    // The limit raised since: there is seeding to do, so nothing to ask.
+    limit(Some(1_000.0));
+    let batch = engine.resume(vec![by_hand.clone()]).await.unwrap();
+    assert_eq!((batch.done, batch.past_limit.len()), (vec![by_hand.clone()], 0));
+    assert!(follows(&by_hand) && batch.unlimited.is_empty());
+
+    // The answer to the question: both seed on, without any limit.
+    limit(Some(2.0));
+    edit(&by_hand, &|seed| seed.set_pause_reason(Some(PauseReason::Manual)));
+    let both = vec![at_limit.clone(), by_hand.clone()];
+    let batch = engine.seed_past_limits(both.clone()).await.unwrap();
+    assert_eq!((batch.done, batch.unlimited), (both.clone(), both));
+    for hash in [&at_limit, &by_hand] {
+        assert_eq!(reason(hash), None);
+        assert!(!follows(hash) && !hits(hash).any());
+    }
+}
+
+/// Issue #39: the list says that a torrent was paused together with all the others; paused by
+/// itself, or once resumed, it is not said.
+#[tokio::test]
+async fn pause_all_is_told_from_one_paused_alone() {
+    let (dir, engine, one) = setup().await;
+    let two = download(&engine, dir.path(), "two", 2).await.unwrap();
+    let with_all = |hash: &str| {
+        let snap = engine.snapshot();
+        let row = snap.torrents.iter().find(|t| t.info_hash == hash).unwrap();
+        (row.pause_reason, row.paused_with_all)
+    };
+    let manual = Some(PauseReason::Manual);
+    engine.set_paused(&one, true).await.unwrap();
+    engine.pause_all(None, true).await.unwrap();
+    assert_eq!((with_all(&one), with_all(&two)), ((manual, false), (manual, true)));
+    // Kept in the file, and read back.
+    let path = dir.path().join("state").join("seeds.json");
+    let back = crate::store::Store::load(path).unwrap();
+    let saved: Vec<bool> = back.seeds.iter().map(|s| s.paused_with_all).collect();
+    assert_eq!(saved, [false, true]);
+    engine.set_paused(&two, false).await.unwrap();
+    assert!(!with_all(&two).1);
+    engine.set_paused(&two, true).await.unwrap();
+    assert_eq!(with_all(&two), (manual, false));
+}
+
+/// A one-file download named `name`, added with `opts`.
+async fn add_with(engine: &Engine, root: &Path, name: &str, id: u8, opts: AddOptions) -> String {
+    let mut bytes = format!(
+        "d4:infod6:lengthi4e4:name{}:{}12:piece lengthi16384e6:pieces20:",
+        name.len(),
+        name
+    )
+    .into_bytes();
+    bytes.extend([id; 20]);
+    bytes.extend(b"ee");
+    let torrent = root.join(format!("{id}.torrent"));
+    fs::write(&torrent, bytes).unwrap();
+    let folder = root.join("in");
+    fs::create_dir_all(&folder).unwrap();
+    engine
+        .add_request(AddRequest {
+            source: Source::File(torrent),
+            kind: Kind::Intake,
+            folder,
+            only_files: None,
+            start_paused: true,
+            ratio_limit: None,
+            opts,
+        })
+        .await
+        .unwrap()
+}
+
+/// Issues #19 and #33: a new torrent is filed under the first category whose masks match it,
+/// unless a category (or none) was chosen for it; its category gives it its tags and its folder
+/// for incomplete downloads.
+#[tokio::test]
+async fn a_new_download_takes_the_category_its_masks_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = offline(root);
+    let mut pods = Category::new("Podcasts", None);
+    pods.rules.auto.names = vec!["podcast".into()];
+    let mut videos = Category::new("Videos", None);
+    videos.rules.auto.files = vec!["*.mkv".into(), "*.mp4".into()];
+    videos.rules.tags = vec!["film".into()];
+    videos.rules.download_path = crate::category::DownloadPath::Folder(root.join("tmp"));
+    engine.set_categories(vec![pods, videos]).await.unwrap();
+
+    let film = add_with(&engine, root, "film.mkv", 1, AddOptions::default()).await;
+    let seed = engine.shared.seed(&film).unwrap();
+    assert_eq!(seed.category.as_deref(), Some("Videos"));
+    assert_eq!(seed.tags, ["film"]);
+    assert_eq!(seed.folder, root.join("tmp"), "downloads in its category's folder for that");
+    assert_eq!(seed.final_folder.as_deref(), Some(root.join("in").as_path()));
+
+    let pod = add_with(&engine, root, "My Podcast 7.mp3", 2, AddOptions::default()).await;
+    let seed = engine.shared.seed(&pod).unwrap();
+    assert_eq!(seed.category.as_deref(), Some("Podcasts"));
+    assert!(seed.tags.is_empty());
+    assert_eq!((seed.folder.clone(), seed.final_folder), (root.join("in"), None));
+
+    // Chosen by hand: none, or another one.
+    let none = AddOptions {
+        category: Some(String::new()),
+        ..AddOptions::default()
+    };
+    let clip = add_with(&engine, root, "clip.mp4", 3, none).await;
+    assert_eq!(engine.shared.seed(&clip).unwrap().category, None);
+    let other = AddOptions {
+        category: Some("Podcasts".into()),
+        ..AddOptions::default()
+    };
+    let show = add_with(&engine, root, "show.mkv", 4, other).await;
+    assert_eq!(engine.shared.seed(&show).unwrap().category.as_deref(), Some("Podcasts"));
+    let plain = add_with(&engine, root, "linux.iso", 5, AddOptions::default()).await;
+    assert_eq!(engine.shared.seed(&plain).unwrap().category, None);
+}
+
+/// Moving a download that is past its limits into a category whose action removes it keeps it
+/// and its files; the window asks first when a category's own action would do so
+/// (`would_remove` with the categories as they would be).
+#[tokio::test]
+async fn a_category_never_removes_a_download_at_once_by_surprise() {
+    let (dir, engine, hash) = setup().await;
+    let root = dir.path();
+    fs::write(root.join("in/file"), b"keep").unwrap();
+    engine
+        .shared
+        .edit_seed(&hash, |s| {
+            s.finished_unix = Some(1);
+            s.seeding_secs = 3600;
+            s.set_share_limits(SeedLimits::default());
+            Ok(())
+        })
+        .unwrap();
+    let mut purge = Category::new("Purge", None);
+    purge.rules.share.seed_time_mins = LimitChoice::Own(60);
+    purge.rules.share.action = Some(ShareAction::RemoveWithFiles);
+    engine
+        .set_categories(vec![Category::new("Keep", None), purge.clone()])
+        .await
+        .unwrap();
+    engine
+        .set_torrent_meta(&hash, None, Some("Keep".into()), Vec::new())
+        .await
+        .unwrap();
+    let mut keep = Category::new("Keep", None);
+    keep.rules.share = purge.rules.share;
+    let settings = engine.snapshot().settings.clone();
+    let try_ = crate::share::ShareTry {
+        share: settings.share.clone(),
+        ratio: settings.default_ratio_limit,
+        seed_time_mins: settings.default_seed_time_mins,
+        categories: Some(vec![keep, purge]),
+    };
+    assert_eq!(engine.would_remove(&try_), [(hash.clone(), true)]);
+    let row = |engine: &Engine| {
+        let snap = engine.snapshot();
+        snap.torrents.iter().find(|t| t.info_hash == hash).unwrap().clone()
+    };
+    assert_eq!(row(&engine).share_from.action, crate::share::Origin::Global);
+
+    engine
+        .set_torrent_meta(&hash, None, Some("Purge".into()), Vec::new())
+        .await
+        .unwrap();
+    let seed = engine.shared.seed(&hash).unwrap();
+    assert_eq!(seed.category.as_deref(), Some("Purge"));
+    assert_eq!(seed.share.action, Some(ShareAction::Stop), "kept, stopping");
+    let r = row(&engine);
+    assert_eq!(r.share_action, ShareAction::Stop);
+    assert_eq!(r.share_from.seed_time, crate::share::Origin::Category);
+    assert_eq!(r.seed_time_limit_mins, Some(60));
+    assert_eq!(fs::read(root.join("in/file")).unwrap(), b"keep");
+}
+
+/// A torrent made from the owner's own files is never filed by a category's name rules: its
+/// tags, speed limits and folders are for new downloads.
+#[test]
+fn own_files_take_no_category_by_their_names() {
+    let file = std::env::temp_dir().join("film.mkv");
+    let req = crate::engine::own_files(Source::File("x.torrent".into()), Kind::Intake, file, false);
+    assert_eq!(req.opts.category.as_deref(), Some(""));
 }

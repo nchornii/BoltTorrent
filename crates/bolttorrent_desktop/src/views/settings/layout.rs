@@ -53,10 +53,7 @@ fn tab_line(t: TabId) -> &'static str {
         TabId::Air => L("What you seed through the VPN", "Что вы раздаёте через VPN"),
         TabId::Intake => L("What you download", "Что вы скачиваете"),
         TabId::Stats => L("Days, records, badges", "Дни, рекорды, значки"),
-        TabId::All => L(
-            "Downloads and seeds in one list",
-            "Загрузки и раздачи одним списком",
-        ),
+        TabId::All => L("Downloads and seeds", "Загрузки и раздачи"),
     }
 }
 
@@ -149,7 +146,8 @@ fn line_text(name: &'static str, line: Option<SharedString>, p: &Palette) -> Div
         .gap(px(12.))
         .child(
             div()
-                .when(line.is_some(), |d| d.w(px(200. * ui::text_scale())))
+                // In a Mac's smallest window the name gives room to the line.
+                .when(line.is_some(), |d| d.w(px(200. * ui::text_scale())).flex_shrink(1.))
                 .min_w_0()
                 .truncate()
                 .text_size(theme::fs(13.))
@@ -162,8 +160,9 @@ fn line_text(name: &'static str, line: Option<SharedString>, p: &Palette) -> Div
             d.child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .min_w(px(100. * ui::text_scale()))
+                    .line_clamp(2)
+                    .text_ellipsis()
                     .text_size(theme::fs(12.5))
                     .line_height(theme::fs(18.))
                     .text_color(p.text_2)
@@ -411,6 +410,9 @@ impl SettingsView {
                 }
             }
         };
+        // What a tab shows is said beside its name where two lines of it have the room: not in a
+        // Mac's smallest window.
+        let room = window.viewport_size().width.as_f32() - 746. > 90. * ui::text_scale();
         let mut list = list_box(p);
         for (i, &t) in rows.iter().enumerate() {
             let hidden = i >= n_shown;
@@ -445,10 +447,11 @@ impl SettingsView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .text_size(theme::fs(12.5))
                         .text_color(p.text_2)
-                        .child(if hidden {
+                        .when(room, |d| d.child(if hidden {
                             // The key after the shown tabs' opens a hidden Statistics.
                             let n = n_shown + 1;
                             crate::i18n::here(match lang() {
@@ -457,7 +460,7 @@ impl SettingsView {
                             })
                         } else {
                             tab_line(t).to_owned()
-                        }),
+                        })),
                 );
             if t == TabId::Stats {
                 row = row.child(

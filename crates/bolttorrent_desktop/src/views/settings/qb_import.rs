@@ -91,11 +91,18 @@ fn outcome(r: &QbImported) -> String {
             format!("не\u{a0}перенесено: {}, причины в\u{a0}журнале", r.failed.len()),
         ));
     }
-    if !r.skipped_category_limits.is_empty() {
-        let names = category_names(&r.skipped_category_limits);
+    if r.kept_manual > 0 {
         parts.push(tr(
-            format!("share limit settings were not imported for {names}"),
-            format!("для {names} не перенесены настройки лимитов отдачи"),
+            format!("{} keep their own folder instead of the category's", r.kept_manual),
+            format!("со\u{a0}своей папкой вместо папки категории: {}", r.kept_manual),
+        ));
+    }
+    // Issue #27: nothing is removed by surprise after the move.
+    if !r.stopped_category_removals.is_empty() {
+        let names = category_names(&r.stopped_category_removals);
+        parts.push(tr(
+            format!("for {names}, downloads stop at the share limit instead of being removed"),
+            format!("для {names} загрузки на\u{a0}пределе раздачи останавливаются, а\u{a0}не\u{a0}удаляются"),
         ));
     }
     if !r.skipped_category_download_paths.is_empty() {
@@ -409,16 +416,22 @@ mod tests {
             ..QbImported::default()
         };
         let en = outcome(&done);
-        assert!(!en.contains("not imported"));
-        done.skipped_category_limits.insert("TV".into());
-        assert!(outcome(&done).contains("share limit settings were not imported for category “TV”"));
-        assert!(!outcome(&done).contains("folder"));
+        assert!(!en.contains("not imported") && !en.contains("stop"));
+        done.stopped_category_removals.insert("TV".into());
+        let en = outcome(&done);
+        assert!(en.contains("for category “TV”, downloads stop at the share limit instead of being removed"));
+        assert!(!en.contains("folder"));
+        done.kept_manual = 2;
+        assert!(outcome(&done).contains("2 keep their own folder instead of the category's"));
         set_lang(Lang::Ru);
-        assert!(outcome(&done).contains("для категории «TV» не перенесены настройки лимитов отдачи"));
-        done.skipped_category_limits.clear();
+        let ru = outcome(&done);
+        assert!(ru.contains("для категории «TV» загрузки на\u{a0}пределе раздачи останавливаются"), "{ru}");
+        assert!(ru.contains("со\u{a0}своей папкой вместо папки категории: 2"));
+        done.stopped_category_removals.clear();
+        done.kept_manual = 0;
         done.skipped_category_download_paths = ["A", "B", "C", "D"].map(String::from).into();
         let ru = outcome(&done);
         assert!(ru.contains("для категорий «A», «B», «C» и ещё 1"));
-        assert!(ru.contains("папки незавершённых загрузок") && !ru.contains("лимитов"));
+        assert!(ru.contains("папки незавершённых загрузок") && !ru.contains("пределе"));
     }
 }

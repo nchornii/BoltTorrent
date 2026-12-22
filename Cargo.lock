@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "bolttorrent-core",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-api"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-desktop"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1067,6 +1067,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
+ "ttf-parser",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1077,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-server"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "bolttorrent-api",
@@ -1090,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-services"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1125,6 +1126,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1142,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-setup"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "async-channel",
  "bolttorrent-winint",
@@ -1161,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-winint"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "serde",
  "serde_json",

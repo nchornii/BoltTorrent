@@ -7,6 +7,7 @@ mod appearance;
 mod brand;
 mod chrome;
 mod cli;
+mod clock;
 mod engine_ru;
 mod film;
 mod format;
@@ -30,6 +31,7 @@ mod present;
 mod prof;
 mod shell;
 mod smooth;
+mod stops;
 mod sys;
 mod tabs;
 mod theme;
@@ -285,6 +287,7 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
                 let _ = win_tx.try_send(match ask {
                     Ask::Show => WindowAction::Show,
                     Ask::SettingsChanged => WindowAction::SettingsChanged,
+                    Ask::SettingsImported => WindowAction::SettingsImported,
                     Ask::Exit => WindowAction::Exit,
                 });
             }

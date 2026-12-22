@@ -4,18 +4,18 @@
 use std::{sync::Arc, time::Duration};
 
 use reqwest::header::{HeaderMap, HeaderValue};
-use bolttorrent_core::{Config, Engine, SystemProbe};
+use bolttorrent_core::{Config, Engine, SystemProbe, store::Store};
 use serde_json::Value;
 
 use super::{bencode::Value as B, password, search::SearchProvider as _, settings::WebUiSettings};
 use crate::{logs::Logging, state::AppState};
 
-const PASS: &str = "testpass1";
+pub(crate) const PASS: &str = "testpass1";
 
-struct T {
-    state: Arc<AppState>,
+pub(crate) struct T {
+    pub(crate) state: Arc<AppState>,
     base: String,
-    port: u16,
+    pub(crate) port: u16,
     http: reqwest::Client,
     sid: Option<String>,
     dir: tempfile::TempDir,
@@ -47,15 +47,42 @@ fn free_port() -> u16 {
     }
 }
 
-async fn start(edit: impl FnOnce(&mut WebUiSettings)) -> T {
+pub(crate) async fn start(edit: impl FnOnce(&mut WebUiSettings)) -> T {
+    start_engine(edit, false).await
+}
+
+/// With `on_loopback` downloads have their session, on the loopback adapter and without DHT and
+/// the like: a torrent without trackers finds nobody.
+async fn start_engine(edit: impl FnOnce(&mut WebUiSettings), on_loopback: bool) -> T {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config {
+    let mut config = Config {
         data_dir: Some(dir.path().join("data")),
         ..Config::default()
     };
     let rt = tokio::runtime::Handle::current();
     let probe = Arc::new(SystemProbe::new(config.interface.clone()));
-    let engine = Arc::new(Engine::start_offline(config, probe, rt.clone()).unwrap());
+    let engine = if on_loopback {
+        config.interface = "No adapter for Air".into();
+        let looking = Config { data_dir: Some(dir.path().join("look")), ..config.clone() };
+        let looking = Engine::start_offline(looking, probe, rt.clone()).unwrap();
+        let loopback = looking
+            .adapters()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.up && a.ipv4.is_some_and(|ip| ip.is_loopback()))
+            .unwrap();
+        let mut store = Store::load(config.data_dir().join("seeds.json")).unwrap();
+        let settings = &mut store.settings;
+        (settings.intake_dht, settings.intake_lsd, settings.intake_upnp) = (false, false, false);
+        settings.intake_adapter = Some(loopback.name);
+        store.save().unwrap();
+        drop(store);
+        let probe = Arc::new(SystemProbe::new(config.interface.clone()));
+        Engine::start(config, probe, rt.clone())
+    } else {
+        Engine::start_offline(config, probe, rt.clone())
+    };
+    let engine = Arc::new(engine.unwrap());
     let state = Arc::new(AppState::new(
         engine,
         rt,
@@ -200,6 +227,15 @@ impl T {
 
     /// Sends .torrent files as a multipart body, like the qBittorrent Web UI.
     async fn add_files(&self, files: &[(&str, Vec<u8>)], fields: &[(&str, &str)]) -> (u16, String) {
+        self.send_files("torrents/add", files, fields).await
+    }
+
+    async fn send_files(
+        &self,
+        path: &str,
+        files: &[(&str, Vec<u8>)],
+        fields: &[(&str, &str)],
+    ) -> (u16, String) {
         let boundary = "----bolttorrenttestboundary";
         let mut body = Vec::new();
         for (k, v) in fields {
@@ -220,7 +256,7 @@ impl T {
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         let r = self
             .http
-            .post(format!("{}/api/v2/torrents/add", self.base))
+            .post(format!("{}/api/v2/{path}", self.base))
             .headers(self.headers(&[]))
             .header(
                 "content-type",
@@ -235,8 +271,21 @@ impl T {
 }
 
 /// A single-file .torrent for `content` (right piece hashes) and its info hash.
-fn make_torrent(name: &str, content: &[u8], tracker: &str) -> (Vec<u8>, String) {
+pub(crate) fn make_torrent(name: &str, content: &[u8], tracker: &str) -> (Vec<u8>, String) {
     make_torrent_with_privacy(name, content, tracker, false)
+}
+
+/// A .torrent without trackers of the folder `name` with `files` ("sub/b.bin" in a folder), and
+/// its info hash.
+fn make_folder_torrent(name: &str, files: &[(&str, Vec<u8>)]) -> (Vec<u8>, String) {
+    let content: Vec<u8> = files.iter().flat_map(|(_, data)| data.clone()).collect();
+    let list = files.iter().map(|(name, data)| {
+        B::Dict(vec![
+            (b"length".to_vec(), B::Int(data.len() as i64)),
+            (b"path".to_vec(), B::List(name.split('/').map(|p| B::Bytes(p.into())).collect())),
+        ])
+    });
+    finish_torrent(name, &content, vec![(b"files".to_vec(), B::List(list.collect()))], Vec::new())
 }
 
 fn make_torrent_with_privacy(
@@ -245,6 +294,21 @@ fn make_torrent_with_privacy(
     tracker: &str,
     private: bool,
 ) -> (Vec<u8>, String) {
+    let mut fields = vec![(b"length".to_vec(), B::Int(content.len() as i64))];
+    if private {
+        fields.push((b"private".to_vec(), B::Int(1)));
+    }
+    let tracker = (b"announce".to_vec(), B::Bytes(tracker.as_bytes().to_vec()));
+    finish_torrent(name, content, fields, vec![tracker])
+}
+
+/// Adds the name and the pieces of `content` to `fields` of the info dict, and it to `root`.
+fn finish_torrent(
+    name: &str,
+    content: &[u8],
+    mut fields: Vec<(Vec<u8>, B)>,
+    mut root: Vec<(Vec<u8>, B)>,
+) -> (Vec<u8>, String) {
     let piece_len = 16 * 1024;
     let mut pieces = Vec::new();
     for chunk in content.chunks(piece_len) {
@@ -252,15 +316,12 @@ fn make_torrent_with_privacy(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, chunk).as_ref(),
         );
     }
-    let mut fields = vec![
-        (b"length".to_vec(), B::Int(content.len() as i64)),
+    fields.extend([
         (b"name".to_vec(), B::Bytes(name.as_bytes().to_vec())),
         (b"piece length".to_vec(), B::Int(piece_len as i64)),
         (b"pieces".to_vec(), B::Bytes(pieces)),
-    ];
-    if private {
-        fields.push((b"private".to_vec(), B::Int(1)));
-    }
+    ]);
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
     let info = B::Dict(fields);
     let mut info_bytes = Vec::new();
     info.encode(&mut info_bytes);
@@ -270,12 +331,9 @@ fn make_torrent_with_privacy(
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-    let root = B::Dict(vec![
-        (b"announce".to_vec(), B::Bytes(tracker.as_bytes().to_vec())),
-        (b"info".to_vec(), info),
-    ]);
+    root.push((b"info".to_vec(), info));
     let mut bytes = Vec::new();
-    root.encode(&mut bytes);
+    B::Dict(root).encode(&mut bytes);
     (bytes, hash)
 }
 
@@ -690,6 +748,103 @@ async fn no_body_is_read_before_signing_in() {
     assert_eq!((status, body.as_str()), (200, "Ok."));
 }
 
+/// Issue #37: off until a mode or qBittorrent's `disk_cache` turns it on, one save with the other
+/// options, refused out of range, and its counters where qBittorrent's clients look for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_read_cache_over_the_api() {
+    use bolttorrent_core::ReadMode;
+    use serde_json::json;
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let prefs = t.json("app/preferences").await;
+    assert_eq!(prefs["bolttorrent_read_mode"], "off");
+    assert_eq!(prefs["bolttorrent_read_cache_mib"], 64);
+    assert_eq!(prefs["bolttorrent_longest_read_kib"], 1024);
+    assert_eq!((&prefs["disk_cache"], &prefs["disk_cache_ttl"]), (&json!(0), &json!(60)));
+    let state = t.json("sync/maindata?rid=0").await["server_state"].clone();
+    assert_eq!(state["bolt_read_cache"]["enabled"], false);
+    let now = || {
+        let b = t.state.engine.snapshot().settings.behaviour.clone();
+        (b.read_mode, b.read_cache_mib, b.longest_read_kib)
+    };
+    for (sent, want) in [
+        // A client that sends back everything it read changes nothing.
+        (r#"{"disk_cache": 0, "disk_cache_ttl": 60}"#, (ReadMode::Off, 64, 1024)),
+        (r#"{"disk_cache": 128}"#, (ReadMode::Ahead, 128, 1024)),
+        (r#"{"bolttorrent_read_mode": "whole", "disk_cache": 128}"#, (ReadMode::Whole, 128, 1024)),
+        (r#"{"disk_cache": -1}"#, (ReadMode::Whole, 64, 1024)),
+        (r#"{"disk_cache": 999999}"#, (ReadMode::Whole, 4096, 1024)),
+        (r#"{"disk_cache": 0}"#, (ReadMode::Off, 4096, 1024)),
+        (
+            r#"{"bolttorrent_read_mode": "asked", "bolttorrent_read_cache_mib": 32,
+                "bolttorrent_longest_read_kib": 256, "max_active_checking_torrents": 3}"#,
+            (ReadMode::Asked, 32, 256),
+        ),
+    ] {
+        assert_eq!(t.post("app/setPreferences", &[("json", sent)]).await.0, 200, "{sent}");
+        assert_eq!(now(), want, "{sent}");
+    }
+    assert_eq!(t.state.engine.snapshot().settings.behaviour.max_checking, 3, "one save keeps both");
+    for bad in [
+        r#"{"bolttorrent_read_mode": "everything"}"#,
+        r#"{"bolttorrent_read_cache_mib": 0}"#,
+        r#"{"bolttorrent_read_cache_mib": 5000}"#,
+        r#"{"bolttorrent_longest_read_kib": 16}"#,
+    ] {
+        assert_ne!(t.post("app/setPreferences", &[("json", bad)]).await.0, 200, "{bad}");
+    }
+    assert_eq!(now(), (ReadMode::Asked, 32, 256));
+    let prefs = t.json("app/preferences").await;
+    assert_eq!((&prefs["disk_cache"], &prefs["bolttorrent_read_mode"]), (&json!(32), &json!("asked")));
+
+    let state = t.json("sync/maindata?rid=0").await["server_state"].clone();
+    assert_eq!(state["read_cache_hits"], "0", "still qBittorrent's string");
+    assert_eq!(state["read_cache_overload"], "0");
+    let cache = &state["bolt_read_cache"];
+    assert_eq!((&cache["enabled"], &cache["mode"]), (&json!(true), &json!("asked")));
+    assert_eq!(cache["capacity"], 32u64 << 20);
+    assert_eq!((&cache["window"], &cache["hits"]), (&json!(256 * 1024), &json!(0)));
+    assert_eq!(t.json("transfer/info").await["bolt_read_cache"]["capacity"], 32u64 << 20);
+}
+
+/// Issue #37: the seed rotation is off until set, its three fields go one by one or together, and
+/// minutes out of range are refused with the rest left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_seed_rotation_over_the_api() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let now = || {
+        let r = t.state.engine.snapshot().settings.share.rotation;
+        (r.enabled, r.interval_mins, r.min_active_mins)
+    };
+    let prefs = t.json("app/preferences").await;
+    assert_eq!(prefs["bolttorrent_seed_rotation"], false);
+    assert_eq!(prefs["bolttorrent_seed_rotation_interval"], 15);
+    assert_eq!(prefs["bolttorrent_seed_rotation_min_active"], 30);
+    for (sent, want) in [
+        (r#"{"bolttorrent_seed_rotation": true}"#, (true, 15, 30)),
+        (r#"{"bolttorrent_seed_rotation_interval": 10}"#, (true, 10, 30)),
+        (
+            r#"{"bolttorrent_seed_rotation_min_active": 45, "max_active_uploads": 5,
+                "dont_count_slow_torrents": true}"#,
+            (true, 10, 45),
+        ),
+        // qBittorrent's own fields alone leave it as it is.
+        (r#"{"dont_count_slow_torrents": false}"#, (true, 10, 45)),
+    ] {
+        assert_eq!(t.post("app/setPreferences", &[("json", sent)]).await.0, 200, "{sent}");
+        assert_eq!(now(), want, "{sent}");
+    }
+    assert_eq!(t.state.engine.snapshot().settings.max_active_seeds, Some(5));
+    for bad in [
+        r#"{"bolttorrent_seed_rotation_interval": 0}"#,
+        r#"{"bolttorrent_seed_rotation_min_active": 10081, "bolttorrent_seed_rotation": false}"#,
+    ] {
+        assert_ne!(t.post("app/setPreferences", &[("json", bad)]).await.0, 200, "{bad}");
+    }
+    assert_eq!(now(), (true, 10, 45));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn add_list_filter_sync_and_change_torrents() {
     let mut t = start(|_| {}).await;
@@ -803,17 +958,23 @@ async fn add_list_filter_sync_and_change_torrents() {
     let page = t.json("torrents/info?sort=name&limit=1&offset=1").await;
     assert_eq!(page.as_array().unwrap().len(), 1);
     assert_eq!(page[0]["name"], "beta.bin");
-    // stopping and starting them all, or the ones named; a hash nobody has is left out
-    for (call, hashes, running) in [
-        ("torrents/stop", "all".to_owned(), 0),
-        ("torrents/start", format!("{hash_b}|{}", "0".repeat(40)), 1),
-        ("torrents/start", "all".to_owned(), 2),
-        ("torrents/stop", hash_b.clone(), 1),
+    // stopping and starting them all, or the ones named; a hash nobody has is left out; each says
+    // why it is stopped (issue #39), in both answers (beta was added stopped)
+    for (call, hashes, running, reasons) in [
+        ("torrents/stop", "all".to_owned(), 0, ["pause_all", "user"]),
+        ("torrents/start", format!("{hash_b}|{}", "0".repeat(40)), 1, ["pause_all", ""]),
+        ("torrents/start", "all".to_owned(), 2, ["", ""]),
+        ("torrents/stop", hash_b.clone(), 1, ["", "user"]),
     ] {
         let (status, body) = t.post(call, &[("hashes", &hashes)]).await;
         assert_eq!(status, 200, "{call} {hashes}: {body}");
         let now = t.json("torrents/info?filter=running").await;
         assert_eq!(now.as_array().unwrap().len(), running, "{call} {hashes}");
+        let (list, main) = (t.json("torrents/info?sort=name").await, t.json("sync/maindata").await);
+        for (i, hash) in [&hash_a, &hash_b].into_iter().enumerate() {
+            assert_eq!(list[i]["stop_reason"], reasons[i], "{call} {hashes}: {hash}");
+            assert_eq!(main["torrents"][hash]["stop_reason"], reasons[i], "{call} {hashes}");
+        }
     }
     let by_hash = t.json(&format!("torrents/info?hashes={hash_b}")).await;
     assert_eq!(by_hash.as_array().unwrap().len(), 1);
@@ -948,6 +1109,46 @@ async fn add_list_filter_sync_and_change_torrents() {
         assert_eq!(s.behaviour.max_checking, kept, "{sent}");
         assert_eq!(t.json("app/preferences").await["max_active_checking_torrents"], kept);
     }
+    // Issue #21: seeding at once with each piece checked on its first upload, off by default;
+    // sent with the checks at once, both are kept.
+    assert_eq!(prefs["bolttorrent_verify_on_upload"], false);
+    let json = r#"{"bolttorrent_verify_on_upload": true, "max_active_checking_torrents": 2}"#;
+    assert_eq!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
+    let b = t.state.engine.snapshot().settings.behaviour.clone();
+    assert!(b.verify_on_upload && b.max_checking == 2);
+    assert_eq!(t.json("app/preferences").await["bolttorrent_verify_on_upload"], true);
+
+    // Issue #37: qBittorrent's switch for the ending of unfinished files stays a boolean, the
+    // ending itself is a text of its own beside it; one that cannot be is refused.
+    assert_eq!(prefs["incomplete_files_ext"], false);
+    assert_eq!(prefs["bolttorrent_incomplete_files_ext"], ".!qB");
+    let json = r#"{"incomplete_files_ext": true, "bolttorrent_incomplete_files_ext": ".part"}"#;
+    assert_eq!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
+    let now = t.json("app/preferences").await;
+    assert_eq!(now["incomplete_files_ext"], true);
+    assert_eq!(now["bolttorrent_incomplete_files_ext"], ".part");
+    let json = r#"{"bolttorrent_incomplete_files_ext": ".exe"}"#;
+    assert_ne!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
+    let json = r#"{"incomplete_files_ext": false}"#;
+    assert_eq!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
+    let s = t.state.engine.snapshot().settings.clone();
+    assert!(!s.incomplete_ext && s.incomplete_suffix == ".part");
+
+    // Issue #29: "Mark as complete" says first what it would claim and asks for confirm=true;
+    // here the downloads have no session, so it is refused with the engine's words.
+    let report = t.json(&format!("torrents/completionReport?hashes={hash_a}")).await;
+    assert_eq!(report[0]["hash"], hash_a);
+    assert_eq!(report[0]["can_mark"], false);
+    assert!(!report[0]["refused"][0].as_str().unwrap().is_empty());
+    let (code, body) = t.post("torrents/setComplete", &[("hashes", &hash_a)]).await;
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("confirm=true"), "{body}");
+    let all = [("hashes", "all"), ("confirm", "true")];
+    assert_eq!(t.post("torrents/setComplete", &all).await.0, 400);
+    let named = [("hashes", hash_a.as_str()), ("confirm", "true")];
+    assert_eq!(t.post("torrents/setComplete", &named).await.0, 409);
+    let get = format!("torrents/setComplete?hashes={hash_a}&confirm=true");
+    assert_eq!(t.get(&get).await.0, 405);
 
     // removed torrents show up as removed in the next delta
     let before = t.json("sync/maindata?rid=0").await["rid"].as_u64().unwrap();
@@ -1000,6 +1201,12 @@ async fn air_refusals_keep_their_status_and_words() {
         .await;
     assert_eq!(status, 409);
     assert!(body.contains("Air"), "{body}");
+    // nor deletes some of its files (issue #34)
+    let some = [("hash", hash.as_str()), ("id", "0")];
+    let (status, body) = t.post("torrents/deleteFiles", &some).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("Air seeds your own files"), "{body}");
+    assert_eq!(std::fs::read(folder.join("own.bin")).unwrap(), content);
     assert!(folder.join("own.bin").exists());
 }
 
@@ -1480,10 +1687,12 @@ async fn tracker_edits_use_full_urls_and_only_unambiguous_masks() {
     let original = engine.trackers(&hash).unwrap();
     assert_eq!(original.len(), 2);
     assert_ne!(original[0].id, original[1].id);
-    let shown = t.json(&format!("torrents/trackers?hash={hash}")).await;
-    assert_eq!(shown[3]["url"], mask);
-    assert_eq!(shown[4]["url"], mask);
-    assert!(!shown.to_string().contains("PRIVATE_"));
+    // Issue #28: the API gives the whole address, as qBittorrent does, so a client can send it
+    // back; the masked form comes along for a page that shows it.
+    let listed = t.json(&format!("torrents/trackers?hash={hash}")).await;
+    assert_eq!((listed[3]["url"].as_str(), listed[4]["url"].as_str()), (Some(a), Some(b)));
+    assert_eq!(listed[3]["bolttorrent_masked_url"], mask);
+    assert_eq!(listed[4]["bolttorrent_masked_url"], mask);
 
     // Neither guessing a passkey nor passing the shared mask can change either entry.
     // A duplicate destination or a masked replacement must leave the original intact too.
@@ -1550,6 +1759,140 @@ async fn tracker_edits_keep_a_private_air_torrent_reachable() {
         &[("hash", &hash), ("origUrl", a), ("newUrl", local)]).await;
     assert_eq!(status, 409);
     assert_eq!(engine.trackers(&hash).unwrap(), before);
+}
+
+/// Issue #28: one call moves many torrents from http:// to https:// and keeps each one's key.
+/// What one torrent cannot take is reported by name; the others change anyway.
+#[tokio::test(flavor = "multi_thread")]
+async fn tracker_prefix_replace_keeps_keys_and_reports_each_refusal() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let a = "http://tracker.example/announce?uk=PRIVATE_A";
+    let b = "http://Tracker.Example/announce?uk=PRIVATE_B";
+    let b_https = "https://tracker.example/announce?uk=PRIVATE_B";
+    let other = "udp://tracker.example.org:1337/announce";
+    let (one, h1) = make_torrent("one.bin", &[3; 40_000], a);
+    let (two, h2) = make_torrent("two.bin", &[4; 40_000], other);
+    let save = t.dir.path().join("downloads").display().to_string();
+    let (status, body) = t.add_files(
+        &[("one.torrent", one), ("two.torrent", two)],
+        &[("savepath", &save), ("stopped", "true")],
+    ).await;
+    assert_eq!(status, 200, "{body}");
+    // An Air torrent of the same tracker: Air refuses retracker.local.
+    let folder = t.dir.path().join("mine");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("mine.bin"), [7; 30_000]).unwrap();
+    let (mine, h3) = make_torrent("mine.bin", &[7; 30_000], "http://tracker.example/announce?uk=PRIVATE_C");
+    let file = t.dir.path().join("mine.torrent");
+    std::fs::write(&file, mine).unwrap();
+    let engine = &t.state.engine;
+    engine.add(&file, &folder).await.unwrap();
+    engine.add_trackers(&h2, vec![b.into(), b_https.into()]).await.unwrap();
+
+    for (from, to, status) in [
+        ("http://tracker.example/announce?…", "https://tracker.example", 400),
+        ("tracker.example", "https://tracker.example", 400),
+        ("http://tracker.example", "magnet:?xt=urn", 400),
+    ] {
+        let (s, body) = t.post("torrents/replaceTrackers",
+            &[("hashes", "all"), ("from", from), ("to", to)]).await;
+        assert_eq!(s, status, "{from} → {to}: {body}");
+    }
+    let (s, _) = t.post("torrents/replaceTrackers",
+        &[("hashes", "ffffffffffffffffffffffffffffffffffffffff"),
+          ("from", "http://tracker.example"), ("to", "https://tracker.example")]).await;
+    assert_eq!(s, 404);
+
+    let before3 = engine.trackers(&h3).unwrap();
+    let (s, body) = t.post("torrents/replaceTrackers",
+        &[("hashes", "all"), ("from", "http://tracker.example"), ("to", "http://retracker.local")]).await;
+    assert_eq!(s, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((got["torrents"].as_u64(), got["trackers"].as_u64()), (Some(2), Some(2)), "{got}");
+    assert_eq!(got["failed"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["failed"][0]["hash"], h3.as_str());
+    assert_eq!(got["failed"][0]["name"], "mine.bin");
+    assert!(!body.contains("PRIVATE_"), "{body}");
+    assert_eq!(engine.trackers(&h3).unwrap(), before3, "the refused torrent keeps its list");
+
+    // Back and on to https: the key after the host stays each torrent's own; the merged
+    // duplicate stays once, in the first one's tier.
+    let (s, body) = t.post("torrents/replaceTrackers",
+        &[("hashes", &format!("{h1}|{h2}")), ("from", "http://retracker.local"),
+          ("to", "https://tracker.example")]).await;
+    assert_eq!(s, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((got["torrents"].as_u64(), got["trackers"].as_u64()), (Some(2), Some(2)), "{got}");
+    assert!(got["failed"].as_array().unwrap().is_empty(), "{got}");
+    let two = engine.trackers(&h2).unwrap();
+    assert_eq!(two.iter().filter(|r| r.url.starts_with("https://tracker.example/")).count(), 1);
+    assert_eq!(two.len(), 2, "{two:?}");
+    let seeds = std::fs::read_to_string(t.dir.path().join("data").join("seeds.json")).unwrap();
+    for url in ["https://tracker.example/announce?uk=PRIVATE_A", b_https] {
+        assert!(seeds.contains(url), "{url} in seeds.json");
+    }
+    assert!(!seeds.contains("retracker.local"));
+    assert_eq!(engine.trackers(&h3).unwrap(), before3, "the Air torrent was never touched");
+    // Nothing left to match is no error: the counts say so.
+    let (s, body) = t.post("torrents/replaceTrackers",
+        &[("hashes", &h1), ("from", "http://nothing.example"), ("to", "https://nothing.example")]).await;
+    assert_eq!(s, 200, "{body}");
+    let got: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(got, serde_json::json!({ "torrents": 0, "trackers": 0, "failed": [] }));
+}
+
+/// `app/exportSettings` and `app/importSettings`, behind the sign-in like everything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_are_exported_and_imported() {
+    let mut t = start(|s| s.dyndns_password = "dyn secret".to_owned()).await;
+    for path in ["app/exportSettings", "app/importSettings"] {
+        assert_eq!(t.post(path, &[]).await.0, 403, "{path}");
+        assert_ne!(t.get(path).await.0, 200, "{path}");
+    }
+    t.login().await;
+    assert_eq!(t.get("app/importSettings").await.0, 405);
+    let (s, _) = t.post("torrents/createCategory", &[("category", "Films")]).await;
+    assert_eq!(s, 200);
+    let (s, copy) = t.get("app/exportSettings").await;
+    assert_eq!(s, 200, "{copy}");
+    let hash = t.state.webui.settings.lock().password_hash.clone();
+    for secret in ["dyn secret", hash.as_str(), "secrets"] {
+        assert!(!copy.contains(secret), "{secret}");
+    }
+    assert_eq!(t.get("app/exportSettings?parts=tags,films").await.0, 400);
+    let (_, few) = t.get("app/exportSettings?parts=tags,categories").await;
+    let few: Value = serde_json::from_str(&few).unwrap();
+    let names: Vec<&String> = few["parts"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["categories", "tags"]);
+
+    let prefs = |up: u32| [("json", format!("{{\"max_active_downloads\":{up}}}"))];
+    let [(k, v)] = &prefs(7);
+    assert_eq!(t.post("app/setPreferences", &[(*k, v.as_str())]).await.0, 200);
+    let send = async |copy: &str, fields: &[(&str, &str)]| {
+        t.send_files("app/importSettings", &[("s.json", copy.into())], fields).await
+    };
+    let (s, look) = send(&copy, &[("preview", "true")]).await;
+    assert_eq!(s, 200, "{look}");
+    let look: Value = serde_json::from_str(&look).unwrap();
+    let change = &look["changes"][0];
+    assert_eq!((&change["key"], &change["old"]), (&"max_active_downloads".into(), &7.into()), "{look}");
+    let downloads = || t.state.engine.snapshot().settings.max_active_downloads;
+    assert_eq!(downloads(), 7, "a preview changes nothing");
+
+    let cut = &copy[..copy.len() - 9];
+    let (s, why) = send(cut, &[]).await;
+    assert!(s >= 400 && why.contains("damaged"), "{s} {why}");
+    assert_eq!(send(&copy, &[("folders", "[1]")]).await.0, 400);
+    assert_eq!(downloads(), 7);
+
+    let (s, done) = send(&copy, &[("parts", "settings|webui")]).await;
+    assert_eq!(s, 200, "{done}");
+    let done: Value = serde_json::from_str(&done).unwrap();
+    assert_eq!(done["problems"], serde_json::json!([]), "{done}");
+    assert!(std::path::Path::new(done["before"].as_str().unwrap()).is_file());
+    assert_eq!(downloads(), 3);
+    assert_eq!(t.get("app/version").await.0, 200, "it still answers");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1918,6 +2261,73 @@ async fn set_content_path_checks_the_files_where_they_are() {
     assert!(body.contains("Download the rest here"), "{body}");
     assert_eq!(t.post("torrents/downloadRest", &[("hash", &hash)]).await.0, 200);
     assert_eq!(folder(&t), (mine, false));
+}
+
+/// "Delete from disk" over the Web API (issue #34): `deleteFiles` takes the files of a torrent
+/// that seeds, says what it did, and `files` shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_files_of_a_torrent_that_seeds() {
+    let mut t = start_engine(|_| {}, true).await;
+    t.login().await;
+    let files: Vec<(&str, Vec<u8>)> = [("a.bin", 5000u32), ("b.bin", 40_000), ("c.bin", 9000)]
+        .into_iter()
+        .map(|(name, len)| (name, (0..len).map(|i| (i * 7 % 251) as u8).collect()))
+        .collect();
+    let (torrent, hash) = make_folder_torrent("Pack", &files);
+    let folder = t.dir.path().join("downloads").join("Pack");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, data) in &files {
+        std::fs::write(folder.join(name), data).unwrap();
+    }
+    let (status, body) = t.add_files(&[("a.torrent", torrent)], &[]).await;
+    assert_eq!(status, 200, "{body}");
+    until("it seeds", || {
+        t.state.engine.snapshot().torrents.iter().any(|r| {
+            r.info_hash == hash && r.finished && r.state == bolttorrent_core::SeedState::Seeding
+        })
+    })
+    .await;
+
+    let (web, hash) = (&t, hash.as_str());
+    let ask = |id: &'static str| async move {
+        web.post("torrents/deleteFiles", &[("hash", hash), ("id", id)]).await
+    };
+    assert_eq!(ask("x").await.0, 400);
+    assert_eq!(ask("0|7").await.0, 409);
+    assert_eq!(t.post("torrents/deleteFiles", &[("hash", hash)]).await.0, 400);
+    assert_eq!(t.get(&format!("torrents/deleteFiles?hash={hash}&id=1")).await.0, 405);
+    let (status, body) = ask("0|1|2").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("At least one file must stay"), "{body}");
+    assert!(folder.join("b.bin").exists());
+
+    let (status, body) = ask("1").await;
+    assert_eq!((status, body.as_str()), (200, r#"{"deleted":1,"kept":[]}"#));
+    assert!(!folder.join("b.bin").exists());
+    let listed = t.json(&format!("torrents/files?hash={hash}")).await;
+    let of = |i: usize, key: &str| listed[i][key].clone();
+    assert_eq!(of(1, "name"), "Pack/b.bin");
+    assert_eq!((of(1, "priority"), of(1, "progress")), (0.into(), 0.0.into()));
+    assert_eq!(of(1, "bolttorrent_deleted"), true);
+    assert!(of(0, "bolttorrent_deleted").is_null());
+    let (status, body) = ask("1").await;
+    assert_eq!(status, 409);
+    assert!(body.contains("deleted already"), "{body}");
+    until("it seeds the others", || {
+        t.state.engine.snapshot().torrents.iter().any(|r| {
+            r.info_hash == hash && r.finished && r.state == bolttorrent_core::SeedState::Seeding
+        })
+    })
+    .await;
+    assert_eq!(std::fs::read(folder.join("a.bin")).unwrap(), files[0].1);
+
+    // A priority downloads it again.
+    let again = [("hash", hash), ("id", "1"), ("priority", "1")];
+    assert_eq!(t.post("torrents/filePrio", &again).await.0, 200);
+    let listed = t.json(&format!("torrents/files?hash={hash}")).await;
+    assert_eq!(listed[1]["priority"], 1);
+    assert!(listed[1]["bolttorrent_deleted"].is_null());
+    t.state.engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2401,6 +2811,8 @@ fn the_built_in_page_does_what_it_shows() {
         node.creation_flags(0x0800_0000);
     }
     let Ok(out) = node.output() else {
+        // GitHub's computers have it: there a check must not go away unseen.
+        assert!(std::env::var_os("CI").is_none(), "no Node: the built-in page is not checked");
         eprintln!("No Node on this computer: the built-in page's script is not checked");
         return;
     };
@@ -2446,4 +2858,189 @@ async fn keep_running_for_a_manual_look() {
     .await;
     eprintln!("Web UI on http://127.0.0.1:{port}/ (admin / {PASS})");
     tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+}
+
+/// A category takes qBittorrent's options by their WebAPI names and gives them back as its
+/// `categories.json` writes them; an edit changes only what it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_category_keeps_the_options_qbittorrent_gives_it() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let save = t.dir.path().join("films").display().to_string();
+    let part = t.dir.path().join("part").display().to_string();
+    let new = [
+        ("category", "Films"),
+        ("savePath", save.as_str()),
+        ("downloadPathEnabled", "true"),
+        ("downloadPath", part.as_str()),
+        ("ratioLimit", "2.5"),
+        ("seedingTimeLimit", "-1"),
+        ("inactiveSeedingTimeLimit", "-2"),
+        ("shareLimitAction", "Stop"),
+        ("shareLimitsMode", "MatchAll"),
+        ("upLimit", "102400"),
+        ("tags", "hd, film"),
+        ("autoFiles", "*.mkv"),
+    ];
+    assert_eq!(t.post("torrents/createCategory", &new).await.0, 200);
+    let all = t.json("torrents/categories").await;
+    let c = &all["Films"];
+    assert_eq!(c["savePath"], save.as_str());
+    assert_eq!(c["download_path"], part.as_str());
+    assert_eq!(c["ratio_limit"], 2.5);
+    assert_eq!((&c["seeding_time_limit"], &c["inactive_seeding_time_limit"]), (&(-1).into(), &(-2).into()));
+    assert_eq!((&c["share_limit_action"], &c["share_limits_mode"]), (&"Stop".into(), &"MatchAll".into()));
+    assert_eq!((&c["upLimit"], &c["dlLimit"]), (&102_400.into(), &0.into()));
+    assert_eq!(c["tags"], serde_json::json!(["hd", "film"]));
+    assert_eq!(c["autoFiles"], "*.mkv");
+    // the names of categories.json do as well, and what is not named stays
+    let edit = [("category", "Films"), ("ratio_limit", "-2"), ("downloadPathEnabled", "false")];
+    assert_eq!(t.post("torrents/editCategory", &edit).await.0, 200);
+    let c = &t.json("torrents/categories").await["Films"];
+    assert_eq!((&c["ratio_limit"], &c["download_path"]), (&(-2).into(), &false.into()));
+    assert_eq!((&c["savePath"], &c["share_limit_action"]), (&save.as_str().into(), &"Stop".into()));
+    let wrong = [("category", "Films"), ("shareLimitAction", "Explode")];
+    assert_eq!(t.post("torrents/editCategory", &wrong).await.0, 400);
+    let relative = [("category", "Films"), ("downloadPath", "part")];
+    assert_eq!(t.post("torrents/editCategory", &relative).await.0, 409);
+    // sync/maindata carries the same
+    let main = t.json("sync/maindata").await;
+    assert_eq!(main["categories"]["Films"]["share_limit_action"], "Stop");
+    assert_eq!(main["categories"]["Films"]["ratio_limit"], -2);
+
+    // Issue #19: a torrent added without a category (qBittorrent's Web UI sends an empty one)
+    // takes the one its files match; one added with a category keeps that.
+    let downloads = t.dir.path().join("dl").display().to_string();
+    let (film, film_hash) = make_torrent("film.mkv", &[3u8; 20_000], "http://tracker.example/announce");
+    let (other, other_hash) = make_torrent("other.mkv", &[4u8; 20_000], "http://tracker.example/announce");
+    let (status, body) = t
+        .add_files(
+            &[("film.torrent", film)],
+            &[("savepath", &downloads), ("stopped", "true"), ("category", "")],
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = t
+        .add_files(
+            &[("other.torrent", other)],
+            &[("savepath", &downloads), ("stopped", "true"), ("category", "Music")],
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let rows = t.json("torrents/info").await;
+    let category_of = |hash: &str| {
+        rows.as_array().unwrap().iter().find(|r| r["hash"] == hash).unwrap()["category"].clone()
+    };
+    assert_eq!(category_of(&film_hash), "Films");
+    assert_eq!(category_of(&other_hash), "Music");
+}
+
+/// Issue #37: `log/main` with `hash` gives that torrent's journal with its own ids, levels and
+/// fields, and nothing of another torrent; without it the program's log comes as before.
+/// `torrents/searchDht` refuses as `reannounce` does while the torrent is not in a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrents_journal_and_its_dht_search() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let save = t.dir.path().join("downloads").display().to_string();
+    let (a, hash_a) = make_torrent("alpha.bin", &[1u8; 20_000], "http://tracker.example/announce");
+    let (b, hash_b) = make_torrent("beta.bin", &[2u8; 20_000], "http://tracker.example/announce");
+    for (name, bytes) in [("a.torrent", a), ("b.torrent", b)] {
+        let (status, body) = t
+            .add_files(&[(name, bytes)], &[("savepath", &save), ("stopped", "true")])
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    let journal = t.json(&format!("log/main?hash={hash_a}")).await;
+    let lines = journal.as_array().unwrap();
+    assert!(!lines.is_empty(), "{journal}");
+    for l in lines {
+        assert_eq!(l["bolt_hash"], hash_a.as_str(), "{l}");
+        assert!(l["bolt_topic"].is_string() && l["id"].is_u64() && l["type"].is_u64());
+    }
+    let added = lines.iter().find(|l| l["message"] == "Torrent added").unwrap();
+    assert_eq!(added["type"], 1);
+    // read on from the last id: nothing new; without "normal" the information goes
+    let last = lines.last().unwrap()["id"].as_u64().unwrap();
+    let after = t.json(&format!("log/main?hash={hash_a}&last_known_id={last}")).await;
+    assert_eq!(after, serde_json::json!([]));
+    let quiet = t.json(&format!("log/main?hash={hash_a}&normal=false")).await;
+    assert!(quiet.as_array().unwrap().iter().all(|l| l["type"] != 1), "{quiet}");
+    let other = t.json(&format!("log/main?hash={hash_b}")).await;
+    assert!(other.as_array().unwrap().iter().all(|l| l["bolt_hash"] == hash_b.as_str()));
+    assert_eq!(t.get(&format!("log/main?hash={}", "0".repeat(40))).await.0, 404);
+    assert_eq!(t.get(&format!("log/main?hash={hash_a}&peer=nowhere")).await.0, 400);
+    assert_eq!(t.json("log/main?peer=192.0.2.7").await, serde_json::json!([]));
+    // the program's log as before: no journal fields
+    let main = t.json("log/main").await;
+    assert!(main.as_array().unwrap().iter().all(|l| l.get("bolt_topic").is_none()));
+
+    // No session here: one named torrent is refused with the engine's words; several, and `all`,
+    // answer for each of them.
+    let (status, body) = t.post("torrents/searchDht", &[("hashes", &hash_a)]).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("unavailable"), "{body}");
+    let both = format!("{hash_a}|{hash_b}");
+    for hashes in [both.as_str(), "all"] {
+        let (status, body) = t.post("torrents/searchDht", &[("hashes", hashes)]).await;
+        assert_eq!(status, 200, "{body}");
+        let all: Value = serde_json::from_str(&body).unwrap();
+        for hash in [&hash_a, &hash_b] {
+            assert_eq!(all[hash]["result"], "refused", "{body}");
+            assert!(all[hash]["reason"].as_str().unwrap().contains("unavailable"), "{body}");
+        }
+    }
+    assert_eq!(t.get(&format!("torrents/searchDht?hashes={hash_a}")).await.0, 405);
+    // DHT off here: its object is null in the status, as `dht_nodes` is 0
+    let info = t.json("transfer/info").await;
+    assert!(info["bolt_dht"].is_null(), "{info}");
+}
+
+/// Issue #40: a torrent added stopped can have its files and folders renamed before it starts, as
+/// qBittorrent's API does it. With every layout the paths are those `torrents/files` shows, and
+/// `rename` of the add is the name in the list only.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_folders_are_renamed_before_the_start() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let save = t.dir.path().join("downloads");
+    let save_text = save.display().to_string();
+    let content = [("Sample/s.mkv", vec![1u8; 10]), ("a.mkv", vec![2u8; 20])];
+    for (n, layout) in ["Original", "Subfolder", "NoSubfolder"].into_iter().enumerate() {
+        let own = format!("Show {n}");
+        let (torrent, hash) = make_folder_torrent(&own, &content);
+        let fields = [
+            ("savepath", save_text.as_str()),
+            ("stopped", "true"),
+            ("contentLayout", layout),
+            ("rename", "In the list"),
+        ];
+        let (status, body) = t.add_files(&[("a.torrent", torrent)], &fields).await;
+        assert_eq!(status, 200, "{layout}: {body}");
+        let root = if layout == "NoSubfolder" { String::new() } else { format!("{own}/") };
+        let names = async |t: &T| -> Vec<String> {
+            let files = t.json(&format!("torrents/files?hash={hash}")).await;
+            let files = files.as_array().unwrap();
+            files.iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(names(&t).await, [format!("{root}Sample/s.mkv"), format!("{root}a.mkv")]);
+        let rename = async |t: &T, call: &str, from: &str, to: &str| {
+            let (from, to) = (format!("{root}{from}"), format!("{root}{to}"));
+            let pairs = [("hash", hash.as_str()), ("oldPath", &from), ("newPath", &to)];
+            t.post(&format!("torrents/{call}"), &pairs).await
+        };
+        assert_eq!(rename(&t, "renameFile", "a.mkv", "Серия 1.mkv").await.0, 200);
+        assert_eq!(rename(&t, "renameFolder", "Sample", "Extras").await.0, 200);
+        assert_eq!(rename(&t, "renameFile", "Extras/s.mkv", "Extras/s2.mkv").await.0, 200);
+        // A name that is taken, or that cannot be, is refused and changes nothing.
+        assert_eq!(rename(&t, "renameFile", "Серия 1.mkv", "EXTRAS").await.0, 409);
+        assert_eq!(rename(&t, "renameFolder", "Extras", "dot.").await.0, 409);
+        assert_eq!(names(&t).await, [format!("{root}Extras/s2.mkv"), format!("{root}Серия 1.mkv")]);
+        let seed = t.json(&format!("torrents/info?hashes={hash}")).await[0].clone();
+        assert_eq!(seed["name"], "In the list");
+        assert_eq!(std::fs::read_dir(&save).unwrap().count(), 0, "{layout}: nothing is there yet");
+        let (status, _) = t.post("torrents/delete", &[("hashes", &hash)]).await;
+        assert_eq!(status, 200);
+    }
 }

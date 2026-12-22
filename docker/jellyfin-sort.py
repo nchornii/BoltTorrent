@@ -18,6 +18,7 @@ rename the torrent in BoltTorrent, e.g. to "Loki (2021) S02", and run it again b
 """
 import errno
 import fcntl
+import glob
 import http.cookiejar
 import json
 import os
@@ -278,6 +279,11 @@ def remove_empty(folder):
             pass
 
 
+def on_disk(path, endings):
+    """The file under its own name or with the ending of an unfinished one: (path, ending)."""
+    return next(((path + e, e) for e in ("", *endings) if os.path.isfile(path + e)), (None, ""))
+
+
 def sort(bolt, hash_, dry=False, quiet=False):
     # The program starts a moment before the list says 100 %.
     for wait in range(1 if dry else 20):
@@ -292,13 +298,20 @@ def sort(bolt, hash_, dry=False, quiet=False):
         raise Skip("it is not finished")
     root = os.path.basename(t["root_path"]) if t["root_path"] else None
     old = t["root_path"] or t["save_path"]
+    # The parts BoltTorrent keeps of files deleted from the disk have a place only it knows.
+    if any(glob.glob(os.path.join(glob.escape(d), ".bolttorrent", f"{t['hash'][:16]}-*"))
+           for d in {old, t["save_path"]}):
+        raise Skip("some of its files were deleted from the disk; move it in BoltTorrent itself")
+    # Another ending can be chosen in the settings, and older downloads may still have theirs.
+    chosen = bolt.get("app/preferences").get("bolttorrent_incomplete_files_ext") or UNFINISHED
+    endings = list(dict.fromkeys((chosen, UNFINISHED)))
     files = []
     for f in bolt.get("torrents/files", hash=hash_):
         rel = f["name"].split("/")[1 if root else 0:]
         path = os.path.join(old, *rel)
-        there = next((p for p in (path, path + UNFINISHED) if os.path.isfile(p)), None)
+        there, ending = on_disk(path, endings)
         files.append({"index": f["index"], "rel": rel, "wanted": f["priority"] > 0,
-                      "whole": f["progress"] >= 1, "there": there})
+                      "whole": f["progress"] >= 1, "there": there, "ending": ending or chosen})
     if gone := [f["rel"][-1] for f in files if f["wanted"] and not f["there"]]:
         raise Skip(f"{gone[0]!r} is not in {old}")
     folder, dirs, names = plan(t["name"], t["category"], files)
@@ -313,7 +326,7 @@ def sort(bolt, hash_, dry=False, quiet=False):
         f["new"] = rel
         if f["there"]:
             partial |= not f["whole"]
-            new = os.path.join(folder, *rel) + ("" if f["whole"] else UNFINISHED)
+            new = os.path.join(folder, *rel) + ("" if f["whole"] else f["ending"])
             if new != f["there"]:
                 if os.path.lexists(new):
                     raise Skip(f"{new} exists already")
@@ -347,7 +360,7 @@ def sort(bolt, hash_, dry=False, quiet=False):
         if not stays:
             for f, new in moves:
                 path = os.path.join(old, *f["new"])
-                now = next(p for p in (path, path + UNFINISHED) if os.path.isfile(p))
+                now, _ = on_disk(path, endings)
                 d, missing = os.path.dirname(new), []
                 while not os.path.isdir(d):
                     missing.append(d)

@@ -14,9 +14,11 @@ use rand::RngExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, debug_span, trace, warn};
 
+use crate::scrape::{MAX_SCRAPE, Scraped};
+
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
-// const ACTION_SCRAPE: u32 = 2;
+const ACTION_SCRAPE: u32 = 2;
 const ACTION_ERROR: u32 = 3;
 
 pub const EVENT_NONE: u32 = 0;
@@ -54,6 +56,7 @@ pub struct AnnounceFields {
 pub enum Request {
     Connect,
     Announce(ConnectionId, AnnounceFields),
+    Scrape(ConnectionId, Vec<Id20>),
 }
 
 impl Request {
@@ -100,6 +103,14 @@ impl Request {
                 w.extend_from_slice(&(-1i32).to_be_bytes())?; // num want -1
                 w.extend_from_slice(&fields.port.to_be_bytes())?;
             }
+            Request::Scrape(connection_id, hashes) => {
+                w.extend_from_slice(&connection_id.to_be_bytes())?;
+                w.extend_from_slice(&ACTION_SCRAPE.to_be_bytes())?;
+                w.extend_from_slice(&transaction_id.to_be_bytes())?;
+                for hash in hashes {
+                    w.extend_from_slice(&hash.0)?;
+                }
+            }
         }
         Ok(w.offset)
     }
@@ -117,6 +128,8 @@ pub struct AnnounceResponse {
 pub enum Response {
     Connect(ConnectionId),
     Announce(AnnounceResponse),
+    /// The numbers of each torrent, in the order asked.
+    Scrape(Vec<Scraped>),
     #[allow(dead_code)]
     Error(String),
     Unknown,
@@ -210,6 +223,17 @@ impl Response {
                     seeders,
                     addrs,
                 })
+            }
+            ACTION_SCRAPE => {
+                let mut numbers = Vec::new();
+                while !buf.is_empty() {
+                    let (seeders, b) = u32::parse_num(buf).context("can't parse seeders")?;
+                    let (_completed, b) = u32::parse_num(b).context("can't parse completed")?;
+                    let (leechers, b) = u32::parse_num(b).context("can't parse leechers")?;
+                    numbers.push(Scraped { seeders, leechers });
+                    buf = b;
+                }
+                Response::Scrape(numbers)
             }
             ACTION_ERROR => {
                 let msg = CStr::from_bytes_with_nul(buf)
@@ -371,7 +395,8 @@ impl UdpTrackerClient {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tid_g = self.reserve_transaction_id(tx)?;
 
-        let mut write_buf = [0u8; 1024];
+        // The longest is a scrape: 16 bytes and 20 for each torrent.
+        let mut write_buf = [0u8; 16 + 20 * MAX_SCRAPE];
         let len = request.serialize(tid_g.tid, &mut write_buf)?;
         let mut rx = rx;
         let mut answer = None;
@@ -436,6 +461,25 @@ impl UdpTrackerClient {
                 // next try makes a new one.
                 self.state.locked.write().connections.remove(&tracker);
                 bail!("unexpected response {:?}, expected announce", other?)
+            }
+        }
+    }
+
+    /// The numbers of the torrents (at most [`MAX_SCRAPE`]), in the order asked; fewer when the
+    /// tracker answers fewer.
+    pub(crate) async fn scrape(
+        &self,
+        tracker: SocketAddr,
+        hashes: &[Id20],
+    ) -> anyhow::Result<Vec<Scraped>> {
+        let connection_id = self.get_connection_id(tracker).await?;
+        let request = Request::Scrape(connection_id, hashes.to_vec());
+        match self.request(tracker, request).await {
+            Ok(Response::Scrape(numbers)) => Ok(numbers),
+            other => {
+                // As after an announce that failed.
+                self.state.locked.write().connections.remove(&tracker);
+                bail!("unexpected response {:?}, expected scrape", other?)
             }
         }
     }

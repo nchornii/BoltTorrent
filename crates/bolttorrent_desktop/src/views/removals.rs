@@ -14,9 +14,12 @@ use crate::{
     views::session_ctl::Confirm,
 };
 
-/// Whether these limits can remove anything at all: their action does, or a torrent's own.
+/// Whether these limits can remove anything at all: their action does, a category's (as it
+/// would be), or a torrent's own.
 pub fn possible(m: &AppModel, next: &ShareTry) -> bool {
     next.share.action.removes()
+        || (next.categories.iter().flatten())
+            .any(|c| c.rules.share.action.is_some_and(|a| a.removes()))
         || (m.snap.as_deref())
             .is_some_and(|s| s.torrents.iter().any(|t| t.share_action.removes()))
 }

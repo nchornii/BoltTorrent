@@ -57,14 +57,18 @@ $install = @'
 | --- | --- |
 | **bolttorrent-setup.exe** | The installer: for your user only, no administrator rights, with a Start menu shortcut and an entry in Settings → Apps. It updates itself from here |
 | **bolttorrent-{VERSION}-windows-x64.zip** | The portable copy: unpack it anywhere and run `bolttorrent.exe`. It tells you about new versions, you replace the files |
-| **bolttorrent-macos-universal.dmg** | For a Mac, Apple silicon or Intel: open it and drag BoltTorrent into Applications. It tells you about new versions, you replace the app |
+| **bolttorrent-macos-arm64.dmg** | Mac with Apple silicon (M-series chip) |
+| **bolttorrent-macos-x86_64.dmg** | Mac with an Intel processor |
+| **bolttorrent-macos-universal.dmg** | Either Mac: both in one app, twice the size |
 
 Already have BoltTorrent 2.1 or later? It finds this version by itself: **Settings → General → Updates**.
 
 Windows 10 or 11, 64-bit. Your list and settings live in `%APPDATA%\bolttorrent` and survive updates.
 The files have no Windows code signature yet, so SmartScreen may ask before the first start: **More info → Run anyway**.
 
-macOS 13 or later. The list and the settings live in `~/Library/Application Support/BoltTorrent`.
+macOS 13 or later. Check **Apple menu → About This Mac** to pick the right file. Open the disk image and drag
+BoltTorrent into **Applications**. The app tells you about new versions and you replace it yourself.
+The list and the settings live in `~/Library/Application Support/BoltTorrent`.
 The app is not notarized by Apple, so macOS stops its first start: open **System Settings → Privacy & Security** and press **Open Anyway**.
 
 <details>

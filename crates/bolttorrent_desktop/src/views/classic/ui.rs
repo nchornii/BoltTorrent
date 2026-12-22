@@ -12,6 +12,7 @@ use gpui_kit::{
 use crate::{
     api::{StateName, Torrent},
     i18n::{L, Lang, lang},
+    stops::Stop,
     theme::{self, Palette, mix},
 };
 
@@ -250,18 +251,18 @@ pub fn look_of(t: &Torrent, p: &Palette) -> Look {
         StateName::Seeding => l(p.green, "circle-arrow-up", L("Seeding", "Раздаётся")),
         StateName::Done => Look {
             dim: true,
-            ..l(p.green, "circle-check", L("Completed", "Завершён"))
+            ..l(p.green, "circle-check", Stop::Limit.word())
         },
         // Issue #9: its check stands where it was paused, and starts over when resumed. The
         // short Russian word fits the Status column as «Пауза» does.
         StateName::Paused if crate::present::check_paused(t) => {
             l(p.gray, "circle-pause", L("Check paused", "Пауза проверки"))
         }
-        StateName::Paused if t.finished => Look {
-            dim: true,
-            ..l(p.gray, "circle-pause", L("Paused", "Пауза"))
+        // The cause, not only the fact (issue #39).
+        StateName::Paused => Look {
+            dim: t.finished,
+            ..l(p.gray, "circle-pause", Stop::of(t).map_or("", Stop::word))
         },
-        StateName::Paused => l(p.gray, "circle-pause", L("Paused", "Пауза")),
         StateName::Queued => l(p.gray, "clock", L("Queued", "В очереди")),
         StateName::Checking if t.check_waits() => l(
             p.gray,
@@ -288,6 +289,15 @@ pub fn look_of(t: &Torrent, p: &Palette) -> Look {
                 },
             )
         }
+    }
+}
+
+/// The words of the Status column: the state's, and after them what a download says of its files
+/// on the disk that are not checked yet (issue #32).
+pub fn state_text(t: &Torrent, look: &Look) -> String {
+    match crate::present::rest_words(t) {
+        Some(unread) if t.state == StateName::Downloading => format!("{} · {unread}", look.word),
+        _ => look.word.to_owned(),
     }
 }
 
@@ -425,7 +435,8 @@ pub fn two(v: f64) -> String {
     if !v.is_finite() {
         return "∞".to_owned();
     }
-    let s = format!("{v:.2}");
+    // Hundredths of a thousand say nothing, and the column has no room for them.
+    let s = format!("{v:.*}", if v < 1000. { 2 } else { 0 });
     match lang() {
         Lang::Ru => s.replace('.', ","),
         Lang::En => s,

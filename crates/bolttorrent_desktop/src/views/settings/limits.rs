@@ -28,6 +28,8 @@ pub(super) fn owns(key: Key) -> bool {
             | Key::Slots
             | Key::SlotsTorrent
             | Key::PeerRequests
+            | Key::RotationInterval
+            | Key::RotationMinActive
     )
 }
 
@@ -44,6 +46,8 @@ pub(super) fn value(key: Key, s: &EngineSettings) -> Option<u32> {
         Key::Slots => s.rules.upload_slots,
         Key::SlotsTorrent => s.rules.upload_slots_per_torrent,
         Key::PeerRequests => s.rules.max_peer_requests,
+        Key::RotationInterval => Some(s.share.rotation.interval_mins),
+        Key::RotationMinActive => Some(s.share.rotation.min_active_mins),
         _ => None,
     }
 }
@@ -83,6 +87,7 @@ pub(super) fn spec(key: Key) -> (u32, u32, String) {
         Key::PeerRequests => (1, 100_000, whole(100_000, none)),
         Key::SlowDown | Key::SlowUp => (1, 100_000, whole(100_000, default)),
         Key::SlowSecs => (1, 86_400, whole(86_400, default)),
+        Key::RotationInterval | Key::RotationMinActive => super::rotation::spec(),
         // AltUp, AltDown: KB/s from 16, like every speed box.
         _ => (
             16,
@@ -135,6 +140,7 @@ impl SettingsView {
             Key::Slots => self.save_rules(cx, |r| r.upload_slots = v),
             Key::SlotsTorrent => self.save_rules(cx, |r| r.upload_slots_per_torrent = v),
             Key::PeerRequests => self.save_rules(cx, |r| r.max_peer_requests = v),
+            Key::RotationInterval | Key::RotationMinActive => self.save_rotation_number(key, v, cx),
             _ => {}
         }
     }
@@ -176,6 +182,7 @@ impl SettingsView {
             share: s.share,
             ratio: s.default_ratio_limit,
             seed_time_mins: s.default_seed_time_mins,
+            categories: None,
         };
         edit(&mut t);
         Some(t)

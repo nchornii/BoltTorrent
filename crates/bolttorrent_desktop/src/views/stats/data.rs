@@ -1545,6 +1545,7 @@ mod tests {
             next_announce_secs: None,
             error: None,
             contacted: false,
+            updating: false,
             warning: None,
         }];
         a.trackers = tracker.clone();

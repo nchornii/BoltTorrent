@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    api::{Kind, LimitChoice, SeedLimits, ShareAction, Torrent},
+    api::{Category, EngineSettings, Kind, LimitChoice, SeedLimits, ShareAction, Torrent},
     i18n::{L, Lang, lang},
     theme::Palette,
     views::explain::{Explain, Term},
@@ -152,6 +152,62 @@ fn fallback_of(t: &Torrent, which: Which) -> f64 {
         Which::Ratio => t.ratio_limit.unwrap_or(2.0) as f64,
         Which::Time => t.seed_time_limit_mins.unwrap_or(1440) as f64,
         Which::Idle => t.inactive_limit_mins.unwrap_or(60) as f64,
+    }
+}
+
+/// What the "general" choice of a limit says: its category's value where the category has one
+/// (issue #33: torrent → category → global), so the person sees where it comes from; else the
+/// one of Settings. Air takes nothing from a category.
+fn general_label(t: &Torrent, which: Which, s: &EngineSettings) -> String {
+    let globals = (s.default_ratio_limit, s.default_seed_time_mins, s.share.inactive_mins);
+    general_label_of(t, which, &s.categories, globals)
+}
+
+/// `general_label` from the categories and the global (ratio, seeding, inactive) limits.
+fn general_label_of(
+    t: &Torrent,
+    which: Which,
+    categories: &[Category],
+    globals: (Option<f32>, Option<u32>, Option<u32>),
+) -> String {
+    let category = (t.kind != Kind::Air)
+        .then_some(t.category.as_ref())
+        .flatten()
+        .and_then(|n| categories.iter().find(|c| &c.name == n));
+    let mins = |m: Option<u32>| m.map_or_else(|| "∞".to_owned(), mins_text);
+    let (of_category, global) = match which {
+        Which::Ratio => (
+            category.map(|c| match c.rules.share.ratio {
+                LimitChoice::Own(r) => LimitChoice::Own(ratio_text(r)),
+                LimitChoice::Unlimited => LimitChoice::Unlimited,
+                LimitChoice::Global => LimitChoice::Global,
+            }),
+            globals.0.map_or_else(|| "∞".to_owned(), ratio_text),
+        ),
+        Which::Time | Which::Idle => {
+            let (of, global) = if which == Which::Time {
+                (category.map(|c| c.rules.share.seed_time_mins), globals.1)
+            } else {
+                (category.map(|c| c.rules.share.inactive_mins), globals.2)
+            };
+            let of = of.map(|c| match c {
+                LimitChoice::Own(m) => LimitChoice::Own(mins_text(m)),
+                LimitChoice::Unlimited => LimitChoice::Unlimited,
+                LimitChoice::Global => LimitChoice::Global,
+            });
+            (of, mins(global))
+        }
+    };
+    match (category, of_category) {
+        (Some(c), Some(LimitChoice::Own(v))) => l2(
+            format!("Category {}: {v}", c.name),
+            format!("Категория «{}»: {v}", c.name),
+        ),
+        (Some(c), Some(LimitChoice::Unlimited)) => l2(
+            format!("Category {}: ∞", c.name),
+            format!("Категория «{}»: ∞", c.name),
+        ),
+        _ => l2(format!("General: {global}"), format!("Общий: {global}")),
     }
 }
 
@@ -341,16 +397,9 @@ impl DetailsView {
                 "Действие наступит на том пределе, что будет достигнут первым.",
             )
         };
-        let global_ratio = settings
-            .default_ratio_limit
-            .map_or_else(|| "∞".to_owned(), ratio_text);
-        let global_time = settings
-            .default_seed_time_mins
-            .map_or_else(|| "∞".to_owned(), mins_text);
-        let global_idle = settings
-            .share
-            .inactive_mins
-            .map_or_else(|| "∞".to_owned(), mins_text);
+        let global_ratio = general_label(t, Which::Ratio, &settings);
+        let global_time = general_label(t, Which::Time, &settings);
+        let global_idle = general_label(t, Which::Idle, &settings);
         let mut body = div()
             .flex()
             .flex_col()
@@ -447,10 +496,7 @@ impl DetailsView {
         };
         let mut options: Vec<(Choice, String)> = Vec::new();
         if !air {
-            options.push((
-                Choice::Global,
-                l2(format!("General: {global}"), format!("Общий: {global}")),
-            ));
+            options.push((Choice::Global, global.to_owned()));
         }
         options.push((Choice::None, L("None", "Нет").to_owned()));
         options.push((Choice::Own, L("Own", "Свой").to_owned()));
@@ -635,12 +681,22 @@ impl DetailsView {
         } else {
             limits.action
         };
-        let text = |a: Option<ShareAction>| match a {
-            None => l2(
+        // Its category's action where the category has one (issue #33).
+        let category = t
+            .category
+            .as_ref()
+            .and_then(|n| self.model.read(cx).snap.as_deref()?.settings.categories.iter().find(|c| &c.name == n).cloned());
+        let of_category = category.as_ref().and_then(|c| Some((c.name.clone(), c.rules.share.action?)));
+        let text = |a: Option<ShareAction>| match (a, &of_category) {
+            (None, Some((name, a))) => l2(
+                format!("As in category {name}: {}", action_label(*a).to_lowercase()),
+                format!("Как в\u{a0}категории «{name}»: {}", action_label(*a).to_lowercase()),
+            ),
+            (None, None) => l2(
                 format!("As in Settings: {}", action_label(*global).to_lowercase()),
                 format!("Как в настройках: {}", action_label(*global).to_lowercase()),
             ),
-            Some(a) => action_label(a).to_owned(),
+            (Some(a), _) => action_label(a).to_owned(),
         };
         let choices: Vec<(String, bool)> =
             options.iter().map(|&a| (text(a), a == current)).collect();
@@ -717,6 +773,27 @@ mod tests {
         assert_eq!(ratio_text(1.25), "1,25×");
         assert!(same_ratio("1,25", "1.25") && same_ratio("2", "2.0") && !same_ratio("", "2"));
         crate::i18n::set_lang(Lang::En);
+    }
+
+    /// Issue #33: "general" says where the value comes from: the category, else Settings.
+    #[test]
+    fn the_general_choice_names_the_category_it_comes_from() {
+        use crate::{api::StateName, views::list::sort::tests::torrent};
+        let _g = crate::i18n::TEST_LOCK.lock();
+        crate::i18n::set_lang(Lang::En);
+        let mut serials = Category::new("serials", None);
+        serials.rules.share.ratio = LimitChoice::Own(3.0);
+        serials.rules.share.inactive_mins = LimitChoice::Unlimited;
+        let cats = [serials];
+        let g = (Some(2.0), Some(60), None);
+        let mut t = torrent("t", Kind::Intake, StateName::Seeding);
+        assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "General: 2.0×");
+        t.category = Some("serials".into());
+        assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "Category serials: 3.0×");
+        assert_eq!(general_label_of(&t, Which::Time, &cats, g), "General: 60 min");
+        assert_eq!(general_label_of(&t, Which::Idle, &cats, g), "Category serials: ∞");
+        t.kind = Kind::Air;
+        assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "General: 2.0×");
     }
 
     #[test]

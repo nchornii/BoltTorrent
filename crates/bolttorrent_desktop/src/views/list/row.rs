@@ -164,7 +164,7 @@ impl ListView {
         if share_unknown(t) {
             return vec![0.; n];
         }
-        if t.state.on_files() {
+        if t.share_is_of_files() {
             return meters::cells_from_left(fill, n);
         }
         if t.finished || t.kind == Kind::Air {
@@ -193,7 +193,8 @@ impl ListView {
         let tn = tone(t);
         let downloading = t.kind == Kind::Intake && t.state == StateName::Downloading;
         let sp = if downloading { t.down_bps } else { t.up_bps };
-        let story = line(t, queue_no);
+        // Issue #36: a running torrent no tracker answers says so in its line.
+        let story = crate::present::with_tracker_fact(line(t, queue_no), t);
         let h = t.info_hash.clone();
         let key = |what: &str| SharedString::from(format!("row-{what}-{h}"));
         // The health mark stands before the strip and takes its room from it, so the names and
@@ -312,7 +313,13 @@ impl ListView {
         };
         let story_shown = fit_story(window, &story, room);
         // A tooltip says what the row could not: never the words that stand under the pointer.
+        // Why one stands, the hint says in full (issue #39).
         let story_cut = story_shown != story;
+        let story_tip = match (story_cut, crate::stops::hint(t)) {
+            (true, Some(why)) => Some(format!("{story}\n{why}")),
+            (true, None) => Some(story),
+            (false, why) => why,
+        };
         let name_line = div()
             .flex()
             .items_center()
@@ -349,7 +356,7 @@ impl ListView {
                     // grey (the third is for captions).
                     .text_color(if tn == Tone::Red { p.red } else { p.text_2 })
                     .child(story_shown)
-                    .when(tips && story_cut, |d| d.tooltip(tip(story))),
+                    .when_some(story_tip.filter(|_| tips), |d, s| d.tooltip(tip(s))),
             );
 
         // The strip: pieces while it downloads, copies given away in Air.
@@ -662,7 +669,7 @@ fn story_cuts(story: &str) -> Vec<String> {
 /// How full a row's strip is without a piece map: how far the check or the move of the files is,
 /// else the share of the wanted bytes here.
 fn fill_of(t: &Torrent) -> f32 {
-    if t.state.on_files() {
+    if t.share_is_of_files() {
         return t.check_fraction.unwrap_or(0.);
     }
     if t.selected_bytes > 0 {

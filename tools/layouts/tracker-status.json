@@ -1,0 +1,20 @@
+{
+  "classic": {
+    "columns": ["num", "name", "category", "size", "progress", "status", "trackerstatus", "seeds", "peers", "down", "up",
+      "eta", "ratio", "tags", "tracker", "added", "finished", "left", "downloaded", "uploaded", "seeding", "limits",
+      "folder", "availability", "day"],
+    "hidden": ["tags", "tracker", "added", "finished", "left", "downloaded", "uploaded", "seeding", "limits", "folder",
+      "availability", "day"],
+    "sort": ["trackerstatus", false]
+  },
+  "tablo": {
+    "view": "table",
+    "table": {
+      "columns": ["name", "category", "status", "trackerstatus", "progress", "down", "up", "day", "peers", "size",
+        "uploaded", "tracker", "added", "tags", "eta", "left", "downloaded", "ratio", "seeds", "availability", "limits",
+        "seeding", "finished", "folder"],
+      "hidden": ["tags", "eta", "left", "downloaded", "ratio", "seeds", "availability", "limits", "seeding", "finished",
+        "folder"]
+    }
+  }
+}

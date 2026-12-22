@@ -134,7 +134,7 @@ fn status(s: &str) -> Option<Status> {
         (Status::Downloading, &["downloading", "качается", "качаются", "загрузка"]),
         (Status::Seeding, &["seeding", "раздаётся", "раздаются", "раздается", "раздача"]),
         (Status::Completed, &["completed", "завершены", "завершён", "завершен", "done", "готово"]),
-        (Status::Paused, &["paused", "пауза", "на паузе", "stopped"]),
+        (Status::Paused, &["paused", "пауза", "на паузе", "stopped", "остановлены", "остановлена"]),
         (Status::Queued, &["queued", "очередь", "в очереди"]),
         (Status::Stalled, &["stalled", "застряли", "застрял", "стоит"]),
         (Status::Checking, &["checking", "moving", "проверка", "перенос"]),

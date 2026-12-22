@@ -1,13 +1,17 @@
 //! Downloads → «Пока качается» (↓ Intake; qBittorrent: Options → Downloads): the folder for
-//! incomplete downloads with moving finished files out of it one by one, the `.!qB` ending of
+//! incomplete downloads with moving finished files out of it one by one, the ending of
 //! unfinished files and preallocation. Air never downloads, so none of these touch its files.
 
 use std::rc::Rc;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, Focusable, Window};
 
-use super::{SettingsView, defaults, help::Term, ui};
-use crate::{api::EngineSettings, i18n::L, theme::Palette};
+use super::{Key, SettingsView, defaults, help::Term, ui};
+use crate::{
+    api::EngineSettings,
+    i18n::{L, Lang, lang},
+    theme::Palette,
+};
 
 /// What the options are now, to save one changed with the others kept.
 #[derive(Clone, PartialEq)]
@@ -131,21 +135,28 @@ impl SettingsView {
         let ext = ui::switch_row(
             "set-incomplete-ext",
             s.incomplete_ext,
-            L("“.!qB” on unfinished files", "Окончание .!qB у\u{a0}недокачанных файлов"),
+            L("An ending on unfinished files", "Окончание у\u{a0}недокачанных файлов"),
             p,
             window,
             cx,
         )
-        .hint(L(
-            "Until it's complete a file is named “name.!qB”, so nothing opens it by mistake. As in qBittorrent.",
-            "Пока файл не докачан, он называется «имя.!qB», и его не откроют по ошибке. Как в\u{a0}qBittorrent",
-        ))
+        .hint(match lang() {
+            Lang::En => format!(
+                "Until it's complete a file is named “name{}”, so nothing opens it by mistake.",
+                s.incomplete_suffix
+            ),
+            Lang::Ru => format!(
+                "Пока файл не докачан, он называется «имя{}», и его не откроют по ошибке",
+                s.incomplete_suffix
+            ),
+        })
         .help(Term::QbExt)
         .on_click(cx.listener(|this, _, _, cx| this.save_disk(cx, |d| d.ext = !d.ext)))
         .changed(
             s.incomplete_ext != ext_default,
             cx.listener(move |this, _, _, cx| this.save_disk(cx, move |d| d.ext = ext_default)),
         );
+        let suffix = self.suffix_row(s, p, window, cx);
         let pre_default = d.preallocate;
         let prealloc = ui::switch_row(
             "set-preallocate",
@@ -169,6 +180,88 @@ impl SettingsView {
                 this.save_disk(cx, move |d| d.preallocate = pre_default)
             }),
         );
-        vec![folder, one_by_one, ext, prealloc]
+        vec![folder, one_by_one, ext, suffix, prealloc]
+    }
+
+    /// The ending itself (issue #37), under the switch: a box saved when left or on Enter. The
+    /// unfinished files there are now take it too (`bolttorrent_core`'s `engine/endings.rs`).
+    fn suffix_row(
+        &mut self,
+        s: &EngineSettings,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ui::Row {
+        let title = L("Ending to add", "Какое окончание добавлять");
+        let state = self.field(
+            Key::IncompleteSuffix,
+            Some(s.incomplete_suffix.clone()),
+            bolttorrent_core::disk::INCOMPLETE_EXT,
+            window,
+            cx,
+        );
+        self.titles.insert(Key::IncompleteSuffix, title.into());
+        let focus = state.read(cx).focus_handle(cx);
+        let error = self
+            .fields
+            .get(&Key::IncompleteSuffix)
+            .and_then(|f| f.error.clone());
+        let default = defaults::engine().incomplete_suffix.clone();
+        let back = default.clone();
+        ui::Row::new("set-incomplete-suffix", title)
+            .hint(L(
+                "For example .part or .!bt. Files you are downloading now are renamed too. If a file with the new name is already there, the download keeps its old ending.",
+                "Например, .part или .!bt. Файлы, которые качаются сейчас, тоже переименуются. Если файл с\u{a0}новым именем там уже есть, у\u{a0}загрузки останется прежнее окончание",
+            ))
+            .keywords("incomplete suffix extension part !qb !bt окончание расширение недокачанные")
+            .error(error.clone())
+            .focus_on_label(focus.clone())
+            .sub(s.incomplete_ext)
+            .control(ui::text_box_inert(
+                &state,
+                focus.clone(),
+                focus.is_focused(window),
+                error.is_some(),
+                Some(120.),
+                !s.incomplete_ext,
+                p,
+            ))
+            .changed(
+                s.incomplete_suffix != default,
+                cx.listener(move |this, _, _, cx| this.save_suffix(back.clone(), cx)),
+            )
+    }
+
+    /// The box was left or Enter pressed: the ending is checked as the engine checks it, and
+    /// saved when it changed.
+    pub(super) fn commit_suffix(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.engine(cx) else { return };
+        let typed = self.text_of(Key::IncompleteSuffix, cx);
+        let typed = typed.trim();
+        if let Err(e) = bolttorrent_core::disk::validate_incomplete_suffix(typed) {
+            let why = crate::present::engine_text(&format!("{e:#}"));
+            self.set_error(Key::IncompleteSuffix, Some(why), cx);
+            return;
+        }
+        self.set_error(Key::IncompleteSuffix, None, cx);
+        if typed != s.incomplete_suffix {
+            self.save_suffix(typed.to_owned(), cx);
+        }
+    }
+
+    pub(super) fn save_suffix(&mut self, suffix: String, cx: &mut Context<Self>) {
+        let Some(s) = self.engine(cx) else { return };
+        let old = s.incomplete_suffix.clone();
+        let (shown, sent) = (suffix.clone(), suffix);
+        self.change_engine(
+            L(
+                "Couldn't change the ending of unfinished files",
+                "Не удалось сменить окончание недокачанных файлов",
+            ),
+            cx,
+            move |s| s.incomplete_suffix.clone_from(&shown),
+            move |b| b.set_incomplete_suffix(sent),
+            move |this, cx| this.save_suffix(old, cx),
+        );
     }
 }

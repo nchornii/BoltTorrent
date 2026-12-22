@@ -4,27 +4,32 @@
 //! the Statistics page has its own year of daily traffic.
 //!
 //! Scenario (`--scenario`): normal | lost | empty | starting | firstday | young | noadapter | troubles |
-//! unwell | plain | few | miles | loading | checks | found | waking.
+//! unwell | plain | few | miles | loading | checks | found | waking | trackers.
 //! `--reach none`: nobody reached Air.
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
-use web_time::{SystemTime, UNIX_EPOCH};
+use web_time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail};
 use chrono::{Datelike as _, TimeZone as _};
 use futures_timer::Delay;
 use parking_lot::Mutex;
 
-use super::{Backend, BackendEvent, Batch, Call, Journal, TorrentMeta, ready, types::*};
+use super::{Backend, BackendEvent, Batch, Call, Journal, RemoteApi, TorrentMeta, ready, types::*};
 
 mod qb;
 use qb::{demo_peer_extra, demo_piece_availability};
 mod i2p;
+mod journal;
 mod troubles;
+mod stop_states;
+mod tracker_states;
+mod drop_files;
 #[path = "demo_limits.rs"]
 mod limits;
 #[path = "demo_update.rs"]
@@ -41,6 +46,12 @@ mod trend;
 mod search_plugins;
 #[path = "demo_checks.rs"]
 mod checks;
+#[path = "demo_complete.rs"]
+mod complete;
+#[path = "demo_remote.rs"]
+pub mod remote;
+#[path = "demo_settings_file.rs"]
+mod settings_file;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MB: f64 = 1024.0 * 1024.0;
@@ -102,6 +113,12 @@ pub enum Scenario {
     /// The downloads of Plain while a long list starts (2.5.0's story): one comes into the session
     /// each second, those that can seed first, while the start counts the list in, then its checks.
     Waking,
+    /// The torrents of Normal with every state of the tracker column (issue #36,
+    /// `demo/tracker_states.rs`).
+    Trackers,
+    /// The torrents of Normal, one stopped by each cause there is (issue #39,
+    /// `demo/stop_states.rs`).
+    Stops,
 }
 
 impl Scenario {
@@ -123,6 +140,8 @@ impl Scenario {
             "checks" => Some(Scenario::Checks),
             "found" => Some(Scenario::Found),
             "waking" => Some(Scenario::Waking),
+            "trackers" => Some(Scenario::Trackers),
+            "stops" => Some(Scenario::Stops),
             _ => None,
         }
     }
@@ -175,14 +194,14 @@ impl Rng {
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
 fn unix_ms() -> u64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
@@ -215,6 +234,8 @@ struct MockTorrent {
     quick: bool,
     /// Its check was paused when it had read this share of the files.
     cut: Option<f64>,
+    /// Issue #34: its files that are not chosen, on the disk or deleted.
+    dropped: drop_files::Dropped,
 }
 
 impl Clone for MockTorrent {
@@ -240,6 +261,7 @@ impl Clone for MockTorrent {
             },
             quick: self.quick,
             cut: self.cut,
+            dropped: self.dropped.clone(),
         }
     }
 }
@@ -274,6 +296,7 @@ fn trackers_for(r: &mut Rng, private: bool, n: usize, broken: bool) -> Vec<Track
                         "tracker timed out after 20 s".to_owned()
                     }),
                     contacted: true,
+                    updating: false,
                     warning: None,
                 }
             } else {
@@ -289,6 +312,7 @@ fn trackers_for(r: &mut Rng, private: bool, n: usize, broken: bool) -> Vec<Track
                     next_announce_secs: Some(next as u64),
                     error: None,
                     contacted: true,
+                    updating: false,
                     // A tracker that answers with a warning (the tracker filter's "Warning").
                     warning: (host == "bt2.example.org")
                         .then(|| "Please update your client to the latest version".to_owned()),
@@ -724,6 +748,7 @@ fn make_torrent(r: &mut Rng, hash_n: &mut u32, s: &Seed, now: u64) -> MockTorren
         queue_pos: (intake && s.amount < 1.0).then(|| s.queue.unwrap_or(0)),
         ratio_limit: intake.then(|| s.ratio.unwrap_or(2.0)),
         pause_reason: s.pause,
+        paused_with_all: false,
         first_copy_unix: (!intake && s.amount >= 1.0).then(|| now.saturating_sub(86400 * 2)),
         content: s.content,
         up_limit_kib: None,
@@ -765,11 +790,15 @@ fn make_torrent(r: &mut Rng, hash_n: &mut u32, s: &Seed, now: u64) -> MockTorren
         running_secs: 0,
         lone_pieces: None,
         share_action: ShareAction::Stop,
+        share_from: Default::default(),
+        limits_hit: Default::default(),
         auto_tmm: false,
         folder_by_hand: false,
         found_part: None,
         info_hash_v2,
+        private: s.private,
         check: None,
+        rest: None,
     };
     let mut t = t;
     // The milestones passed, spread over the days since it was added (the oldest before the
@@ -837,6 +866,7 @@ fn make_torrent(r: &mut Rng, hash_n: &mut u32, s: &Seed, now: u64) -> MockTorren
         hist: Hist::default(),
         quick: false,
         cut: None,
+        dropped: Default::default(),
     };
     m.sync_check();
     m
@@ -1071,6 +1101,9 @@ struct State {
     /// Tests: the next call fails with this.
     #[cfg(test)]
     refuse: Option<String>,
+    /// Tests: what was asked of the settings file, a line each.
+    #[cfg(test)]
+    settings_file: Vec<String>,
     opts: DemoOptions,
     /// The import from qBittorrent: how far it is, and whether it is over.
     qb_at: Option<usize>,
@@ -1103,6 +1136,8 @@ struct State {
     extra_trackers: HashMap<String, Vec<String>>,
     /// Trackers taken off with their state, by their address: "Undo" puts them back.
     gone_trackers: HashMap<String, Tracker>,
+    /// The torrents' journals and the DHT searches by hand (`demo/journal.rs`).
+    journal: journal::DemoJournal,
     assoc: Associations,
     feeds: Vec<RssFeed>,
     rss_list: Vec<RssItem>,
@@ -1126,6 +1161,26 @@ struct Pending {
     scope: Kind,
 }
 
+/// Issue #37: the read cache's numbers, once a mode is chosen.
+fn demo_read_cache(b: &bolttorrent_core::behaviour::Behaviour) -> bolttorrent_core::ReadCacheStats {
+    if b.read_mode == bolttorrent_core::ReadMode::Off {
+        return Default::default();
+    }
+    let capacity = b.read_cache().capacity;
+    bolttorrent_core::ReadCacheStats {
+        mode: b.read_mode,
+        capacity_bytes: capacity,
+        hits: 41_870,
+        misses: 3_930,
+        reads: 3_930,
+        requested_bytes: 45_800 * 16 * 1024,
+        read_bytes: 46_350 * 16 * 1024,
+        wasted_bytes: 550 * 16 * 1024,
+        resident_bytes: capacity / 2,
+        ..Default::default()
+    }
+}
+
 impl State {
     fn new(opts: DemoOptions, tx: async_channel::Sender<BackendEvent>) -> Self {
         let now = unix_now();
@@ -1135,6 +1190,8 @@ impl State {
             quiet: false,
             #[cfg(test)]
             refuse: None,
+            #[cfg(test)]
+            settings_file: Vec::new(),
             qb_at: None,
             qb_imported: false,
             r: Rng::new(20261207),
@@ -1183,13 +1240,10 @@ impl State {
                 default_seed_time_mins: None,
                 move_completed_to: None,
                 categories: vec![
+                    Category::new("Linux", Some("D:\\Downloads\\Linux".into())),
                     Category {
-                        name: "Linux".into(),
-                        folder: Some("D:\\Downloads\\Linux".into()),
-                    },
-                    Category {
-                        name: crate::i18n::L("Video", "Видео").into(),
-                        folder: Some("E:\\Video".into()),
+                        rules: limits::demo_video_rules(),
+                        ..Category::new(crate::i18n::L("Video", "Видео"), Some("E:\\Video".into()))
                     },
                 ],
                 blocklist: None,
@@ -1207,6 +1261,7 @@ impl State {
                 preallocate: true,
                 incomplete_folder: Some("D:\\Downloads\\Incomplete".into()),
                 incomplete_ext: true,
+                incomplete_suffix: ".!qB".into(),
                 move_completed_files: false,
                 share: ShareSettings::default(),
                 rules: PeerRules::default(),
@@ -1273,6 +1328,7 @@ impl State {
             prio: HashMap::new(),
             extra_trackers: HashMap::new(),
             gone_trackers: HashMap::new(),
+            journal: journal::DemoJournal::default(),
             assoc: Associations {
                 torrent: false,
                 magnet: false,
@@ -1393,6 +1449,7 @@ impl State {
                 Scenario::Few => few(),
                 Scenario::Miles => miles::seeds(),
                 Scenario::Checks => checks::seeds(),
+                Scenario::Stops => stop_states::seeds(),
                 _ => seeds(),
             };
             for s in list {
@@ -1451,6 +1508,12 @@ impl State {
         }
         if scenario == Scenario::Checks {
             checks::set(&mut st);
+        }
+        if scenario == Scenario::Trackers {
+            tracker_states::set(&mut st);
+        }
+        if scenario == Scenario::Stops {
+            stop_states::set(&mut st);
         }
         if scenario == Scenario::Found {
             let many = |t: &MockTorrent| {
@@ -1701,7 +1764,7 @@ impl State {
         // The last 365 days, with exactly 23 consecutive upload days in the demo. The details
         // (Air's part, the hours, the peers) have a generator of their own, so the totals stay
         // what they were before the details came.
-        let local_now = chrono::Local::now();
+        let local_now = crate::clock::local();
         let today = local_now.date_naive();
         let mut daily_rng = Rng::new(17);
         let mut detail_rng = Rng::new(29);
@@ -1887,7 +1950,7 @@ impl State {
         queue.sort_by_key(|&i| self.torrents[i].t.queue_pos.unwrap_or(0));
         for i in queue {
             let t = &mut self.torrents[i];
-            if t.t.pause_reason == Some(PauseReason::Manual) {
+            if t.t.state == StateName::Paused || t.t.pause_reason == Some(PauseReason::Manual) {
                 continue;
             }
             if active < self.settings.max_active_downloads {
@@ -1917,6 +1980,7 @@ impl State {
         );
         let up_scale = (quiet_cap / up_wanted).min(1.0);
         let (air_on, intake_on) = (self.up(), self.intake_link.is_up());
+        let match_all = self.settings.share.match_all;
         let mut pending: Vec<Pending> = Vec::new();
 
         for t in &mut self.torrents {
@@ -1946,6 +2010,7 @@ impl State {
                 })
             };
             // One waiting in the line of checks (no fraction) waits for "Check first".
+            checks::read_rest(t);
             if t.t.state == StateName::Checking && t.t.check_fraction.is_some() && on {
                 let f = (t.t.check_fraction.unwrap_or(0.0) as f64 + 0.004).min(1.0);
                 t.t.check_fraction = Some(f as f32);
@@ -1960,14 +2025,13 @@ impl State {
             }
             t.t.uploaded_bytes += t.t.up_bps;
             if t.t.down_bps > 0 {
-                let need = t.t.selected_bytes.saturating_sub(t.t.progress_bytes);
+                // What waits for its check is not asked for.
+                let unread = t.t.rest.map_or(0, |r| r.bytes);
+                let need = t.t.selected_bytes.saturating_sub(t.t.progress_bytes + unread);
                 let got = need.min(t.t.down_bps);
                 t.t.progress_bytes += got;
                 t.t.downloaded_bytes += got;
-                t.t.eta_secs = Some(
-                    (t.t.selected_bytes.saturating_sub(t.t.progress_bytes))
-                        .div_ceil(t.t.down_bps.max(1)),
-                );
+                t.t.eta_secs = Some((need - got).div_ceil(t.t.down_bps.max(1)));
                 if t.t.progress_bytes >= t.t.selected_bytes {
                     t.t.finished = true;
                     t.t.finished_unix = Some(now);
@@ -1984,8 +2048,7 @@ impl State {
             if t.t.kind == Kind::Intake
                 && t.t.finished
                 && t.t.state == StateName::Seeding
-                && let Some(limit) = t.t.ratio_limit
-                && t.t.uploaded_bytes as f64 >= limit as f64 * t.t.selected_bytes as f64
+                && limits::past(&t.t, match_all)
             {
                 t.t.state = StateName::Done;
                 t.t.pause_reason = Some(PauseReason::Ratio);
@@ -2113,6 +2176,7 @@ impl State {
                 .iter()
                 .map(|t| {
                     let mut s = t.t.clone();
+                    s.limits_hit = limits::hits(&s, self.settings.share.match_all);
                     if !self.live(s.kind)
                         && matches!(
                             s.state,
@@ -2280,6 +2344,7 @@ impl State {
             0.0
         };
         // Issue #9: while it is checked, each file says where the check is with it.
+        let unread = checks::rest_files(t);
         let checks = t.file_checks().map(|c| c.1);
         Ok(t.files
             .iter()
@@ -2287,11 +2352,11 @@ impl State {
             .map(|(i, f)| {
                 let index = i as u32;
                 let included = t.only.as_ref().is_none_or(|o| o.contains(&index));
-                let check = checks.as_ref().map(|c| c[i]);
+                let check = checks.as_ref().map(|c| c[i]).or(unread[i]);
                 let have = if let Some((_, have)) = check {
                     have
                 } else if !included {
-                    0
+                    t.left_of(index)
                 } else if t.t.finished || t.t.kind == Kind::Air {
                     f.length
                 } else {
@@ -2311,6 +2376,7 @@ impl State {
                     },
                     folder: None,
                     check: check.map(|(state, _)| state),
+                    deleted: t.deleted(index),
                 }
             })
             .collect())
@@ -2460,6 +2526,11 @@ impl State {
             t.t.ratio_limit = None;
             t.t.queue_pos = None;
         } else {
+            for (index, path) in &req.opts.renames {
+                if let Some(file) = t.files.get_mut(*index) {
+                    file.path.clone_from(path);
+                }
+            }
             let a = &self.settings.adding;
             t.t.auto_tmm = req.opts.auto_tmm.unwrap_or(a.auto_tmm);
             t.t.category = req.opts.category.clone();
@@ -2525,27 +2596,39 @@ impl State {
         Ok(hash)
     }
 
-    /// `Engine::set_paused_many` on the made-up list.
+    /// `Engine::set_paused_many` (a pause) and `Engine::resume` on the made-up list: those past
+    /// their limits are told, not started.
     fn set_paused_many(&mut self, hashes: &[String], paused: bool) -> Batch {
         let several = hashes.len() > 1;
-        let some_held = self
-            .torrents
-            .iter()
-            .any(|t| t.t.state == StateName::Paused && hashes.contains(&t.t.info_hash));
+        let match_all = self.settings.share.match_all;
         let mut batch = Batch::default();
         for h in hashes {
-            let done = self.find(h).is_ok_and(|t| t.t.state == StateName::Done);
-            if several && done && (paused || some_held) {
+            let is = |s: &mut Self, f: &dyn Fn(&Torrent) -> bool| s.find(h).is_ok_and(|t| f(&t.t));
+            if paused && several && is(self, &|t| t.state == StateName::Done) {
                 continue;
             }
-            if done && !paused {
-                batch.unlimited.push(h.clone());
+            if !paused && is(self, &|t| t.state != StateName::Error && limits::past(t, match_all)) {
+                batch.past_limit.push(h.clone());
+                continue;
             }
             match self.set_paused(h, paused) {
                 Ok(()) => batch.done.push(h.clone()),
                 Err(e) => batch.failed.push((h.clone(), format!("{e:#}"))),
             }
         }
+        batch
+    }
+
+    /// `Engine::seed_past_limits` on the made-up list.
+    fn seed_past_limits(&mut self, hashes: &[String]) -> Batch {
+        let settings = self.settings.clone();
+        for t in self.torrents.iter_mut().filter(|t| hashes.contains(&t.t.info_hash)) {
+            let action = t.t.share.action;
+            t.t.share = SeedLimits { action, ..limits::demo_share(false, None) };
+            limits::resolve(&mut t.t, &settings);
+        }
+        let mut batch = self.set_paused_many(hashes, false);
+        batch.unlimited = batch.done.clone();
         batch
     }
 
@@ -2562,7 +2645,12 @@ impl State {
             })
             .map(|t| t.t.info_hash.clone());
         let hashes: Vec<String> = hashes.collect();
-        self.set_paused_many(&hashes, paused)
+        let batch = self.set_paused_many(&hashes, paused);
+        for t in self.torrents.iter_mut().filter(|t| batch.done.contains(&t.t.info_hash)) {
+            t.t.paused_with_all = paused;
+        }
+        self.emit();
+        batch
     }
 
     /// One call after another on the made-up list, with the answer of a batch.
@@ -2588,6 +2676,9 @@ impl State {
         t.t.name = t.t.display_name.clone().unwrap_or_else(|| t.t.original_name.clone());
         t.t.category = edit.category;
         t.t.tags = edit.tags;
+        // Its limits may come from its new category.
+        let settings = self.settings.clone();
+        limits::resolve(&mut self.find(&edit.hash)?.t, &settings);
         self.emit();
         Ok(())
     }
@@ -2603,6 +2694,7 @@ impl State {
         if !paused {
             t.t.error = None;
         }
+        t.t.paused_with_all = false;
         if paused {
             // Issue #9: a check paused midway keeps where it stood; one that waited for its turn
             // had read nothing.
@@ -2621,9 +2713,6 @@ impl State {
             t.t.state = StateName::Queued;
             t.t.pause_reason = Some(PauseReason::Queue);
         } else {
-            if t.t.state == StateName::Done {
-                t.t.ratio_limit = None;
-            }
             t.t.state = StateName::Seeding;
             t.t.pause_reason = None;
             if t.up_base == 0.0 {
@@ -2664,8 +2753,12 @@ impl State {
     }
 
     fn set_files(&mut self, h: &str, files: Vec<u32>) -> anyhow::Result<()> {
-        let t = self.find(h)?;
         let only: HashSet<u32> = files.into_iter().collect();
+        if let Some(m) = self.prio.get_mut(h) {
+            m.retain(|i, p| *p != Priority::Skip || !only.contains(i));
+        }
+        let t = self.find(h)?;
+        t.choosing(&only);
         t.t.selected_bytes = t
             .files
             .iter()
@@ -2844,6 +2937,31 @@ impl State {
             dht: (s.dht || s.intake_dht).then(|| DhtStats {
                 nodes: if s.dht { 140 } else { 0 } + if s.intake_dht { 312 } else { 0 },
                 outstanding_requests: 4,
+                intake: s.intake_dht.then_some(DhtPart {
+                    nodes_v4: 248,
+                    nodes_v6: 64,
+                    buckets_v4: 21,
+                    buckets_v6: 9,
+                    searched: 7,
+                    lookups_running: 2,
+                    rounds: 184,
+                    manual_rounds: self.journal.searches,
+                    sent_bytes: 1_920_441,
+                    sent_packets: 21_870,
+                    received_bytes: 4_811_205,
+                    received_packets: 19_402,
+                }),
+                air: s.dht.then_some(DhtPart {
+                    nodes_v4: 140,
+                    buckets_v4: 17,
+                    searched: 3,
+                    rounds: 52,
+                    sent_bytes: 412_380,
+                    sent_packets: 4_960,
+                    received_bytes: 988_114,
+                    received_packets: 4_102,
+                    ..DhtPart::default()
+                }),
             }),
             wasted_bytes: (self.sess_down * 0.0021) as u64,
             requests_answered: 48_211,
@@ -2853,6 +2971,7 @@ impl State {
             io_started_jobs: 96_402,
             io_wait_us_total: 96_402 * 310,
             announces_in_flight: 2,
+            read_cache: demo_read_cache(&s.behaviour),
             all_time_up: (self.sess_up + 1873.4 * GB) as u64,
             all_time_down: (self.sess_down + 642.9 * GB) as u64,
         }
@@ -2983,6 +3102,51 @@ impl State {
                 tier: if index < n { 0 } else { 1 },
             })
             .collect())
+    }
+
+    /// The engine's prefix change over the made-up addresses of `trackers`: the hosts of the
+    /// torrent's own trackers follow, the added ones change in place.
+    fn replace_trackers(
+        &mut self,
+        hashes: &[String],
+        from: &str,
+        to: &str,
+    ) -> anyhow::Result<TrackerReplace> {
+        let whole = |u: &str| {
+            ["http://", "https://", "udp://"].iter().any(|p| u.to_lowercase().starts_with(p))
+                && !u.contains('…')
+        };
+        if !whole(from) || !whole(to) {
+            bail!("The old and the new address must start with http://, https:// or udp:// and a host");
+        }
+        let starts = |u: &str| {
+            u.get(..from.len()).is_some_and(|head| head.eq_ignore_ascii_case(from))
+        };
+        let mut report = TrackerReplace::default();
+        for h in hashes {
+            let urls = self.trackers(h)?;
+            let n_base = self.find(h)?.t.trackers.len();
+            let mut changed = 0;
+            for (i, row) in urls.iter().enumerate() {
+                if !starts(&row.url) {
+                    continue;
+                }
+                let new = format!("{to}{}", &row.url[from.len()..]);
+                if i < n_base {
+                    let host = bolttorrent_core::host_of(&new);
+                    self.find(h)?.t.trackers[i].host = host;
+                } else if let Some(extra) = self.extra_trackers.get_mut(h) {
+                    extra[i - n_base] = new;
+                }
+                changed += 1;
+            }
+            if changed > 0 {
+                report.torrents += 1;
+                report.trackers += changed;
+            }
+        }
+        self.emit();
+        Ok(report)
     }
 
     fn remove_tracker(&mut self, h: &str, id: u64) -> anyhow::Result<RemovedTracker> {
@@ -3343,7 +3507,7 @@ impl State {
                 0,
             );
         }
-        let today = chrono::Local::now().date_naive();
+        let today = crate::clock::local().date_naive();
         if !self.opts.scenario.empty() {
             // Three nights with upload, some weeks ago (the demo's days have no hours).
             for back in [44, 43, 12] {
@@ -3505,6 +3669,8 @@ pub struct DemoBackend {
     net: Arc<Mutex<NetExtrasView>>,
     /// Search plugins, their searches and the saved search tabs.
     plugins: Arc<Mutex<search_plugins::DemoPlugins>>,
+    /// A made-up qBittorrent on another computer (`views::remote`).
+    pub remote: Arc<remote::DemoRemote>,
     /// How many times the peers were asked for.
     #[cfg(test)]
     pub peers_asked: std::sync::atomic::AtomicUsize,
@@ -3572,7 +3738,7 @@ fn demo_net_status(s: &NetExtras, mut status: NetExtrasStatus) -> NetExtrasStatu
     if s.add_trackers_url_enabled && !s.add_trackers_url.is_empty() {
         status.url_trackers = 42;
         status.url_fetched_unix = Some(
-            SystemTime::now()
+            crate::clock::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
         );
@@ -3645,6 +3811,7 @@ impl DemoBackend {
             rx,
             net: Arc::new(Mutex::new(demo_net_extras())),
             plugins: Arc::new(Mutex::new(search_plugins::DemoPlugins::new())),
+            remote: Default::default(),
             #[cfg(test)]
             peers_asked: Default::default(),
         }
@@ -3781,6 +3948,12 @@ impl DemoBackend {
         self.state.lock().refuse = Some(why.to_owned());
     }
 
+    /// What was asked of the settings file so far.
+    #[cfg(test)]
+    pub fn settings_file(&self) -> Vec<String> {
+        self.state.lock().settings_file.clone()
+    }
+
     /// Answers after `ms`, like the mock's `await sleep(ms)` before its work.
     fn later<T: Send + 'static>(
         &self,
@@ -3788,6 +3961,10 @@ impl DemoBackend {
         f: impl FnOnce(&mut State) -> anyhow::Result<T> + Send + 'static,
     ) -> Call<T> {
         let state = self.state.clone();
+        #[cfg(test)]
+        if AT_ONCE.get() {
+            return Box::pin(async move { f(&mut state.lock()) });
+        }
         Box::pin(async move {
             Delay::new(Duration::from_millis(ms)).await;
             f(&mut state.lock())
@@ -3795,9 +3972,19 @@ impl DemoBackend {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The demo engine answers without its pauses (a test that goes through every view).
+    pub static AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Backend for DemoBackend {
     fn is_demo(&self) -> bool {
         true
+    }
+
+    fn remote(&self) -> Arc<dyn RemoteApi> {
+        self.remote.clone()
     }
 
     fn update_view(&self) -> UpdateView {
@@ -3935,6 +4122,10 @@ impl Backend for DemoBackend {
         self.now(|s| Ok(s.set_paused_many(&hashes, paused)))
     }
 
+    fn seed_past_limits(&self, hashes: Vec<String>) -> Call<Batch> {
+        self.now(|s| Ok(s.seed_past_limits(&hashes)))
+    }
+
     fn pause_all(&self, kind: Option<Kind>, paused: bool) -> Call<Batch> {
         self.now(|s| Ok(s.pause_all(kind, paused)))
     }
@@ -3955,11 +4146,21 @@ impl Backend for DemoBackend {
                 if t.t.check_waits() {
                     t.t.check_fraction = Some(0.0);
                     t.sync_check();
+                } else if t.t.in_check_line() {
+                    checks::start_rest(t);
                 }
             }
             s.emit();
             Ok(())
         })
+    }
+
+    fn completion_report(&self, hashes: Vec<String>) -> Call<Vec<super::CompleteReport>> {
+        self.now(|s| s.completion_report(&hashes))
+    }
+
+    fn mark_complete(&self, hashes: Vec<String>) -> Call<Batch> {
+        self.now(|s| Ok(s.mark_complete(hashes)))
     }
 
     fn remove_many(&self, hashes: Vec<String>, delete_files: bool) -> Call<Batch> {
@@ -4118,6 +4319,16 @@ impl Backend for DemoBackend {
         })))
     }
 
+    /// The real disk is looked at, not made up: tests and pictures put files into a folder.
+    fn already_there(
+        &self,
+        folder: String,
+        files: Vec<(u32, Vec<String>)>,
+        ending: String,
+    ) -> Call<Vec<(u32, u64)>> {
+        ready(Ok(super::already_there(&folder, files, &ending)))
+    }
+
     fn reveal(&self, _path: &str) -> Call<()> {
         ready(Ok(()))
     }
@@ -4155,6 +4366,14 @@ impl Backend for DemoBackend {
                 .collect();
             s.set_files(hash, keep)
         })
+    }
+
+    fn file_deletion(&self, hash: &str, indices: Vec<u32>) -> Call<FileDeletion> {
+        self.now(|s| s.file_deletion(hash, indices))
+    }
+
+    fn delete_files(&self, hash: &str, indices: Vec<u32>) -> Call<DeletedFiles> {
+        self.now(|s| s.delete_files(hash, indices))
     }
 
     fn trackers(&self, hash: &str) -> Call<Vec<TrackerRow>> {
@@ -4195,6 +4414,10 @@ impl Backend for DemoBackend {
         self.now(|s| s.restore_tracker(hash, tracker))
     }
 
+    fn replace_trackers(&self, hashes: Vec<String>, from: String, to: String) -> Call<TrackerReplace> {
+        self.now(move |s| s.replace_trackers(&hashes, from.trim(), to.trim()))
+    }
+
     fn reannounce(&self, hash: &str) -> Call<()> {
         self.now(|s| {
             let t = s.find(hash)?;
@@ -4210,6 +4433,26 @@ impl Backend for DemoBackend {
             s.emit();
             Ok(())
         })
+    }
+
+    fn search_dht(&self, hash: &str) -> Call<DhtSearch> {
+        self.now(|s| {
+            let r = s.search_dht(hash)?;
+            if r.line.is_some() {
+                let name = s.find(hash)?.t.name.clone();
+                s.add_log(LogLevel::Info, "dht", format!("{name}: searching the DHT now"));
+            }
+            Ok(r)
+        })
+    }
+
+    fn torrent_log(
+        &self,
+        hash: &str,
+        peer: Option<String>,
+        after: Option<u64>,
+    ) -> Call<Vec<JournalLine>> {
+        self.now(|s| s.torrent_log(hash, peer.as_deref(), after))
     }
 
     fn move_storage(&self, hash: &str, folder: String) -> Call<()> {
@@ -4326,6 +4569,10 @@ impl Backend for DemoBackend {
 
     fn set_forced(&self, hash: &str, forced: bool) -> Call<()> {
         self.now(|s| {
+            let match_all = s.settings.share.match_all;
+            if forced && limits::past(&s.find(hash)?.t, match_all) {
+                s.seed_past_limits(&[hash.to_owned()]);
+            }
             let t = s.find(hash)?;
             t.t.forced = forced;
             if forced && matches!(t.t.state, StateName::Queued | StateName::Paused) {
@@ -4463,6 +4710,11 @@ impl Backend for DemoBackend {
                 }
             }
             s.settings.categories = categories;
+            // Their limits may come from a category that changed.
+            let settings = s.settings.clone();
+            for t in &mut s.torrents {
+                limits::resolve(&mut t.t, &settings);
+            }
             s.emit();
             Ok(())
         })
@@ -4624,6 +4876,32 @@ impl Backend for DemoBackend {
                 ..QbImported::default()
             })
         })
+    }
+
+    fn backup_export(&self, to: PathBuf, parts: BackupParts, secrets: bool) -> Call<BackupMade> {
+        #[cfg(test)]
+        self.state.lock().settings_file.push(format!(
+            "export {parts:?} secrets={secrets} to {}",
+            to.file_name().unwrap_or_default().display()
+        ));
+        self.later(400, move |s| Ok(settings_file::made(s.torrents.len(), to, &parts, secrets)))
+    }
+
+    fn backup_look(&self, file: PathBuf, folders: Vec<(String, PathBuf)>) -> Call<BackupLook> {
+        #[cfg(test)]
+        self.state.lock().settings_file.push(format!("look {folders:?}"));
+        self.later(150, move |_| settings_file::look(file, &folders))
+    }
+
+    fn backup_import(&self, _: PathBuf, _: String, take: BackupTake) -> Call<BackupDone> {
+        #[cfg(test)]
+        self.state.lock().settings_file.push(format!(
+            "import {:?} secrets={} folders={}",
+            take.parts,
+            take.secrets,
+            take.folders.len()
+        ));
+        self.later(700, move |_| Ok(settings_file::done(&take)))
     }
 
     fn set_intake_adapter(&self, name: Option<String>) -> Call<()> {
@@ -5142,6 +5420,16 @@ impl Backend for DemoBackend {
                 .filter(|f| !f.is_empty());
             s.settings.incomplete_ext = incomplete_ext;
             s.settings.move_completed_files = move_completed_files;
+            s.emit();
+            Ok(())
+        })
+    }
+
+    fn set_incomplete_suffix(&self, suffix: String) -> Call<()> {
+        self.now(|s| {
+            let suffix = suffix.trim().to_owned();
+            bolttorrent_core::disk::validate_incomplete_suffix(&suffix)?;
+            s.settings.incomplete_suffix = suffix;
             s.emit();
             Ok(())
         })

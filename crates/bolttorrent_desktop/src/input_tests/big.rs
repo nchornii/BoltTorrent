@@ -71,6 +71,12 @@ fn numbers(cx: &mut TestAppContext) {
         let mut w = open_on(cx, Look::Tablo, b, Prefs::default(), StartOptions::default());
         add_dialog(&mut w, source);
         println!("add dialog {n}: {:.1} ms a frame", frame_ms(&mut w));
+        // Issue #40: a name taken puts the tree together anew.
+        w.click_at("g-ren-Archive");
+        let t = Instant::now();
+        w.type_text("renamed");
+        w.keys("enter");
+        println!("a rename among {n}: {:.0} ms", t.elapsed().as_secs_f64() * 1000.);
     }
     for n in [30, 3_000] {
         let b = demo();
@@ -177,8 +183,8 @@ fn files_of_the_add_dialog_are_drawn_where_they_are_seen(cx: &mut TestAppContext
     let source = b.big_preview(N);
     let mut w = open_on(cx, Look::Tablo, b, Prefs::default(), StartOptions::default());
     add_dialog(&mut w, source);
-    let first = w.cx.debug_bounds("g-file-0").expect("the first file");
-    // Over the first file: in this low window the list starts just above the buttons.
+    let first = w.cx.debug_bounds("g-dir-Archive").expect("the first line, a folder");
+    // Over the first line: in this low window the list starts just above the buttons.
     let at = (first.center().x.as_f32(), first.center().y.as_f32());
     let rows = drawn(&mut w, "g-file-", N);
     assert!(rows[0].0 == 0 && rows.len() < 60, "{} rows", rows.len());

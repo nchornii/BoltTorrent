@@ -18,13 +18,15 @@ pub mod door;
 pub mod wire;
 #[cfg(not(target_family = "wasm"))]
 pub mod hub;
+pub mod other;
 pub mod remote;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use futures::future::BoxFuture;
 
-pub use bolttorrent_core::{Batch, TorrentMeta};
+pub use bolttorrent_core::{Batch, CompleteFile, CompleteReport, TorrentMeta};
+pub use other::{RemoteApi, RemoteCall};
 pub use types::*;
 
 /// What every engine call returns.
@@ -63,6 +65,14 @@ pub enum BackendEvent {
     Update(Box<UpdateView>),
 }
 
+/// `Backend::already_there`: what is on the disk. Waits for the drive.
+pub fn already_there(folder: &str, files: Vec<(u32, Vec<String>)>, ending: &str) -> Vec<(u32, u64)> {
+    let files: Vec<(usize, Vec<String>)> =
+        files.into_iter().map(|(index, path)| (index as usize, path)).collect();
+    let there = bolttorrent_core::names::already_there(folder.as_ref(), &files, ending);
+    there.into_iter().map(|(index, size)| (index as u32, size)).collect()
+}
+
 /// api.ts method by method, in its order. Names are snake_case; two differ: `events()` of api.ts
 /// (the event journal) is `engine_events()` here, because `events()` is the news stream.
 pub trait Backend: Send + Sync + 'static {
@@ -95,15 +105,22 @@ pub trait Backend: Send + Sync + 'static {
     fn preview(&self, source: Source, air_folder: Option<String>, kind: Kind) -> Call<Preview>;
     /// Returns the info hash of the added torrent.
     fn add(&self, req: AddRequest) -> Call<String>;
-    /// Pauses or resumes one torrent, or several at once (`Engine::set_paused_many`: several
-    /// leave the finished ones at their limits alone when a paused one is among them).
+    /// Pauses or resumes one torrent, or several at once. Those past their share limits are not
+    /// resumed but told (`Batch::past_limit`, `Engine::resume`): the window asks about them.
     fn set_paused(&self, hashes: Vec<String>, paused: bool) -> Call<Batch>;
+    /// The answer to that question: they seed on without any share limit.
+    fn seed_past_limits(&self, hashes: Vec<String>) -> Call<Batch>;
     /// "Pause all" and "Resume all" of one network, or of both.
     fn pause_all(&self, kind: Option<Kind>, paused: bool) -> Call<Batch>;
     fn recheck(&self, hash: &str) -> Call<()>;
     fn recheck_many(&self, hashes: Vec<String>) -> Call<Batch>;
     /// "Check first": downloads waiting for their check get the next free ones.
     fn check_first(&self, hashes: Vec<String>) -> Call<()>;
+    /// Issue #29: what "Mark as complete" would claim for these downloads, from the names and
+    /// sizes of their files only.
+    fn completion_report(&self, hashes: Vec<String>) -> Call<Vec<CompleteReport>>;
+    /// Issue #29: takes them as complete without a check, once the user has confirmed it.
+    fn mark_complete(&self, hashes: Vec<String>) -> Call<Batch>;
     fn remove_many(&self, hashes: Vec<String>, delete_files: bool) -> Call<Batch>;
     fn set_files(&self, hash: &str, files: Vec<u32>) -> Call<()>;
     fn move_in_queue(&self, hash: &str, pos: u32) -> Call<()>;
@@ -149,6 +166,14 @@ pub trait Backend: Send + Sync + 'static {
         self.set_app_settings(next)
     }
     fn free_space(&self, path: &str) -> Call<Option<u64>>;
+    /// Which of `files` (index, path) lie in `folder` already, by these names or by the ones of
+    /// unfinished files, with their size there (`bolttorrent_core::names::already_there`).
+    fn already_there(
+        &self,
+        folder: String,
+        files: Vec<(u32, Vec<String>)>,
+        ending: String,
+    ) -> Call<Vec<(u32, u64)>>;
     /// Opens the folder (or selects the file) in Explorer.
     fn reveal(&self, path: &str) -> Call<()>;
     fn cancel_after_done(&self) -> Call<()>;
@@ -163,12 +188,30 @@ pub trait Backend: Send + Sync + 'static {
         peer_limit: Option<u32>,
     ) -> Call<()>;
     fn set_file_priority(&self, hash: &str, indices: Vec<u32>, priority: Priority) -> Call<()>;
+    /// "Delete from disk…" of these files of a download as it would be done now (issue #34):
+    /// what the question before it says. Nothing is changed.
+    fn file_deletion(&self, hash: &str, indices: Vec<u32>) -> Call<FileDeletion>;
+    /// Deletes the files from the disk and unticks them; the torrent keeps the rest.
+    fn delete_files(&self, hash: &str, indices: Vec<u32>) -> Call<DeletedFiles>;
     fn trackers(&self, hash: &str) -> Call<Vec<TrackerRow>>;
     fn add_trackers(&self, hash: &str, urls: Vec<String>) -> Call<()>;
     /// By its address (`TrackerRow::id`); gives back what `restore_tracker` puts in its place.
     fn remove_tracker(&self, hash: &str, id: u64) -> Call<RemovedTracker>;
     fn restore_tracker(&self, hash: &str, tracker: RemovedTracker) -> Call<()>;
+    /// `from` at the start of the tracker addresses of `hashes` becomes `to`; the rest of each
+    /// address (its path, its key) stays. One save for all of them (issue #28).
+    fn replace_trackers(&self, hashes: Vec<String>, from: String, to: String) -> Call<TrackerReplace>;
     fn reannounce(&self, hash: &str) -> Call<()>;
+    /// "Search DHT now": a round of DHT lookups for this public torrent, out of turn.
+    fn search_dht(&self, hash: &str) -> Call<DhtSearch>;
+    /// The journal of this torrent, or of one `peer` of it (`JournalLine::peer`; an address
+    /// without a port is all its connections): the entries after `after`, oldest first.
+    fn torrent_log(
+        &self,
+        hash: &str,
+        peer: Option<String>,
+        after: Option<u64>,
+    ) -> Call<Vec<JournalLine>>;
     /// Intake only: moves the files and carries on from the new folder.
     fn move_storage(&self, hash: &str, folder: String) -> Call<()>;
     /// "Use existing folder…": which of its files are in `folder` by their paths and sizes.
@@ -216,6 +259,13 @@ pub trait Backend: Send + Sync + 'static {
     fn qb_progress(&self) -> Option<(usize, usize)>;
     /// Adds qBittorrent's torrents to Intake where their files are; `stopped`: all stopped.
     fn qb_import(&self, stopped: bool) -> Call<QbImported>;
+    /// Writes a copy of the settings to a file; `secrets`: with the passwords, as plain text.
+    fn backup_export(&self, to: PathBuf, parts: BackupParts, secrets: bool) -> Call<BackupMade>;
+    /// What such a file holds and what bringing it in would change; `folders`: the ones here in the
+    /// place of the file's.
+    fn backup_look(&self, file: PathBuf, folders: Vec<(String, PathBuf)>) -> Call<BackupLook>;
+    /// Brings it in, if it is still the file that was looked at.
+    fn backup_import(&self, file: PathBuf, fingerprint: String, take: BackupTake) -> Call<BackupDone>;
 
     // ---- automation --------------------------------------------------------------------------
     fn rss_feeds(&self) -> Call<Vec<RssFeed>>;
@@ -274,6 +324,8 @@ pub trait Backend: Send + Sync + 'static {
         incomplete_ext: bool,
         move_completed_files: bool,
     ) -> Call<()>;
+    /// The ending of unfinished files (`.!qB` by default); the ones there are now are renamed.
+    fn set_incomplete_suffix(&self, suffix: String) -> Call<()>;
     // ---- share limits, queue extras, rate-limit rules ----------------------------------------
     /// The share limit action, inactive seeding time, match all, the overall queue cap and the
     /// slow-torrent exemption.
@@ -370,6 +422,9 @@ pub trait Backend: Send + Sync + 'static {
     fn busy(&self) -> bool {
         false
     }
+    /// A qBittorrent on another computer (issue #16, `views::remote`): a list of its own, which
+    /// never mixes with this computer's.
+    fn remote(&self) -> Arc<dyn RemoteApi>;
 }
 
 /// A ready answer, for implementations that know it at once.

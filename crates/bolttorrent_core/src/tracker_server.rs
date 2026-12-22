@@ -302,7 +302,7 @@ fn unescape(v: &[u8]) -> Vec<u8> {
 }
 
 /// The query's pairs, keys as text, values as raw bytes.
-fn query_pairs(query: &[u8]) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn query_pairs(query: &[u8]) -> Vec<(String, Vec<u8>)> {
     query
         .split(|&c| c == b'&')
         .filter(|p| !p.is_empty())

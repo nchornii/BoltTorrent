@@ -73,6 +73,25 @@ impl TorrentStorage for Probe {
     fn data_flusher(&self) -> Option<crate::storage::DataFlusher> {
         Some(std::sync::Arc::new(|| Ok(())))
     }
+
+    fn length_on_disk(&self, _file_id: usize) -> anyhow::Result<Option<u64>> {
+        Ok(Some(7))
+    }
+
+    fn gone_from_disk(&self, _file_id: usize) -> Option<std::ops::Range<u64>> {
+        Some(3..5)
+    }
+
+    fn files_changed(&self) -> u64 {
+        41
+    }
+
+    fn file_stamp(&self, _file_id: usize) -> Option<crate::storage::FileStamp> {
+        Some(crate::storage::FileStamp {
+            len: 7,
+            modified: None,
+        })
+    }
 }
 
 // Everything a wrapper has to pass through to the storage it wraps and can't decide on
@@ -89,5 +108,28 @@ pub(crate) fn assert_forwards_defaults<S: TorrentStorage>(storage: &S, probe: &P
         storage.data_flusher().is_some(),
         "data_flusher() didn't reach the storage: the list of checked pieces would be saved \
          before their data"
+    );
+    assert_eq!(
+        storage.length_on_disk(0).ok(),
+        Some(Some(7)),
+        "length_on_disk() didn't reach the storage: every check would read files it could \
+         have known were not there"
+    );
+    assert_eq!(
+        storage.gone_from_disk(0),
+        Some(3..5),
+        "gone_from_disk() didn't reach the storage: pieces of deleted files would pass for \
+         downloaded (issue #34)"
+    );
+    assert_eq!(
+        storage.files_changed(),
+        41,
+        "files_changed() didn't reach the storage: a moved file would be uploaded without a \
+         new hash (issue #21)"
+    );
+    assert!(
+        storage.file_stamp(0).is_some_and(|s| s.len == 7),
+        "file_stamp() didn't reach the storage: a file another program changed would be served \
+         from memory (issue #37)"
     );
 }

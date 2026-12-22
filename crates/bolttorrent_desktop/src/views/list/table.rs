@@ -32,14 +32,18 @@ use crate::{
     format::{NB, bytes, duration, percent, ratio, speed_parts, when},
     i18n::{L, Lang, lang},
     layout::{self, Column, GroupBy, ListTable},
-    present::{after_colon, check_paused, copies, engine_text, share_unknown, state_word},
+    present::{after_colon, check_paused, copies, engine_text, rest_words, share_unknown, state_word},
+    stops::{self, Stop},
     theme::{self, KeyStop as _, Palette, glyph},
     views::{
         classic::{
             cat_color,
             groups::{Group, Line},
             site,
-            table::{cell_text_of, cell_tip, day_chart, day_sent, head_height, row_height},
+            table::{
+                TRACKER_DOT, cell_text_of, cell_tip, day_chart, day_sent, head_height, row_height,
+                tracker_cell,
+            },
         },
         drag,
         health_mark::sign,
@@ -253,7 +257,9 @@ fn words(t: &Torrent, queue: Option<u32>) -> Option<(String, Ink)> {
             Ink::Red,
         )),
         StateName::Downloading => match t.eta_secs.filter(|_| t.down_bps > 0) {
+            // Issue #32: with files on the disk not checked yet, its hint says so (`cell_hint`).
             Some(s) => Some((time_left(&crate::format::eta(s)), Ink::Time)),
+            None if t.rest.is_some() => quiet(&rest_words(t).unwrap_or_default()),
             None if t.peers_connected == 0 => quiet(no_peers()),
             None if t.down_bps == 0 => quiet(no_data()),
             None => None,
@@ -270,7 +276,6 @@ fn words(t: &Torrent, queue: Option<u32>) -> Option<(String, Ink)> {
         },
         StateName::Seeding if t.forced => quiet(L("forced", "вне очереди")),
         StateName::Seeding => None,
-        StateName::Paused if check_paused(t) => quiet(L("check paused", "проверка на паузе")),
         _ => quiet(state_word(t)),
     }
 }
@@ -321,8 +326,9 @@ impl Has {
         let year = u64::from(crate::format::local(f.now).ordinal()) * 86_400;
         let year = f.now.saturating_sub(year);
         let longer = |a: &str, b: &str| b.len() > a.len();
-        // The words of a state are the same for all in it, but for the place in the queue.
-        let mut seen: HashSet<(u8, bool)> = HashSet::new();
+        // The words of a state are the same for all in it, but for the place in the queue and what
+        // stopped one that stands.
+        let mut seen: HashSet<(u8, bool, Option<Stop>, bool)> = HashSet::new();
         let mut last = None;
         for &t in &f.all {
             let part = t.kind == Kind::Intake && !t.finished;
@@ -340,7 +346,8 @@ impl Has {
                 }
                 StateName::Downloading => h.loads = true,
                 s => {
-                    if seen.insert((s as u8, t.forced || t.peers_connected == 0))
+                    let quiet = t.forced || t.peers_connected == 0;
+                    if seen.insert((s as u8, quiet, Stop::of(t), check_paused(t)))
                         && let Some((w, _)) = words(t, None)
                     {
                         h.words.push(w);
@@ -524,6 +531,14 @@ impl ListView {
             Column::Limits => grown(120.),
             Column::Category => (tw(&has.category) + 15.).min(grown(WORDS_MOST)),
             Column::Tracker => tw(&site(&has.host)).min(grown(WORDS_MOST)),
+            Column::TrackerStatus => {
+                use crate::present::{TrackerState as S, tracker_state_word};
+                let widest = [S::Working, S::Updating, S::NotWorking, S::NotContacted, S::Disabled]
+                    .map(|s| tw(&format!("{} 00/00", tracker_state_word(s))))
+                    .into_iter()
+                    .fold(0., f32::max);
+                (widest + TRACKER_DOT + 7.).min(grown(WORDS_MOST))
+            }
             Column::Tags => (has.tags as f32 * tw("0")).min(grown(WORDS_MOST)),
             Column::Folder => tw(&has.folder).min(grown(220.)),
             Column::Name | Column::Num => 0.,
@@ -951,6 +966,7 @@ impl ListView {
             }
             Column::Tags if t.tags.is_empty() => None,
             Column::Tags => text(t.tags.join(", "), p.text_2),
+            Column::TrackerStatus => Some(tracker_cell(t, p).into_any_element()),
             c => {
                 if let Some(v) = amount(c, t) {
                     // The speeds are what one looks at; the sizes stand behind them.
@@ -1420,6 +1436,14 @@ fn cell_box(c: Column, w: f32) -> Div {
 /// What a cell says in full under the pointer.
 fn cell_hint(c: Column, t: &Torrent, now: u64) -> Option<String> {
     match c {
+        Column::Status if t.state != StateName::Error => {
+            // What of its files is not checked yet stands in its line (issue #32).
+            let line = rest_words(t).map(|_| crate::present::line(t, None));
+            match (line, stops::hint(t)) {
+                (Some(line), Some(why)) => Some(format!("{line}\n{why}")),
+                (line, why) => line.or(why),
+            }
+        }
         Column::Status => {
             let e = t.error.as_deref().filter(|_| t.state == StateName::Error)?;
             Some(engine_text(e))
@@ -1472,6 +1496,11 @@ mod tests {
         assert_eq!(words(&t, None), Some((format!("1{NB}min left"), Ink::Time)));
         (t.down_bps, t.peers_connected) = (0, 0);
         assert_eq!(words(&t, None).unwrap().0, "waiting for peers");
+        assert_eq!(cell_hint(Column::Status, &t, 0), None);
+        t.rest = Some(crate::api::RestRow { bytes: 5 << 20, fraction: None });
+        assert_eq!(words(&t, None).unwrap().0, format!("5.0{NB}MB waiting for check"));
+        let hint = cell_hint(Column::Status, &t, 0).unwrap();
+        assert!(hint.contains("waiting for check · no peers yet"), "{hint}");
         assert_eq!(words(&of(StateName::Paused), None).unwrap().0, "paused");
         assert_eq!(words(&of(StateName::Queued), Some(2)).unwrap().0, "queued #2");
         let mut e = of(StateName::Error);

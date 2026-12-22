@@ -385,6 +385,14 @@ pub struct ToastAction {
     pub run: ToastRun,
 }
 
+/// The dialog of the settings file (`dialogs::settings_file`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsFile {
+    Export,
+    /// The file chosen.
+    Import(PathBuf),
+}
+
 #[derive(Clone)]
 pub struct Toast {
     pub id: u64,
@@ -464,6 +472,10 @@ pub struct StartOptions {
     pub src: Option<String>,
     /// `folder-name=<text>`: the add dialog's «Имя папки» has this typed in (for pictures).
     pub folder_name: Option<String>,
+    /// `--folder`: the folder the add dialog starts with, for pictures.
+    pub folder: Option<String>,
+    /// `--rename`: names given in the add dialog's tree (`gate::names`), for pictures.
+    pub rename: Option<String>,
     /// Pick this many rows.
     pub bulk: usize,
     /// Toasts to show at start, for pictures: countdown | error | info | achievement | all.
@@ -543,6 +555,11 @@ pub struct AppModel {
     /// `--folder-name`: what the add dialog's «Имя папки» says once its torrent is known, taken
     /// by it once.
     pub gate_folder_name: Option<String>,
+    /// `--folder`: the folder the add dialog starts with, taken by it once.
+    pub gate_folder: Option<String>,
+    /// `--rename`: the names given in the add dialog's tree once its files are known, taken by it
+    /// once.
+    pub gate_names: Option<String>,
     /// `--settings-show`: what Settings shows when it first opens, taken by it once.
     pub settings_start: Option<String>,
 
@@ -585,6 +602,10 @@ pub struct AppModel {
     pub logs_open: bool,
     pub rss_open: bool,
     pub search_open: bool,
+    /// «Remote qBittorrent» (`views::remote`, issue #16).
+    pub remote_open: bool,
+    /// A remote server is saved: Tablo's bar shows the way to it.
+    pub remote_saved: bool,
     /// The search window's query.
     pub search_query: String,
     pub create_open: bool,
@@ -617,6 +638,14 @@ pub struct AppModel {
     pub links: Option<String>,
     /// "Category, tags, limits" of these torrents.
     pub editing: Option<Vec<String>>,
+    /// «Заменить адрес трекера» for these torrents (issue #28).
+    pub replacing_trackers: Option<Vec<String>>,
+    /// The settings go into a file, or come from one (issue #37).
+    pub settings_file: Option<SettingsFile>,
+    /// Which opening of it this is: the same file chosen again is read again.
+    pub settings_file_turn: u64,
+    /// Grows when settings came from a file: the settings page reads everything again.
+    pub imported: u64,
     /// The log window opens on the engine's event journal (taken by it once).
     pub logs_events: bool,
     /// An event picked over the Air or Intake chart (`show_event`): this torrent's journal
@@ -706,6 +735,7 @@ impl AppModel {
         start: StartOptions,
         cx: &mut Context<Self>,
     ) -> Self {
+        let remote_saved = !backend.remote().servers().0.is_empty();
         let mut m = AppModel {
             backend,
             snap: None,
@@ -731,6 +761,8 @@ impl AppModel {
             rss_start: None,
             stats_hover: None,
             gate_folder_name: None,
+            gate_folder: None,
+            gate_names: None,
             settings_start: None,
             mode: start.mode.or(prefs.last.tab).unwrap_or(Kind::Intake),
             stats_open: false,
@@ -760,6 +792,8 @@ impl AppModel {
             logs_open: false,
             rss_open: false,
             search_open: false,
+            remote_open: false,
+            remote_saved,
             search_query: String::new(),
             create_open: false,
             create_path: None,
@@ -775,6 +809,10 @@ impl AppModel {
             health_open: false,
             links: None,
             editing: None,
+            replacing_trackers: None,
+            settings_file: None,
+            settings_file_turn: 0,
+            imported: 0,
             logs_events: false,
             journal_focus: None,
             events_focus: None,
@@ -1293,10 +1331,14 @@ impl AppModel {
         if self.add_peers_for.as_ref().is_some_and(|h| !here(h)) {
             self.add_peers_for = None;
         }
-        if !self.picked.is_empty() || self.removing.is_some() || self.editing.is_some() {
+        if !self.picked.is_empty()
+            || self.removing.is_some()
+            || self.editing.is_some()
+            || self.replacing_trackers.is_some()
+        {
             let live: HashSet<_> = s.torrents.iter().map(|t| &t.info_hash).collect();
             self.picked.retain(|h| live.contains(h));
-            for dialog in [&mut self.removing, &mut self.editing] {
+            for dialog in [&mut self.removing, &mut self.editing, &mut self.replacing_trackers] {
                 if let Some(hashes) = dialog {
                     hashes.retain(|h| live.contains(h));
                     if hashes.is_empty() {
@@ -2228,6 +2270,12 @@ impl AppModel {
         cx.notify();
     }
 
+    /// The screen of a qBittorrent on another computer (`views::remote`).
+    pub fn open_remote(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.remote_open = open && !cfg!(target_family = "wasm");
+        cx.notify();
+    }
+
     /// The search plugins dialog, over the search window or on its own.
     pub fn open_plugins(&mut self, open: bool, cx: &mut Context<Self>) {
         self.plugins_open = open;
@@ -2308,6 +2356,19 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Opens «Заменить адрес трекера» for these torrents, or closes it with `None`.
+    pub fn ask_replace_trackers(&mut self, hashes: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.replacing_trackers = hashes.filter(|h| !h.is_empty());
+        cx.notify();
+    }
+
+    /// Opens "Export settings" or the import of a file over what is open, or closes it (None).
+    pub fn open_settings_file(&mut self, what: Option<SettingsFile>, cx: &mut Context<Self>) {
+        self.settings_file_turn += u64::from(what.is_some());
+        self.settings_file = what;
+        cx.notify();
+    }
+
     /// The log window on its Events page.
     pub fn open_events(&mut self, cx: &mut Context<Self>) {
         self.logs_events = true;
@@ -2370,6 +2431,15 @@ impl AppModel {
 
     /// Whether a dialog is open: the global shortcuts wait while one is.
     pub fn modal_open(&self) -> bool {
+        self.remote_open || self.dialog_open()
+    }
+
+    /// The page of a remote server has the window, with no dialog over it.
+    pub fn remote_on_top(&self) -> bool {
+        self.remote_open && !self.dialog_open()
+    }
+
+    fn dialog_open(&self) -> bool {
         self.palette_open
             || self.picking_look
             || self.gate.is_some()
@@ -2380,6 +2450,8 @@ impl AppModel {
             || self.search_open
             || self.create_open
             || self.add_peers_for.is_some()
+            || self.replacing_trackers.is_some()
+            || self.settings_file.is_some()
             || self.session_stats_open
             || self.health_open
             || self.links.is_some()
@@ -2400,8 +2472,11 @@ impl AppModel {
         self.logs_open = false;
         self.rss_open = false;
         self.search_open = false;
+        self.remote_open = false;
         self.create_open = false;
         self.add_peers_for = None;
+        self.replacing_trackers = None;
+        self.settings_file = None;
         self.session_stats_open = false;
         self.health_open = false;
         self.links = None;
@@ -2421,14 +2496,17 @@ impl AppModel {
             || std::mem::take(&mut self.palette_open)
             || self.removing.take().is_some()
             || self.add_peers_for.take().is_some()
+            || self.replacing_trackers.take().is_some()
             || std::mem::take(&mut self.session_stats_open)
             || self.editing.take().is_some()
             || self.links.take().is_some()
             || std::mem::take(&mut self.plugins_open)
             || std::mem::take(&mut self.search_open)
+            || std::mem::take(&mut self.remote_open)
             || std::mem::take(&mut self.rss_open)
             || std::mem::take(&mut self.logs_open)
             || std::mem::take(&mut self.create_open)
+            || self.settings_file.take().is_some()
             || std::mem::take(&mut self.settings_open)
             || std::mem::take(&mut self.achievements_open)
             || std::mem::take(&mut self.health_open)
@@ -2551,6 +2629,14 @@ impl AppModel {
             ));
         }
         cx.notify();
+    }
+
+    /// A change of the layout still waiting for its save is saved now: window.json is about to be
+    /// copied.
+    pub fn save_layout_now(&mut self, cx: &mut Context<Self>) {
+        if self.layout_save.take().is_some() {
+            self.save_prefs(cx);
+        }
     }
 
     /// `set_layout` with a change made to a copy of the current one.
@@ -2883,10 +2969,66 @@ impl AppModel {
         .detach();
     }
 
+    /// The settings of a file were brought in: the window's own part of them is read from
+    /// window.json again. What is of this window alone (its place, the open torrent, the lock, what
+    /// was cleared or hidden) stays.
+    pub fn settings_imported(&mut self, cx: &mut Context<Self>) {
+        let came = (!self.is_demo()).then(|| Prefs::read(self.prefs_path.as_deref()));
+        self.settings_came(came, cx);
+    }
+
+    /// The same with window.json read already (a browser asks the server for it); None: the demo.
+    pub fn settings_came(&mut self, came: Option<anyhow::Result<Prefs>>, cx: &mut Context<Self>) {
+        self.imported += 1;
+        if let Some(came) = came {
+            // A change of the layout still waiting for its save is older than what came.
+            self.layout_save = None;
+            match came {
+                Ok(came) => self.take_prefs(came, cx),
+                Err(e) => eprintln!("Could not read the window's settings again: {e:#}"),
+            }
+        }
+        // The button of «Remote qBittorrent», when its first server came.
+        self.remote_saved = !self.backend.remote().servers().0.is_empty();
+        self.refresh_app_settings(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn take_prefs(&mut self, came: Prefs, cx: &mut Context<Self>) {
+        let was = self.merged();
+        let now = std::mem::take(&mut self.prefs);
+        let mut layout = came.layout;
+        // Which panels stand in windows of their own, and where.
+        layout.windows = now.layout.windows;
+        let (lang, look) = (came.lang, came.look.or(now.look));
+        self.prefs = Prefs {
+            layout,
+            look,
+            mini: now.mini,
+            main: now.main,
+            air_worked: now.air_worked,
+            last: now.last,
+            last_download: now.last_download.filter(|_| came.remember_download_folder != Some(false)),
+            locked: now.locked,
+            hidden_fixes: now.hidden_fixes,
+            journal_cleared: now.journal_cleared,
+            ..came
+        };
+        self.view = self.prefs.layout.tablo.view;
+        self.pane_tab = self.prefs.layout.classic.pane_tab;
+        self.settle_mode();
+        self.relist(was);
+        self.load_trends(cx);
+        self.set_lang(lang, cx);
+        if let Some(look) = look {
+            self.set_look(look, cx);
+        }
+    }
+
     /// Counts what each unfinished download received since the last snapshot (`Received`);
     /// one that finished or left is forgotten.
     pub(crate) fn note_received(&mut self, s: &Snapshot) {
-        let now = web_time::SystemTime::now()
+        let now = crate::clock::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let fetching = |t: &&Torrent| t.kind == Kind::Intake && !t.finished;
@@ -3538,7 +3680,7 @@ impl AppModel {
     // ---- the demo address -------------------------------------------------------------------
 
     /// What `--mode/--open/--pick/...` asked for, once the first snapshot is here.
-    fn apply_start(&mut self, o: StartOptions, cx: &mut Context<Self>) {
+    pub fn apply_start(&mut self, o: StartOptions, cx: &mut Context<Self>) {
         if let Some(m) = o.mode {
             self.mode = m;
             self.settle_mode();
@@ -3578,6 +3720,8 @@ impl AppModel {
             Some("details") if pick.is_some() => self.open_details(pick.clone(), tab, cx),
             Some("gate") => {
                 self.gate_folder_name = o.folder_name.clone();
+                self.gate_folder = o.folder.clone();
+                self.gate_names = o.rename.clone();
                 self.gate = Some(Gate {
                     kind: self.mode,
                     source: (!o.src_none).then(|| {
@@ -3601,9 +3745,18 @@ impl AppModel {
                 self.search_query = o.q.clone().unwrap_or_default();
             }
             Some("create") => self.create_open = true,
+            Some("remote") => self.remote_open = true,
             Some("plugins") => self.plugins_open = true,
             Some("fixes") => self.open_fixes(true, cx),
             Some("addpeers") => self.add_peers_for = pick.clone(),
+            Some("replacetrackers") => self.replacing_trackers = pick.clone().map(|h| vec![h]),
+            Some("exportsettings") => self.settings_file = Some(SettingsFile::Export),
+            Some("importsettings") => {
+                let file = o.src.clone().unwrap_or_else(|| {
+                    "C:\\Users\\you\\Documents\\BoltTorrent-settings-2026-12-18.json".into()
+                });
+                self.settings_file = Some(SettingsFile::Import(file.into()));
+            }
             Some("sessionstats") => self.session_stats_open = true,
             Some("health") => self.health_open = true,
             Some("remove") => self.removing = pick.clone().map(|h| vec![h]),
@@ -3755,7 +3908,7 @@ pub fn engine_options_of(s: &EngineSettings) -> EngineOptions {
 
 /// Now, in unix seconds.
 pub fn unix_now() -> u64 {
-    web_time::SystemTime::now()
+    crate::clock::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }

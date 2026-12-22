@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// The keywords of Advanced & Logs, for the settings search.
-pub const ADVANCED_KEYWORDS: &str = "advanced log debug trace level file backup rotate delete old timeout connect read write dht bootstrap nodes router refresh interval update shutdown quit exit wait same ip outgoing check checking hash verify at once дополнительно журнал отладка файл копия тайм-аут таймаут соединение чтение запись dht узлы обновление интервал выход ожидание проверка проверять хеш одновременно";
+pub const ADVANCED_KEYWORDS: &str = "advanced log debug trace level file backup rotate delete old timeout connect read write dht bootstrap nodes router refresh interval update shutdown quit exit wait same ip outgoing check checking hash verify at once trust saved upload first seed start read cache ahead memory ram hdd дополнительно журнал отладка файл копия тайм-аут таймаут соединение чтение запись dht узлы обновление интервал выход ожидание проверка проверять хеш одновременно доверять сохранённые раздавать сразу отдача кэш чтение наперёд память жёсткий диск";
 
 impl SettingsView {
     pub(super) fn advanced(
@@ -174,13 +174,17 @@ impl SettingsView {
             window,
             cx,
         );
+        let on_upload = self.verify_on_upload_row(s, de.verify_on_upload, p, window, cx);
         let checks = ui::Group::new(L("Checking files", "Проверка файлов"))
             .icon("scan-search")
             .about(L(
                 "How many torrents read their files at once to check them",
                 "Сколько торрентов одновременно читают свои файлы при проверке",
             ))
-            .row(at_once);
+            .row(at_once)
+            .row(on_upload);
+
+        let cache = self.read_cache_group(app, s, p, window, cx);
 
         // By how often people need them: the log first, the timeouts and DHT last.
         div()
@@ -190,8 +194,47 @@ impl SettingsView {
             .child(file.build(p))
             .child(quitting.build(p))
             .child(checks.build(p))
+            .child(cache.build(p))
             .child(peers.build(p))
             .child(dht.build(p))
+    }
+
+    /// Issue #21: downloads with saved check data seed at once, each piece checked before it is
+    /// first sent (the engine's `Behaviour::verify_on_upload`).
+    fn verify_on_upload_row(
+        &mut self,
+        s: &EngineSettings,
+        default: bool,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ui::Row {
+        let on = s.behaviour.verify_on_upload;
+        ui::switch_row(
+            "set-verify-upload",
+            on,
+            L(
+                "Seed at once, check each piece on its first upload",
+                "Раздавать сразу, проверяя кусок при первой отдаче",
+            ),
+            p,
+            window,
+            cx,
+        )
+        .hint(L(
+            "Downloads with saved check data start seeding without reading their files. Each piece is checked before it is first sent; a damaged one is never sent, and its torrent is checked again in full. Applies from the next start.",
+            "Загрузки с\u{a0}сохранёнными данными проверки начинают раздачу, не\u{a0}читая файлы. Каждый кусок проверяется перед первой отдачей; повреждённый не\u{a0}отправляется, а\u{a0}раздача проверяется заново целиком. Действует со\u{a0}следующего запуска.",
+        ))
+        .keywords("trust saved fastresume verify upload first seed start доверять сохранённые раздавать сразу отдача")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.edit_engine_behaviour(cx, |b| b.verify_on_upload = !b.verify_on_upload)
+        }))
+        .changed(
+            on != default,
+            cx.listener(move |this, _, _, cx| {
+                this.edit_engine_behaviour(cx, move |b| b.verify_on_upload = default)
+            }),
+        )
     }
 
     /// «Первые узлы DHT»: `host:port`, separated by commas, the whole width; saved when the box

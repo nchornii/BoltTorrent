@@ -32,6 +32,12 @@ pub fn text_width(window: &Window, text: &str, size: Pixels, weight: FontWeight)
     f32::from(line.width)
 }
 
+/// [`text_width`] of a text with tabular figures: each of them is as wide as a nought.
+pub fn figures_width(window: &Window, text: &str, size: Pixels, weight: FontWeight) -> f32 {
+    let text = text.replace(|c: char| c.is_ascii_digit(), "0");
+    text_width(window, &text, size, weight)
+}
+
 /// The icon of a torrent's state (the rows, the drawer's header).
 pub fn state_svg(state: StateName) -> &'static str {
     match state {

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -184,6 +185,8 @@ pub(crate) struct Telemetry {
     spells: HashMap<String, UploadSpell>,
     /// The incoming counter of Air's session at the last look, and when that was.
     air_seen: Option<(u64, u64)>,
+    /// Issue #37: every event goes into the journal of torrents too.
+    pub told: Option<Arc<librqbit::Journal>>,
 }
 
 impl Telemetry {
@@ -220,6 +223,7 @@ impl Telemetry {
             pending: HashMap::new(),
             spells: HashMap::new(),
             air_seen: None,
+            told: None,
         };
         out.resume(unix_now());
         Ok(out)
@@ -316,6 +320,9 @@ impl Telemetry {
             text: sanitize(text),
             hidden: false,
         };
+        if let Some(journal) = &self.told {
+            crate::engine::tell_event(journal, &event, false);
+        }
         self.events.push_front((self.events_rev, event));
         if self.events.len() > EVENT_CAP {
             self.drop_one_event();
@@ -1085,6 +1092,7 @@ mod tests {
             inactive_mins: Some(60),
             action: crate::share::ShareAction::RemoveWithFiles,
             match_all: false,
+            from: Default::default(),
         };
         assert_eq!(crate::share::reached(&seed, 1, &limits), None);
         obs.count_seeding(&mut seed, true, at(36_015));

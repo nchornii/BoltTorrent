@@ -19,7 +19,7 @@ use anyhow::{Context, bail};
 use crate::{
     storage::{
         BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage,
-        filesystem::FilesystemStorageFactory,
+        filesystem::FilesystemStorageFactory, kept::KeptEnds,
     },
     torrent_state::{ManagedTorrentShared, TorrentMetadata},
 };
@@ -56,6 +56,8 @@ impl StorageFactory for ReadOnlyStorageFactory {
 struct Entry {
     path: PathBuf,
     file: Option<File>,
+    /// Issue #34: `path` has only these ends of the file, which is this long.
+    kept: Option<(KeptEnds, u64)>,
 }
 
 pub struct ReadOnlyStorage {
@@ -75,6 +77,7 @@ impl ReadOnlyStorage {
                 Arc::new(Entry {
                     path: path.unwrap_or_default(),
                     file,
+                    kept: None,
                 })
             })
             .collect();
@@ -82,6 +85,15 @@ impl ReadOnlyStorage {
             output_folder: PathBuf::new(),
             files,
         }
+    }
+
+    /// BoltTorrent (issue #34): the path given for file `index` has only the ends kept of it
+    /// after it was deleted; the whole file is `length` bytes long.
+    pub fn kept(mut self, index: usize, ends: KeptEnds, length: u64) -> Self {
+        if let Some(entry) = self.files.get_mut(index).and_then(Arc::get_mut) {
+            entry.kept = Some((ends, length));
+        }
+        self
     }
 }
 
@@ -123,7 +135,11 @@ impl TorrentStorage for ReadOnlyStorage {
                 } else {
                     File::open(&path).ok()
                 };
-                Arc::new(Entry { path, file })
+                Arc::new(Entry {
+                    path,
+                    file,
+                    kept: None,
+                })
             })
             .collect();
         Ok(())
@@ -135,6 +151,12 @@ impl TorrentStorage for ReadOnlyStorage {
             .file
             .as_ref()
             .with_context(|| format!("file {:?} is missing or unreadable", entry.path))?;
+        let offset = match entry.kept {
+            Some((ends, length)) => ends
+                .place(length, offset, buf.len() as u64)
+                .with_context(|| format!("{:?} was deleted from the disk", entry.path))?,
+            None => offset,
+        };
         read_exact_at(file, buf, offset)
             .with_context(|| format!("error reading {:?} at {offset}", entry.path))
     }
@@ -154,6 +176,27 @@ impl TorrentStorage for ReadOnlyStorage {
     fn ensure_file_length(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
         // Never grow or truncate the user's files.
         Ok(())
+    }
+
+    fn length_on_disk(&self, file_id: usize) -> anyhow::Result<Option<u64>> {
+        let entry = self.files.get(file_id).context("no such file")?;
+        let Some(file) = &entry.file else {
+            return Ok(None);
+        };
+        let there = file.metadata()?.len();
+        Ok(Some(match entry.kept {
+            Some((ends, length)) => ends.whole_length(length, there),
+            None => there,
+        }))
+    }
+
+    fn gone_from_disk(&self, file_id: usize) -> Option<std::ops::Range<u64>> {
+        let (ends, length) = self.files.get(file_id)?.kept?;
+        Some(ends.gone(length))
+    }
+
+    fn file_stamp(&self, file_id: usize) -> Option<crate::storage::FileStamp> {
+        crate::storage::FileStamp::of(self.files.get(file_id)?.file.as_ref()?)
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {

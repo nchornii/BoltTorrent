@@ -444,10 +444,7 @@ async fn a_folder_pointed_at_by_hand_stays_put() {
     let err = engine.set_auto_tmm(&hash, true).await.unwrap_err();
     assert!(format!("{err:#}").contains("pointed at by hand"), "{err:#}");
     engine
-        .set_categories(vec![Category {
-            name: "films".into(),
-            folder: Some(root.join("films")),
-        }])
+        .set_categories(vec![Category::new("films", Some(root.join("films")))])
         .await
         .unwrap();
     engine

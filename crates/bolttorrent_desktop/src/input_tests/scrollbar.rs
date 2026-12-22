@@ -248,7 +248,8 @@ fn scroll_thumb_of_the_other_long_lists_is_dragged(cx: &mut TestAppContext) {
         w.frames(1);
         w.drawn("g-file-0")
     });
-    let at = first(&mut w, "g-file-0");
+    // The first line: in this low window the next ones lie behind the buttons.
+    let at = first(&mut w, "g-dir-Archive");
     the_thumb_works(&mut w, at, "the add dialog's files");
 
     thumb::forget();

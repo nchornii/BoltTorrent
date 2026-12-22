@@ -103,6 +103,7 @@ impl Shared {
             );
             self.settle_held_move(hash, true)?;
             self.ensure_not_moving(hash)?;
+            self.ensure_drop_over(hash)?;
             let meta = match self.metainfo(hash) {
                 Ok(meta) => meta,
                 Err(_) => Arc::new(read_seed_metainfo(&seed)?.1),
@@ -150,7 +151,9 @@ impl Shared {
                             .iter()
                             .flat_map(|f| {
                                 let rel: PathBuf = f.path.iter().collect();
-                                crate::disk::both_names(&rel).map(move |name| (name, f.length))
+                                crate::disk::names_of(&rel, &seed.endings())
+                                    .into_iter()
+                                    .map(move |name| (name, f.length))
                             })
                             .collect();
                         let old = seed.folder.clone();
@@ -189,9 +192,12 @@ impl Shared {
                     let path = seed
                         .file_folder(file.index)
                         .join(file.path.iter().collect::<PathBuf>());
+                    let mut there = false;
+                    for name in crate::disk::names_of(&path, &seed.endings()) {
+                        there = there || name.try_exists()?;
+                    }
                     ensure!(
-                        path.try_exists()?
-                            || crate::disk::with_incomplete_ext(&path).try_exists()?,
+                        there,
                         "File not found: {}. Check the source drive before moving",
                         path.display()
                     );
@@ -199,7 +205,7 @@ impl Shared {
             }
             for file in meta.files.iter().filter(|f| !stays.contains(&f.index)) {
                 let rel: PathBuf = file.path.iter().collect();
-                for path in crate::disk::both_names(&new_folder.join(rel)) {
+                for path in crate::disk::names_of(&new_folder.join(rel), &seed.endings()) {
                     ensure!(
                         !path.try_exists()?,
                         "{} already exists. Choose an empty folder, or move that file away first",
@@ -244,7 +250,7 @@ impl Shared {
         for file in meta.files.iter().filter(|f| !stays.contains(&f.index)) {
             let rel: PathBuf = file.path.iter().collect();
             let kept = apart.as_ref().filter(|s| s.files.contains(&file.index));
-            for name in crate::disk::both_names(&rel) {
+            for name in crate::disk::names_of(&rel, &seed.endings()) {
                 planned.push(journal::Planned {
                     rel: name.clone(),
                     from: kept.map(|s| s.folder.clone()),
@@ -360,6 +366,9 @@ impl Shared {
             result => result,
         };
         self.moving.lock().remove(hash);
+        if result.is_ok() {
+            self.journal_moved(hash, None, &destination);
+        }
         let session = self.session(Kind::Intake);
         if let (Some(session), Ok(seed)) = (&session, self.seed(hash)) {
             self.attach(session, &seed, Vec::new(), false).await;
@@ -812,6 +821,10 @@ mod storage_tests;
 #[cfg(test)]
 #[path = "root_tests.rs"]
 mod root_tests;
+
+#[cfg(test)]
+#[path = "add_names_tests.rs"]
+mod add_names_tests;
 
 #[cfg(test)]
 mod recovery_tests;

@@ -1,7 +1,7 @@
 //! qBittorrent 5.3 parity for how a download fetches and stores its data (Intake only):
 //! sequential download and first-and-last-pieces-first per torrent; preallocation, the folder
-//! for incomplete downloads and the `.!qB` ending as engine settings; renaming files and
-//! folders inside a torrent. The file side lives in `crate::disk`.
+//! for incomplete downloads and the ending of unfinished files as engine settings; renaming files
+//! and folders inside a torrent. The file side lives in `crate::disk`.
 
 use std::{
     collections::BTreeSet,
@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, ensure};
 use librqbit::{Session, TorrentStatsState, file_info::PieceOrder};
 
-use super::{Engine, Shared, path_key, paths, read_seed_metainfo, torrent_handle};
+use super::{Engine, Shared, endings, path_key, paths, read_seed_metainfo, torrent_handle};
 use crate::{
     disk::{self, DiskLayout},
     preflight::Metainfo,
@@ -68,9 +68,9 @@ impl Engine {
 
     /// Intake's disk options (qBittorrent: Options → Downloads): preallocate wanted files,
     /// keep new downloads in `incomplete_folder` until finished, name unfinished files
-    /// `<name>.!qB`, and with `move_completed_files` move each finished file of such a download
-    /// to its own folder at once. The folder applies to downloads added from now on; the rest
-    /// at once. Files moved already stay where they are when that is turned off.
+    /// `<name>.!qB` (or with another ending, `endings.rs`), and with `move_completed_files` move
+    /// each finished file of such a download to its own folder at once. The folder applies to
+    /// downloads added from now on; the rest at once. Files moved already stay where they are when that is turned off.
     pub fn set_disk_options(
         &self,
         preallocate: bool,
@@ -115,17 +115,23 @@ pub(super) fn starts_incomplete(skip_check: bool, meta: &Metainfo, content: &Pat
         return false;
     }
     !meta.paths().any(|(rel, _)| {
-        disk::both_names(&content.join(rel))
+        disk::names_of(&content.join(rel), &meta.endings)
             .iter()
             .any(|p| std::fs::symlink_metadata(p).is_ok())
     })
 }
 
 impl Shared {
-    /// For a new download while a folder for incomplete downloads is set: puts that folder in
-    /// `folder` and returns the chosen one, where it moves when finished.
-    pub(super) fn incomplete_target(&self, folder: &mut PathBuf) -> Option<PathBuf> {
-        let incomplete = self.store.lock().settings.incomplete_folder.clone()?;
+    /// For a new download while a folder for incomplete downloads is set (its category's, else
+    /// the global one): puts that folder in `folder` and returns the chosen one, where it moves
+    /// when finished.
+    pub(super) fn incomplete_target(
+        &self,
+        folder: &mut PathBuf,
+        category: Option<&str>,
+    ) -> Option<PathBuf> {
+        let incomplete =
+            crate::category::incomplete_folder(&self.store.lock().settings, category)?;
         if path_key(&incomplete).ok()? == path_key(folder).ok()? {
             return None;
         }
@@ -143,7 +149,9 @@ impl Shared {
         seed: &Seed,
         files: &[usize],
     ) -> anyhow::Result<Option<BTreeSet<usize>>> {
-        let Some(incomplete) = self.store.lock().settings.incomplete_folder.clone() else {
+        let incomplete =
+            crate::category::incomplete_folder(&self.store.lock().settings, seed.category.as_deref());
+        let Some(incomplete) = incomplete else {
             return Ok(None);
         };
         // Still in the folder for incomplete downloads: new files are made there anyway.
@@ -174,9 +182,9 @@ impl Shared {
                 continue;
             }
             let rel: PathBuf = file.path.iter().collect();
-            let mut names = disk::both_names(&seed.folder.join(&rel))
+            let mut names = disk::names_of(&seed.folder.join(&rel), &seed.endings())
                 .into_iter()
-                .chain(disk::both_names(&folder.join(&rel)));
+                .chain(disk::names_of(&folder.join(&rel), &seed.endings()));
             if !names.any(|p| std::fs::symlink_metadata(p).is_ok()) {
                 new.insert(file.index);
             }
@@ -229,7 +237,7 @@ impl Shared {
             .filter(|f| new.contains(&f.index) && split.files.contains(&f.index))
             .filter(|f| {
                 let rel: PathBuf = f.path.iter().collect();
-                !disk::both_names(&split.folder.join(rel))
+                !disk::names_of(&split.folder.join(rel), &seed.endings())
                     .into_iter()
                     .any(|p| std::fs::symlink_metadata(p).is_ok())
             })
@@ -263,7 +271,8 @@ impl Shared {
         }
     }
 
-    /// The layout a download's storage opens its files with, kept for renames and `.!qB`.
+    /// The layout a download's storage opens its files with, kept for renames and the ending of
+    /// unfinished files.
     pub(super) fn disk_layout(&self, seed: &Seed, meta: &Metainfo) -> Arc<DiskLayout> {
         let (preallocate, ext) = {
             let store = self.store.lock();
@@ -276,10 +285,19 @@ impl Shared {
         layout
     }
 
-    /// Gives every file of the open downloads its name for now, `.!qB` while unfinished, and
-    /// closes the complete ones for writing.
-    pub(super) fn sync_disk_names(&self, session: Option<&Arc<Session>>) {
-        let Some(session) = session else { return };
+    /// Gives every file of the open downloads its name for now, with the ending while unfinished,
+    /// and closes the complete ones for writing. Whether the list changed (`endings.rs`).
+    pub(super) fn sync_disk_names(&self, session: Option<&Arc<Session>>) -> bool {
+        let Some(session) = session else { return false };
+        let chosen = {
+            let store = self.store.lock();
+            disk::checked_suffix(Some(&store.settings.incomplete_suffix)).to_owned()
+        };
+        fn not_read(unread: &[u64]) -> impl Fn(usize) -> bool + '_ {
+            |index| unread.get(index).is_some_and(|bytes| *bytes > 0)
+        }
+        let mut changed = false;
+        let mut others: Vec<endings::Candidate> = Vec::new();
         let layouts: Vec<(String, Arc<DiskLayout>)> = self
             .layouts
             .lock()
@@ -290,6 +308,9 @@ impl Shared {
             let Some(handle) = torrent_handle(Some(session), &hash) else {
                 continue;
             };
+            // Before the progress: a file with a piece not read yet may be whole, and keeps the
+            // name it has until its check has said so (issue #32).
+            let unread = handle.unread_files();
             let stats = handle.stats();
             if !matches!(
                 stats.state,
@@ -297,15 +318,32 @@ impl Shared {
             ) {
                 continue;
             }
-            for problem in layout.sync_names(&stats.file_progress) {
+            if layout.wants_ending(&chosen)
+                && layout.has_unfinished(&stats.file_progress, stats.finished)
+            {
+                others.push((hash, layout, stats.file_progress, unread));
+                continue;
+            }
+            for problem in layout.sync_names_but(&stats.file_progress, not_read(&unread)) {
                 tracing::debug!("{problem}");
             }
+            changed |= self.forget_past_endings(&hash, &layout);
             let complete = layout.to_settle(&stats.file_progress);
             if !complete.is_empty() {
                 // Waits for the disk, so not here with `op_lock` held.
                 tokio::task::spawn_blocking(move || layout.settle(&complete));
             }
         }
+        if !others.is_empty() {
+            changed |= self.take_ending(&chosen, &others);
+            for (hash, layout, progress, unread) in others {
+                for problem in layout.sync_names_but(&progress, not_read(&unread)) {
+                    tracing::debug!("{problem}");
+                }
+                changed |= self.forget_past_endings(&hash, &layout);
+            }
+        }
+        changed
     }
 
     async fn set_piece_order(
@@ -348,18 +386,29 @@ impl Shared {
             "Files seeded in Air are never renamed. Air seeds your originals as they are"
         );
         self.ensure_not_moving(hash)?;
+        self.ensure_drop_over(hash)?;
         self.ensure_no_leftover(hash)?;
         let meta = match self.metainfo(hash) {
             Ok(meta) => meta,
             Err(_) => Arc::new(read_seed_metainfo(&seed)?.1),
         };
-        let moved = disk::plan_rename(&meta, &from, &new_name)?;
+        // By the names the list shows: a file deleted from the disk (issue #34) has only a small
+        // file there, which keeps its name. It gets the new one in the list, for when it is back.
+        let mut named = (*meta).clone();
+        for file in &mut named.files {
+            file.path = meta.own_path(file).to_vec();
+        }
+        let moved = disk::plan_rename(&named, &from, &new_name)?;
         if moved.is_empty() {
             return Ok(());
         }
         let mut renamed = (*meta).clone();
         let mut changes = Vec::new();
         for (index, path) in &moved {
+            if let Some(gone) = renamed.deleted.get_mut(index) {
+                gone.path.clone_from(path);
+                continue;
+            }
             let file = renamed
                 .files
                 .iter_mut()
@@ -376,9 +425,9 @@ impl Shared {
         for (index, old, new) in &changes {
             // In the folder the file is in now (`Seed::split`).
             let folder = seed.file_folder(*index);
-            for (from, to) in disk::both_names(&folder.join(old))
+            for (from, to) in disk::names_of(&folder.join(old), &meta.endings)
                 .into_iter()
-                .zip(disk::both_names(&folder.join(new)))
+                .zip(disk::names_of(&folder.join(new), &meta.endings))
             {
                 let to_key = path_key(&to)?;
                 ensure!(
@@ -396,9 +445,9 @@ impl Shared {
                 None => {
                     // Not open in the session: whichever name it has on disk.
                     let folder = seed.file_folder(index);
-                    for (from, to) in disk::both_names(&folder.join(from))
+                    for (from, to) in disk::names_of(&folder.join(from), &meta.endings)
                         .into_iter()
-                        .zip(disk::both_names(&folder.join(to)))
+                        .zip(disk::names_of(&folder.join(to), &meta.endings))
                     {
                         if std::fs::symlink_metadata(&from).is_ok() {
                             disk::rename_file(&from, &to)?;

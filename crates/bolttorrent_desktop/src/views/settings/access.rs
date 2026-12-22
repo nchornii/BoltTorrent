@@ -110,7 +110,34 @@ impl SettingsView {
         for g in web {
             page = page.child(g.build(p));
         }
-        page
+        // A browser's window shows its own server alone (`bolttorrent_api::other::NoRemote`).
+        if cfg!(target_family = "wasm") {
+            return page;
+        }
+        // The other way round: this window looks at somebody else's web UI.
+        let remote = ui::Group::new(L(
+            "qBittorrent on another computer",
+            "qBittorrent на другом компьютере",
+        ))
+        .icon("satellite-dish")
+        .row(
+            ui::Row::new("set-remote", L("Its torrents in this window", "Его торренты в этом окне"))
+                .hint(L(
+                    "A page of its own for a server, a NAS or a seedbox: see its torrents, add new ones, pause and remove them. This computer's torrents stay apart.",
+                    "Отдельная страница для сервера, NAS или сидбокса: торренты на нём видно, можно добавлять новые, ставить на паузу и убирать. Раздачи этого компьютера остаются отдельно",
+                ))
+                .keywords("remote server nas seedbox qbittorrent удалённый сервер сидбокс подключиться")
+                .control(
+                    ui::button("set-remote-open", Some("satellite-dish"), L("Open", "Открыть"), p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model.update(cx, |m, cx| {
+                                m.open_settings(false, None, cx);
+                                m.open_remote(true, cx);
+                            })
+                        })),
+                ),
+        );
+        page.child(remote.build(p))
     }
 
     /// The rows of «Журнал» on Advanced: how much the log keeps, and the way to it.

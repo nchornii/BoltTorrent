@@ -1,6 +1,6 @@
 [package]
 name = "bolttorrent-services"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -11,7 +11,8 @@ bolttorrent-core = { path = "../bolttorrent_core" }
 bolttorrent-winint = { path = "../bolttorrent_winint" }
 anyhow.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+# `raw_value`: the parts of a copy of the settings are checked as they are written (`backup`).
+serde_json = { workspace = true, features = ["raw_value"] }
 parking_lot.workspace = true
 # std's clock, and the browser's where std has none
 web-time = "1.1"
@@ -49,12 +50,15 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 rustls-pki-types = { version = "1", features = ["std"] }
 aws-lc-rs = { workspace = true }
 maxminddb = "0.33.0"
+# The remote client's certificate check (`remote::cert`): the system's own, and beside it the
+# one certificate the person agreed to. Both are in the build through reqwest.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls", "rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 # The fake SMTP server's STARTTLS in the mail tests.
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 rcgen = "0.13"
 

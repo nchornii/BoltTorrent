@@ -151,6 +151,8 @@ pub enum Column {
     Tags,
     /// The site of its first tracker.
     Tracker,
+    /// Whether its trackers answer: the best of them, and how many of all work (issue #36).
+    TrackerStatus,
     Added,
     Finished,
     /// What is left to download.
@@ -179,7 +181,7 @@ pub const NAME_WIDE: f32 = 300.;
 pub const COL_MAX: f32 = 420.;
 
 impl Column {
-    pub const ALL: [Column; 24] = [
+    pub const ALL: [Column; 25] = [
         Column::Num,
         Column::Name,
         Column::Category,
@@ -194,6 +196,7 @@ impl Column {
         Column::Ratio,
         Column::Tags,
         Column::Tracker,
+        Column::TrackerStatus,
         Column::Added,
         Column::Finished,
         Column::Left,
@@ -208,9 +211,10 @@ impl Column {
 
     /// The columns that wait in the header's menu until the user shows them: with all of them
     /// the table would be a spreadsheet.
-    pub const EXTRA: [Column; 12] = [
+    pub const EXTRA: [Column; 13] = [
         Column::Tags,
         Column::Tracker,
+        Column::TrackerStatus,
         Column::Added,
         Column::Finished,
         Column::Left,
@@ -224,7 +228,7 @@ impl Column {
     ];
 
     /// The columns a narrowing window lets go of, first to go first.
-    pub const DROP: [Column; 19] = [
+    pub const DROP: [Column; 20] = [
         Column::Day,
         Column::Availability,
         Column::Limits,
@@ -242,6 +246,9 @@ impl Column {
         Column::Peers,
         Column::Seeds,
         Column::Eta,
+        // Only shown by hand, to find the torrents no tracker answers: it outlasts the other
+        // extras and the swarm's numbers.
+        Column::TrackerStatus,
         Column::Num,
         Column::Size,
     ];
@@ -277,6 +284,7 @@ impl Column {
             Column::Category,
             Column::Tags,
             Column::Tracker,
+            Column::TrackerStatus,
             Column::Folder,
         ],
     ];
@@ -300,6 +308,8 @@ impl Column {
             Column::Category => 96.,
             Column::Tags => 120.,
             Column::Tracker => 120.,
+            // «Не работает 0/2», "Not contacted yet" beside the dot.
+            Column::TrackerStatus => 144.,
             Column::Added | Column::Finished => 96.,
             Column::Left | Column::Downloaded | Column::Uploaded => 72.,
             Column::Seeding => 84.,
@@ -337,6 +347,7 @@ impl Column {
             Column::Category => L("Category", "Категория"),
             Column::Tags => L("Tags", "Метки"),
             Column::Tracker => L("Tracker", "Трекер"),
+            Column::TrackerStatus => L("Tracker status", "Статус трекера"),
             Column::Added => L("Added", "Добавлен"),
             Column::Finished => L("Completed", "Скачан"),
             Column::Left => L("Left", "Остаток"),
@@ -364,6 +375,7 @@ impl Column {
             Column::Left => L("Left to download", "Осталось скачать"),
             Column::Seeding => L("Time seeding", "Время раздачи"),
             Column::Limits => L("Its own limits", "Свои пределы"),
+            Column::TrackerStatus => L("Tracker status", "Состояние трекеров"),
             Column::Day => L("Sent in 24 hours, a chart", "Отдано за сутки, график"),
             c => c.label(),
         }
@@ -1033,7 +1045,7 @@ impl From<Value> for ListTable {
 impl ListTable {
     /// Every column it can show, in the order out of the box (Classic's «#» is not one: the rows
     /// have no number here).
-    pub const ALL: [Column; 23] = [
+    pub const ALL: [Column; 24] = [
         Column::Name,
         Column::Category,
         Column::Status,
@@ -1045,6 +1057,7 @@ impl ListTable {
         Column::Size,
         Column::Uploaded,
         Column::Tracker,
+        Column::TrackerStatus,
         Column::Added,
         Column::Tags,
         Column::Eta,
@@ -1060,7 +1073,7 @@ impl ListTable {
     ];
 
     /// Those that wait in the menu of the heading until the user shows them.
-    pub const EXTRA: [Column; 11] = [
+    pub const EXTRA: [Column; 12] = [
         Column::Tags,
         Column::Eta,
         Column::Left,
@@ -1072,12 +1085,13 @@ impl ListTable {
         Column::Seeding,
         Column::Finished,
         Column::Folder,
+        Column::TrackerStatus,
     ];
 
     /// What a narrowing table lets go of, first to go first: what the wide window only adds,
     /// then what the user asked for himself, then the size and the peers. The state, the
     /// progress and the speeds stay to the last.
-    pub const DROP: [Column; 18] = [
+    pub const DROP: [Column; 19] = [
         Column::Tracker,
         Column::Category,
         Column::Added,
@@ -1096,6 +1110,8 @@ impl ListTable {
         Column::Eta,
         Column::Peers,
         Column::Size,
+        // Only shown by hand, to find the torrents no tracker answers: the last to go.
+        Column::TrackerStatus,
     ];
 
     pub fn normalized(mut self) -> Self {

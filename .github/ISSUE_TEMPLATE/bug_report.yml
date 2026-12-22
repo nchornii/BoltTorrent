@@ -1,62 +1,87 @@
 name: Bug report
-description: Something does not work as it should
+description: Something in BoltTorrent is broken, looks wrong or does not do what it says
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Security problems (Air traffic leaving outside the adapter, the Web UI
-        or API exposed, tracker keys shown) go through **Security → Report a vulnerability**, not here.
+        Somebody may have reported it already: [search the issues](https://github.com/Piwqust/BoltTorrent/issues?q=is%3Aissue), the closed ones too.
+        Security problems (the Web UI or the API open to strangers, tracker keys shown, VPN seeding that leaves the VPN) go through a [private report](https://github.com/Piwqust/BoltTorrent/security/advisories/new), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what BoltTorrent did instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repeat
+    attributes:
+      label: How to make it happen again
+      description: The steps, if you know them. If it only happens sometimes, say how often.
+      placeholder: |
+        1. …
+        2. …
   - type: input
     id: version
     attributes:
       label: BoltTorrent version
-      description: Settings → General → Updates, or the first line of the log (Ctrl+L).
-      placeholder: "2.1.0"
+      description: Settings → General → Updates, or the first line of the log (Ctrl+L, on a Mac ⌘L).
+      placeholder: "2.6.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      description: Every one you have seen it on.
+      # GitHub fills in the first answer of a required list by itself, and people leave it; with `multiple` it does not.
+      multiple: true
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS on Apple silicon
+        - macOS on Intel
     validations:
       required: true
   - type: input
-    id: windows
+    id: system-version
     attributes:
-      label: Windows version
-      description: Win+R → winver
-      placeholder: "Windows 11 24H2 (26100)"
+      label: Version of the system
+      description: "Windows: Win+R → winver. Mac: Apple menu → About This Mac."
+      placeholder: "24H2 (26100), or 27.3"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of BoltTorrent
+      options:
+        - Not sure
+        - The window (lists, menus, dialogs, settings)
+        - Adding torrents, RSS, search, folders, files, categories
+        - Checking files and starting up
+        - Trackers, peers, speed, VPN
+        - Import from another client
+        - Web UI, Web API, remote control
+        - Installing and updating
     validations:
       required: true
   - type: dropdown
     id: look
     attributes:
       label: Look
-      options: ["Tablo", "Classic", "Both", "Not about the window"]
-    validations:
-      required: true
-  - type: dropdown
-    id: network
-    attributes:
-      label: Network
-      options: ["Air (seeding through the adapter)", "Intake (downloads)", "Both", "Neither"]
-    validations:
-      required: true
-  - type: textarea
-    id: what
-    attributes:
-      label: What happened
-      description: What you did, what you expected, and what happened instead.
-      placeholder: |
-        1. …
-        2. …
-        Expected: …
-        Instead: …
-    validations:
-      required: true
+      description: Only if it is about the window. Settings → Appearance says which one you have.
+      options: ["Tablo", "Classic", "Both"]
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: The log around the moment (Ctrl+L; or the files in %APPDATA%\bolttorrent\logs if you switched on Settings → Advanced → Log file). Check it for anything private before pasting.
+      description: The lines around the moment (Ctrl+L, on a Mac ⌘L). Tracker keys are masked in it; check it for anything else private before you paste.
       render: text
-  - type: textarea
-    id: pictures
+  - type: upload
+    id: files
     attributes:
-      label: Screenshots
-      description: If it is about what the window shows, a picture helps.
+      label: Screenshots, videos or a log file
+      description: If it is about what the window shows, a picture says more than a description.
+    validations:
+      required: false
+      accept: ".png,.jpg,.jpeg,.gif,.webp,.mp4,.mov,.webm,.log,.txt,.zip"

@@ -19,6 +19,7 @@ use librqbit_core::{Id20, Id32};
 use sha1w::ISha1;
 
 use crate::spawn_utils::BlockingSpawner;
+use crate::storage::kept::KEPT_FOLDER;
 
 /// How far the hashing of a new torrent got.
 #[derive(Debug, Default)]
@@ -105,7 +106,12 @@ fn walk_dir_find_paths(dir: &Path, ignore_dotfiles: bool) -> anyhow::Result<Vec<
     let mut out = Vec::new();
     let walker = walkdir::WalkDir::new(dir)
         .into_iter()
-        .filter_entry(|e| !(ignore_dotfiles && e.depth() > 0 && is_dotfile(e.file_name())));
+        // What the engine keeps of deleted files (issue #34) is no file of the user's.
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !(ignore_dotfiles && is_dotfile(e.file_name())
+                    || e.file_type().is_dir() && e.file_name() == KEPT_FOLDER)
+        });
     for entry in walker {
         let entry = entry.with_context(|| format!("error walking {dir:?}"))?;
         if entry.file_type().is_file() {
@@ -834,6 +840,20 @@ mod tests {
         std::fs::write(root.join(".hidden"), b"secret").unwrap();
         std::fs::write(root.join(".git").join("HEAD"), b"ref").unwrap();
         dir
+    }
+
+    /// What the engine keeps of files deleted from the folder's torrent is no part of a new one,
+    /// dot files or not.
+    #[test]
+    fn what_is_kept_of_deleted_files_is_left_out() {
+        let dir = files_dir();
+        let root = dir.path().join("Release");
+        let before = super::walk_dir_find_paths(&root, false).unwrap();
+        assert!(before.contains(&root.join(".hidden")));
+        let kept = root.join(crate::KEPT_FOLDER);
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("0-1.kept"), b"end").unwrap();
+        assert_eq!(super::walk_dir_find_paths(&root, false).unwrap(), before);
     }
 
     /// The content of the v1 layout (pad files as zeros) and the expected v1 piece hashes.

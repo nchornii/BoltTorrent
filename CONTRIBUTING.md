@@ -3,19 +3,23 @@
 Thanks for taking the time. Bug reports, small fixes and translations are the easiest way in;
 for anything larger, open an issue first so we can agree on the shape before you write code.
 
-## Reporting a bug
+## Reporting a bug, asking for something
 
-Use the **Bug report** form. The most useful reports say:
+[New issue](https://github.com/Piwqust/BoltTorrent/issues/new/choose) offers three forms: a bug, a feature, a
+translation. Look through the issues first, the closed ones too. Questions about how something works go to
+[Discussions](https://github.com/Piwqust/BoltTorrent/discussions/categories/q-a), security problems to
+[SECURITY.md](SECURITY.md).
 
+The most useful bug reports say:
+
+- what you did, what you expected and what happened;
 - the BoltTorrent version (**Settings → General → Updates**, or the first line of the log) and the version
   of Windows or macOS;
-- which look (Tablo or Classic) and which network (Air or Intake);
-- what you did, what you expected and what happened;
-- the log around the moment (**Ctrl+L**; the files in `%APPDATA%\bolttorrent\logs\` are there only if you
-  switched on **Settings → Advanced → Log file**). Personal tracker keys are masked in the log, but
+- the log around the moment (**Ctrl+L**, on a Mac **⌘L**; the files in `%APPDATA%\bolttorrent\logs\` are there only
+  if you switched on **Settings → Advanced → Log file**). Personal tracker keys are masked in the log, but
   check what you paste anyway.
 
-Security problems go through [SECURITY.md](SECURITY.md), not public issues.
+If you send issues through the API or `gh`, keep the headings of the form: the labels are read from them.
 
 ## Building
 
@@ -43,7 +47,14 @@ cargo test -p bolttorrent-core -p bolttorrent-services -p bolttorrent-desktop -p
 cargo clippy --release --all-targets -- -D warnings
 ```
 
-Both must pass; CI runs the same on Windows, and on a Mac without the three crates of Windows alone. Code for
+On a Mac, without the three crates of Windows alone:
+
+```sh
+cargo test --workspace --exclude bolttorrent --exclude bolttorrent-setup --exclude bolttorrent-winint
+cargo clippy --release --workspace --exclude bolttorrent --exclude bolttorrent-setup --exclude bolttorrent-winint --all-targets -- -D warnings
+```
+
+Both must pass on the system you have; CI runs them on Windows and on a Mac. Code for
 one system stands behind `cfg` (`sys/mac.rs`, `shell/mac.rs`, `chrome.rs`); shortcuts are written as on Windows
 and become the Mac's in `keys.rs`, words that differ there stand in `mac_texts.rs`. Tests never open a window on screen and never
 touch your clipboard: the window's tests run on GPUI's headless test platform.
@@ -55,6 +66,12 @@ tools\gpui-shots.ps1 -Exe target\release\bolttorrent.exe -Only air,intake,settin
 tools\gpui-film.ps1 -Exe target\release\bolttorrent.exe -Name menu -Act "800 menu 400,420; 1600 key escape"
 ```
 
+Every text of the window has to fit its place in each language, at the smallest and the default size, with 100%
+and 125% text. The tests of `crates/bolttorrent_desktop/src/input_tests/fit.rs` lay out every page, dialog, tab and menu
+and name each text that is cut off, leaves its box or lies over another. The top of that file says how a new view
+or language gets in, and what to do about a failure. `node tools/webui-shots.mjs` does the same for the Web UI in a
+headless Chrome or Edge and saves the pictures.
+
 For layout changes, run `tools\gpui-languages.ps1 -Exe target\release\bolttorrent.exe` on Windows.
 It captures the settings pages and common dialogs in English and Russian, in both looks, at 960 × 640
 with 125% text. Use `-Quick` for the file check setting, download prompts and startup list.
@@ -63,15 +80,21 @@ The script rejects missing or blank pictures. Inspect the text and spacing in th
 
 ## What happens to your pull request
 
-The maintainer marks it within a few days and reviews it, sometimes with a few commits on top of yours.
+GitHub asks the maintainer for a review as soon as you open it. That usually takes less than a week, and
+sometimes adds a few commits on top of yours.
 BoltTorrent's history on GitHub is made from the maintainer's working repository: the same commits, with a few
 private files left out. Your commits go into it with your name, your dates and your messages. They get there
 through that repository, not through a merge on GitHub, so a pull request is closed rather than merged when its
-version ships. It gets a note with the version.
+version ships.
 
 Issues go the same way. The status at the top of an issue shows where it stands: Backlog until someone picks it
 up, In progress while it is being worked on, In review when it is done in the code, Done once the version with it
-is out.
+is out. The milestone "Next release" holds what the next version brings.
+
+Labels tell the kind of task (`bug`, `enhancement`, `translation`, `documentation`), the part of the app (`area: …`)
+and the system, when it is about one (`windows`, `macos`, `linux`). They are set from the form's answers and from the
+files a pull request changes. [`help wanted`](https://github.com/Piwqust/BoltTorrent/labels/help%20wanted) marks what
+is free to take, and `needs info` what waits for an answer from the person who opened it.
 
 ## How the code is written
 

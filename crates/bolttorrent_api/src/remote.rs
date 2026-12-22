@@ -59,8 +59,8 @@ impl Remote {
     }
 
     /// Passes the news on for as long as the page is open. `settings_changed` runs when
-    /// somebody else changed the app's settings, `online` when the server is lost or back.
-    pub async fn follow(self: Arc<Self>, settings_changed: impl Fn(), online: impl Fn(bool)) {
+    /// somebody else changed the app's settings (true: the window's own too, from a file), `online` when the server is lost or back.
+    pub async fn follow(self: Arc<Self>, settings_changed: impl Fn(bool), online: impl Fn(bool)) {
         let mut failed = 0u32;
         loop {
             self.line.watched().await;
@@ -71,8 +71,8 @@ impl Remote {
                         online(true);
                     }
                     failed = 0;
-                    if news.settings_changed || news.fresh {
-                        settings_changed();
+                    if news.settings_changed || news.settings_imported || news.fresh {
+                        settings_changed(news.settings_imported);
                     }
                     self.take(news);
                 }
@@ -220,6 +220,10 @@ impl Backend for Remote {
 
     fn save_cached_torrent(&self, info_hash: &str, to: String) -> Call<()> {
         self.fetch_file("cached", info_hash, &to)
+    }
+
+    fn remote(&self) -> Arc<dyn RemoteApi> {
+        Arc::new(other::NoRemote)
     }
 
     fn damaged_settings(&self) -> Option<String> {

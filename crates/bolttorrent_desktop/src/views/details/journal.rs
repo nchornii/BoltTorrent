@@ -198,7 +198,7 @@ pub fn entries(t: &Torrent, events: &[EngineEvent]) -> Vec<Entry> {
 }
 
 /// "Today", "Yesterday", or the day ("Tue, 3 Dec", with the year when it is not this one).
-fn day_title(d: NaiveDate, today: NaiveDate) -> String {
+pub(super) fn day_title(d: NaiveDate, today: NaiveDate) -> String {
     let title = match (today - d).num_days() {
         0 => return L("Today", "Сегодня").to_owned(),
         1 => return L("Yesterday", "Вчера").to_owned(),

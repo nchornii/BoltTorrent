@@ -508,7 +508,7 @@ fn disk_full(t: &Torrent) -> bool {
 }
 
 /// "D:" of a path, or the share it is on; the disk's name on a Mac.
-fn disk_of(folder: &str) -> String {
+pub(crate) fn disk_of(folder: &str) -> String {
     let drive = super::classic::drive_of(folder);
     if !drive.is_empty() {
         return drive;
@@ -1706,6 +1706,7 @@ mod tests {
             next_announce_secs: None,
             error: error.map(str::to_owned),
             contacted: true,
+            updating: false,
             warning: None,
         }
     }

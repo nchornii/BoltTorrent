@@ -61,3 +61,24 @@ impl From<Encryption> for core::EncryptionMode {
         }
     }
 }
+
+impl From<core::EventKind> for EventKind {
+    fn from(value: core::EventKind) -> Self {
+        match value {
+            core::EventKind::AdapterLost => Self::AdapterLost,
+            core::EventKind::AdapterBack => Self::AdapterBack,
+            core::EventKind::PortFallback => Self::PortFallback,
+            core::EventKind::SessionError => Self::SessionError,
+            core::EventKind::TrackerError => Self::TrackerError,
+            core::EventKind::CheckDone => Self::CheckDone,
+            core::EventKind::DownloadDone => Self::DownloadDone,
+            core::EventKind::FirstCopy => Self::FirstCopy,
+            core::EventKind::Copies => Self::Copies,
+            core::EventKind::Upload => Self::Upload,
+            core::EventKind::RatioReached => Self::RatioReached,
+            core::EventKind::Added => Self::Added,
+            core::EventKind::Removed => Self::Removed,
+            core::EventKind::TorrentError => Self::TorrentError,
+        }
+    }
+}

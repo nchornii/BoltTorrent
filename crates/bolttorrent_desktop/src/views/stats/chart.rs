@@ -29,7 +29,8 @@ use super::{
 };
 
 pub const CHART_H: f32 = 196.;
-const BUBBLE_W: f32 = 244.;
+/// The width of a column's card, in heights of its letters.
+const BUBBLE_W: f32 = 21.2;
 /// The first growth: how far behind the first column the last one starts, as a share of one
 /// column's growth.
 const STAGGER: f32 = 0.35;
@@ -468,14 +469,16 @@ pub fn chart(
             } else {
                 (n - 1 - i).is_multiple_of(every)
             };
+            // The last one ends with the chart where its column is narrower than its words.
+            let last = i + 1 == n && slot < em(10.5, 4.5).as_f32();
             div().relative().flex_1().h_full().when(shown, |d| {
                 d.child(
                     div()
                         .absolute()
                         .top_0()
                         .left(px(-40.))
-                        .right(px(-40.))
-                        .text_center()
+                        .right(px(if last { 0. } else { -40. }))
+                        .map(|d| if last { d.text_right() } else { d.text_center() })
                         .text_size(theme::fs(10.5))
                         .whitespace_nowrap()
                         .text_color(if hover == Some(i) { p.text } else { p.text_3 })
@@ -490,11 +493,12 @@ pub fn chart(
     let clear = bar_width(slot, n as f32) / 2. + 10.;
     let bubble = tip.zip(state.tip.zip(state.hover)).map(|(v, (b, i))| {
         let x = gutter_w + (i as f32 + 0.5) * slot;
-        let right = x + clear + BUBBLE_W < gutter_w + canvas_w;
+        let card_w = em(11.5, BUBBLE_W).as_f32();
+        let right = x + clear + card_w < gutter_w + canvas_w;
         let left = if right {
             x + clear
         } else {
-            x - clear - BUBBLE_W
+            x - clear - card_w
         };
         let nudge = motion::DROP * (1. - v) * if right { -1. } else { 1. };
         let ahead = b.hour.is_some_and(|h| f64::from(h) > a.clock);
@@ -548,33 +552,41 @@ pub fn chart(
         .child(
             div()
                 .relative()
-                .h(px(CHART_H))
                 .mt(px(4.))
                 .flex()
-                .child(gutter)
-                .child(graph)
-                .children(first_note)
-                .when(!any, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(gutter_w))
-                            .right_0()
-                            .h(px(CHART_H * at))
-                            .flex()
-                            .child(a.quiet),
-                    )
-                })
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .relative()
+                        .h(px(CHART_H))
+                        .flex()
+                        .child(gutter)
+                        .child(graph)
+                        .children(first_note)
+                        .when(!any, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(gutter_w))
+                                    .right_0()
+                                    .h(px(CHART_H * at))
+                                    .flex()
+                                    .child(a.quiet),
+                            )
+                        }),
+                )
+                .child(ticks)
+                // Over the days' names too: with big text the card reaches them.
                 .children(bubble),
         )
-        .child(ticks)
 }
 
 /// What the colours mean. The two networks come with what each sent (or received) over the
 /// period, and Air with its share: the stacked columns say the same by the day.
 fn legend(a: &ChartArgs, split: bool, skin: &Skin) -> Div {
-    let row = div().flex().items_center().gap(px(14.));
+    let row = div().flex().flex_wrap().items_center().gap_x(px(14.));
     let received = || skin.key(skin.down(skin.intake), L("Received", "Скачано"));
     if !split {
         // One direction alone is the one colour there is: the title names it.
@@ -635,7 +647,7 @@ fn tooltip(b: &Bucket, a: &ChartArgs, split: bool, ahead: bool, skin: &Skin) -> 
     let p = &skin.p;
     let s = &b.sum;
     let intake = s.intake();
-    let card = bubble(skin).w(px(BUBBLE_W)).child(
+    let card = bubble(skin).w(em(11.5, BUBBLE_W)).child(
         div()
             .mb(px(2.))
             .font_weight(FontWeight::SEMIBOLD)

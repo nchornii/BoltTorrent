@@ -13,7 +13,8 @@ param(
     [string[]]$Only = @(),
     [int]$Width = 1200,
     [int]$Height = 820,
-    [ValidateSet("en", "ru")][string]$Lang = "en",
+    # One of the window's languages (`Lang` in i18n.rs); it says itself when it has no such one.
+    [string]$Lang = "en",
     [int]$DelayMs = 1500,
     [int]$TimeoutSec = 40,
     # Views of the caller's own, added to the table below: name -> "a=b&c=d", as there
@@ -368,6 +369,9 @@ $views = [ordered]@{
     "intake-peers-panel"  = "mode=intake&pick=arch&open=details&tab=3&theme=dark"
     "intake-sources"      = "mode=intake&open=details&pick=arch&tab=7&theme=dark"
     "air-sources"         = "look=classic&mode=air&open=details&pick=blender&tab=7&theme=dark"
+    # The settings into a file, and what a file would change here (issue #37).
+    "export-settings"     = "open=exportsettings&theme=dark"
+    "import-settings"     = "look=classic&open=importsettings&theme=light"
     "session-stats"       = "mode=intake&open=sessionstats&theme=dark"
     "classic-session-stats" = "look=classic&mode=intake&open=sessionstats&theme=light"
     # qBittorrent's Behaviour and Advanced, the log file, the lock, the question before
