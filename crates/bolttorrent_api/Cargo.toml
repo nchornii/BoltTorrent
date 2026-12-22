@@ -1,0 +1,22 @@
+[package]
+name = "bolttorrent-api"
+version = "2.5.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "What BoltTorrent's window asks of the engine: the data, the calls, and both ends of them over a network"
+
+[dependencies]
+bolttorrent-core = { path = "../bolttorrent_core" }
+bolttorrent-services = { path = "../bolttorrent_services" }
+anyhow.workspace = true
+async-channel = "2"
+futures.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+bytes.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "fs"] }

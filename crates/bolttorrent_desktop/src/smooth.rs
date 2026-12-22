@@ -14,8 +14,9 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::{
     App, DispatchPhase, IntoElement, Modifiers, Pixels, PlatformInput, Point, ScrollDelta,

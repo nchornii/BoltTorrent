@@ -4,6 +4,11 @@
 //! carries (a name, a path, a number) and goes into the Russian in the same order.
 
 const SAYS: &[(&str, &str)] = &[
+    // ---- the window in a browser
+    (
+        "This is on the server's disk, a browser cannot open it",
+        "Это на диске сервера, браузер не может его открыть",
+    ),
     // ---- torrents and their commands
     (
         "The torrent is not running. Start it, then announce again",

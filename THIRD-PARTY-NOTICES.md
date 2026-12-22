@@ -6,6 +6,7 @@ BoltTorrent is licensed under the GNU General Public License, version 3 or later
 
 | What | Where | Licence |
 | --- | --- | --- |
+| Fira Mono Medium, © 2012-2015 The Mozilla Foundation and Telefonica S.A. | `crates/bolttorrent_desktop/assets/fonts/` (the window in a browser) | SIL Open Font License 1.1 (text in `crates/bolttorrent_desktop/assets/fonts/OFL-FiraMono.txt`) |
 | Inter and Inter Display 4.001 (static cuts of InterVariable), © 2016 The Inter Project Authors | `crates/bolttorrent_desktop/assets/fonts/` (the window and the installer's window) | SIL Open Font License 1.1 (text in `crates/bolttorrent_desktop/assets/fonts/OFL.txt`) |
 | with icons (line and solid, with small changes; https://github.com/withevergrow/withicons), © 2026 with icons contributors | `crates/bolttorrent_desktop/assets/icons/` (the window), `crates/bolttorrent_setup/assets/icons/` (the installer's window) | MIT (text in `crates/bolttorrent_desktop/assets/icons/LICENSE.txt`; the installer and the zip put it next to `bolttorrent.exe` as `LICENSE-with-icons.txt`) |
 | Bungee 2.000, © 2023 The Bungee Project Authors (https://github.com/djrrb/Bungee) | `tools/trophies/fonts/`: the source of the numbers drawn on the trophies (outlines only; the font itself is not in the program) | SIL Open Font License 1.1 (text in `tools/trophies/fonts/OFL.txt`) |

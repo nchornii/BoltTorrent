@@ -60,6 +60,8 @@ pub fn lang() -> Lang {
 /// Changes the language of every text drawn from now on (the caller refreshes the window).
 pub fn set_lang(l: Lang) {
     current(|c| c.store(l as u8, Ordering::Relaxed));
+    #[cfg(target_family = "wasm")]
+    crate::page::speak(l.as_str());
 }
 
 /// The text in the current language.
@@ -78,13 +80,20 @@ fn of_here(text: &str) -> &str {
     crate::mac_texts::of(text)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_family = "wasm")]
+fn of_here(text: &str) -> &str {
+    crate::web_texts::of(text)
+}
+
+#[cfg(not(any(target_os = "macos", target_family = "wasm")))]
 fn of_here(text: &str) -> &str {
     text
 }
 
 /// The same for a text put together with `format!`.
 pub fn here(text: String) -> String {
+    #[cfg(target_family = "wasm")]
+    let text = crate::web_texts::made(text);
     if cfg!(target_os = "macos") {
         crate::mac_texts::made(text)
     } else {

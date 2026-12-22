@@ -5,8 +5,8 @@ use crate::theme::KeyStop as _;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Instant,
 };
+use web_time::Instant;
 
 use gpui_kit::{
     Bounds, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,

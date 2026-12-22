@@ -30,7 +30,7 @@ assert_cfg::exactly_one! {
     feature = "sha1-ring",
 }
 
-#[cfg(feature = "sha1-crypto-hash")]
+#[cfg(all(feature = "sha1-crypto-hash", not(target_family = "wasm")))]
 mod crypto_hash_impl {
     use super::{ISha1, ISha256};
 
@@ -85,7 +85,7 @@ mod crypto_hash_impl {
     }
 }
 
-#[cfg(feature = "sha1-ring")]
+#[cfg(all(feature = "sha1-ring", not(target_family = "wasm")))]
 mod ring_impl {
     use super::{ISha1, ISha256};
 
@@ -140,17 +140,61 @@ mod ring_impl {
     }
 }
 
-#[cfg(feature = "sha1-crypto-hash")]
+#[cfg(all(feature = "sha1-crypto-hash", not(target_family = "wasm")))]
 pub type Sha1 = crypto_hash_impl::Sha1CryptoHash;
 
-#[cfg(feature = "sha1-ring")]
+#[cfg(all(feature = "sha1-ring", not(target_family = "wasm")))]
 pub type Sha1 = ring_impl::Sha1Ring;
 
-#[cfg(feature = "sha1-crypto-hash")]
+#[cfg(all(feature = "sha1-crypto-hash", not(target_family = "wasm")))]
 pub type Sha256 = crypto_hash_impl::Sha256CryptoHash;
 
-#[cfg(feature = "sha1-ring")]
+#[cfg(all(feature = "sha1-ring", not(target_family = "wasm")))]
 pub type Sha256 = ring_impl::Sha256Ring;
+
+#[cfg(target_family = "wasm")]
+mod rust_impl {
+    use super::{ISha1, ISha256};
+    use sha2::Digest as _;
+
+    pub struct Sha1Rust(sha1::Sha1);
+
+    impl ISha1 for Sha1Rust {
+        fn new() -> Self {
+            Self(sha1::Sha1::new())
+        }
+
+        fn update(&mut self, buf: &[u8]) {
+            self.0.update(buf);
+        }
+
+        fn finish(self) -> [u8; 20] {
+            self.0.finalize().into()
+        }
+    }
+
+    pub struct Sha256Rust(sha2::Sha256);
+
+    impl ISha256 for Sha256Rust {
+        fn new() -> Self {
+            Self(sha2::Sha256::new())
+        }
+
+        fn update(&mut self, buf: &[u8]) {
+            self.0.update(buf);
+        }
+
+        fn finish(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub type Sha1 = rust_impl::Sha1Rust;
+
+#[cfg(target_family = "wasm")]
+pub type Sha256 = rust_impl::Sha256Rust;
 
 #[cfg(test)]
 mod tests {

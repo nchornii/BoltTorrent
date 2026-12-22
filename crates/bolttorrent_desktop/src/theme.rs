@@ -1341,7 +1341,10 @@ const FONTS: [&[u8]; 7] = [
 
 /// Registers the bundled fonts; call once before the first window.
 pub fn load_fonts(cx: &App) {
-    let fonts = FONTS.iter().map(|f| Cow::Borrowed(*f)).collect();
+    #[allow(unused_mut)]
+    let mut fonts: Vec<Cow<'static, [u8]>> = FONTS.iter().map(|f| Cow::Borrowed(*f)).collect();
+    #[cfg(target_family = "wasm")]
+    fonts.push(Cow::Borrowed(include_bytes!("../assets/fonts/FiraMono-Medium.ttf")));
     if let Err(e) = cx.text_system().add_fonts(fonts) {
         eprintln!("Could not load the bundled fonts: {e:#}");
     }
@@ -1519,6 +1522,10 @@ pub fn default_mono() -> &'static str {
     if cfg!(target_os = "macos") {
         return "Menlo";
     }
+    // A browser gives the window no fonts of the system: only the bundled ones are there.
+    if cfg!(target_family = "wasm") {
+        return "Fira Mono";
+    }
     static F: OnceLock<&str> = OnceLock::new();
     F.get_or_init(|| {
         first_installed(&[
@@ -1582,6 +1589,9 @@ pub fn row_h(height: f32) -> f32 {
 
 /// Segoe Fluent Icons (Windows 11); Segoe MDL2 Assets on Windows 10 has the same code points.
 pub fn icon_font() -> &'static str {
+    if cfg!(target_family = "wasm") {
+        return INTER;
+    }
     static F: OnceLock<&str> = OnceLock::new();
     F.get_or_init(|| {
         first_installed(&[

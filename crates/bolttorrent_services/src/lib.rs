@@ -1,31 +1,47 @@
 //! BoltTorrent app services shared by desktop windows.
 
+// The window in a browser takes the types and the rules from here; what does the work stays
+// on the server.
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports, unused_variables))]
+
 mod achievements;
 mod alerts;
+#[cfg(not(target_family = "wasm"))]
 mod automation;
 pub mod behaviour;
 pub mod log_file;
+#[cfg(not(target_family = "wasm"))]
 mod commands;
+#[cfg(not(target_family = "wasm"))]
 mod content;
+#[cfg(not(target_family = "wasm"))]
 mod dpapi;
+#[cfg(not(target_family = "wasm"))]
 mod feed;
 mod files;
+#[cfg(not(target_family = "wasm"))]
 mod limits;
 mod logs;
 #[cfg(target_os = "macos")]
 pub mod mac;
 mod mailer;
+#[cfg(not(target_family = "wasm"))]
 mod netx;
+#[cfg(not(target_family = "wasm"))]
 mod i2p;
 mod notify;
+#[cfg(not(target_family = "wasm"))]
 mod peerinfo;
+#[cfg(not(target_family = "wasm"))]
 mod pieces;
 pub mod plugins;
 mod qb_import;
+#[cfg(not(target_family = "wasm"))]
 /// The way of BoltTorrent's own web requests: straight, or the system proxy when asked.
 mod route;
 #[cfg(any(windows, target_os = "macos"))]
 mod power;
+#[cfg(not(target_family = "wasm"))]
 mod programs;
 mod rss;
 mod rss_match;
@@ -34,26 +50,33 @@ mod schedule;
 mod search;
 mod server;
 mod state;
+#[cfg(not(target_family = "wasm"))]
 pub mod sys;
 pub mod update;
 #[cfg(test)]
 mod testserver;
+#[cfg(not(target_family = "wasm"))]
 mod watch;
 mod webui;
 /// Start with Windows, the .torrent / magnet handlers and the notification sender: shared with
 /// the installer (`bolttorrent-setup`), so they live in a crate of their own.
 use bolttorrent_winint as winint;
+#[cfg(not(target_family = "wasm"))]
 pub mod wire;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use bolttorrent_core::{Engine, Snapshot, TorrentRow};
+use bolttorrent_core::{Snapshot, TorrentRow};
+#[cfg(not(target_family = "wasm"))]
+use bolttorrent_core::Engine;
+#[cfg(not(target_family = "wasm"))]
 use tokio::{runtime::Handle, sync::broadcast};
 
 pub use achievements::{
     Award, AwardGroup, AwardRule, AwardState, Book, Facts, Metric, Observed, RULES, Tier, Unit,
 };
 pub use alerts::{Alerts, Mail, MailSecurity};
+#[cfg(not(target_family = "wasm"))]
 pub use commands::TorrentExport;
 pub use logs::{LogLine, Logging};
 pub use notify::{APP_ID, ICON_PNG, check_program, program_warning, set_notification_localizer};
@@ -75,15 +98,22 @@ pub use schedule::{Schedule, ScheduleNow};
 pub use search::{Found, Hit, Indexer, IndexerError};
 pub use server::is_media;
 pub use state::DEFAULT_DISK_GUARD_MIN_GB;
-pub use state::{AfterDone, AppSettings, merge_settings, saved_log_level, update_window_json};
+pub use state::{
+    AfterDone, AppSettings, WindowKeys, merge_settings, saved_log_level, update_window_json,
+};
+#[cfg(target_family = "wasm")]
+pub use state::keep_window_json;
+#[cfg(not(target_family = "wasm"))]
+pub use webui::{SearchProvider, WindowDoor, WindowFile};
 pub use webui::{
-    AddressChoice, DynDnsService, Engines, SearchCategory, SearchFuture, SearchProvider, SearchRun,
+    AddressChoice, DynDnsService, Engines, SearchCategory, SearchFuture, SearchRun,
     WebSearchPlugin, WebSearchResult, WebUiSettings,
     WebUiStatus,
     WebUiView,
 };
 pub use winint::{Assoc, quit};
 
+#[cfg(not(target_family = "wasm"))]
 use state::AppState;
 
 #[derive(Clone)]
@@ -112,12 +142,14 @@ pub enum ServiceEvent {
     Update(Box<update::UpdateView>),
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Shared application state. Background tasks use the supplied runtime for their lifetime.
 #[derive(Clone)]
 pub struct Services {
     state: Arc<AppState>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Services {
     /// Settings are loaded from the engine's data directory. Background mode suppresses
     /// desktop notifications, completion programs and changes to Windows integration.
@@ -223,6 +255,7 @@ impl Services {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn start_tasks(state: &Arc<AppState>) -> anyhow::Result<()> {
     let token = server::token();
     let (port, _) = server::start_player(state.clone(), token.clone()).await?;
@@ -274,6 +307,7 @@ async fn start_tasks(state: &Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Tells the engine the download folder, where downloads in automatic mode without a category
 /// folder go (it acts only when the folder changed).
 async fn sync_save_path(state: &Arc<AppState>) {
@@ -284,6 +318,7 @@ async fn sync_save_path(state: &Arc<AppState>) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Called under settings_lock with the replacement port already bound.
 async fn replace_api(state: &Arc<AppState>, listener: Option<tokio::net::TcpListener>) {
     let old = state.api_task.lock().take();

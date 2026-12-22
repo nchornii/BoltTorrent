@@ -61,6 +61,10 @@ The Inter typeface (https://rsms.me/inter/), Copyright 2016 The Inter Project Au
 bundled in the window and the installer under the SIL Open Font License 1.1
 (crates/bolttorrent_desktop/assets/fonts/OFL.txt).
 
+The Fira Mono typeface, Copyright 2012-2015 The Mozilla Foundation and Telefonica S.A., is
+licensed under the SIL Open Font License 1.1
+(crates/bolttorrent_desktop/assets/fonts/OFL-FiraMono.txt). The window in a browser uses it.
+
 The window's icons, and the installer window's (bolttorrent-setup.exe), are from the "with icons"
 set (https://github.com/withevergrow/withicons), line and solid, Copyright (c) 2026 with icons
 contributors, MIT License, with small changes; bundled as SVG files in

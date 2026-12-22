@@ -10,8 +10,9 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail};
 use chrono::{Datelike as _, TimeZone as _};
@@ -3592,6 +3593,7 @@ fn demo_net_status(s: &NetExtras, mut status: NetExtrasStatus) -> NetExtrasStatu
 
 impl DemoBackend {
     /// The demo engine with its one-second clock running on a thread of its own.
+    #[cfg(not(target_family = "wasm"))]
     pub fn start(opts: DemoOptions) -> Arc<Self> {
         let backend = Arc::new(Self::without_clock(opts));
         let weak: Weak<Mutex<State>> = Arc::downgrade(&backend.state);
@@ -3606,6 +3608,33 @@ impl DemoBackend {
             })
             .expect("could not start the demo clock");
         backend
+    }
+
+    /// In a browser there is no thread for the clock: whoever starts it calls `tick`.
+    #[cfg(target_family = "wasm")]
+    pub fn still(opts: DemoOptions) -> Arc<Self> {
+        Arc::new(Self::without_clock(opts))
+    }
+
+    /// Repeats the made-up torrents until there are `count`: to measure long lists.
+    #[cfg(target_family = "wasm")]
+    pub fn repeat(&self, count: usize) {
+        let mut s = self.state.lock();
+        let kinds = s.torrents.clone();
+        if kinds.is_empty() {
+            return;
+        }
+        for i in s.torrents.len()..count {
+            let mut t = kinds[i % kinds.len()].clone();
+            t.t.info_hash = format!("{i:040x}");
+            t.t.name = format!("{} {i}", t.t.name);
+            s.torrents.push(t);
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn tick(&self) {
+        self.state.lock().tick();
     }
 
     /// The demo engine standing still; `tick` moves it by one second (tests).

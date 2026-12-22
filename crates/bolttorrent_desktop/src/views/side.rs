@@ -11,7 +11,7 @@
 //! for now; other regions have their own until they move into a shared module.
 
 use crate::theme::KeyStop as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{

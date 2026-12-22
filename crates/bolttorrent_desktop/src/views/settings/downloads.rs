@@ -686,7 +686,8 @@ impl SettingsView {
             .child(files.build(p))
             .child(unfinished.build(p))
             .child(copies.build(p))
-            .child(removing.build(p))
+            // A server has no Recycle Bin to choose.
+            .children((!cfg!(target_family = "wasm")).then(|| removing.build(p)))
             .child(management.build(p))
     }
 }

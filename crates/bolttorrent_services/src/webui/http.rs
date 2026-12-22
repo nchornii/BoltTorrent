@@ -604,8 +604,12 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// `Accept-Encoding` names gzip, and not as `gzip;q=0`.
 fn takes_gzip(headers: &HeaderMap) -> bool {
+    takes(headers, "gzip")
+}
+
+/// `Accept-Encoding` names `coding`, and not as `gzip;q=0`.
+fn takes(headers: &HeaderMap, coding: &str) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
@@ -613,7 +617,7 @@ fn takes_gzip(headers: &HeaderMap) -> bool {
         .flat_map(|v| v.split(','))
         .any(|item| {
             let mut parts = item.split(';').map(str::trim);
-            parts.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"))
+            parts.next().is_some_and(|name| name.eq_ignore_ascii_case(coding))
                 && !parts
                     .filter_map(|p| p.strip_prefix("q="))
                     .any(|q| q.trim().parse() == Ok(0.0f32))
@@ -846,14 +850,67 @@ async fn handle(conn: &Arc<Conn>, req: Request<Incoming>) -> Response<Full<Bytes
                 Reply::text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
             });
         }
+        let door = conn.state.webui.door.get();
+        if let Some(rest) = path.strip_prefix("/api/window/")
+            && let Some(door) = door
+        {
+            // This one is for its own page alone: no program has a reason to call it.
+            if caller.session.is_none() {
+                break 'reply Reply::text(StatusCode::FORBIDDEN, "Forbidden");
+            }
+            if parts.method != hyper::Method::POST {
+                break 'reply Reply::text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+            }
+            let body = Limited::new(body, MAX_BODY).collect();
+            let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
+                Ok(Ok(b)) => b.to_bytes(),
+                Ok(Err(_)) => {
+                    break 'reply Reply::text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+                }
+                Err(_) => {
+                    break 'reply Reply::text(StatusCode::REQUEST_TIMEOUT, "Request Timeout");
+                }
+            };
+            let call = door.call(rest, body);
+            // As with the WebAPI: what was asked for is done, also when the page is closed.
+            let done = if rest == "news" {
+                call.await
+            } else {
+                conn.state
+                    .rt
+                    .spawn(call)
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{path} failed: {e}")))
+            };
+            break 'reply match done {
+                Ok(json) => Reply::new(StatusCode::OK, "application/json", json),
+                Err(e) => Reply::text(StatusCode::CONFLICT, format!("{e:#}")),
+            };
+        }
         if is_api {
             break 'reply Reply::text(StatusCode::NOT_FOUND, "Endpoint does not exist");
         }
         if parts.method != hyper::Method::GET && parts.method != hyper::Method::HEAD {
             break 'reply Reply::text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
         }
-        if builtin {
-            builtin_file(&path)
+        let window = door.and_then(|d| {
+            let file = path.strip_prefix("/window/").or_else(|| {
+                (builtin && path == "/" && caller.session.is_some()).then_some("/")
+            })?;
+            d.file(file, &|coding| takes(headers, coding))
+        });
+        if let Some(f) = window {
+            let mut reply =
+                Reply::new(StatusCode::OK, mime(&f.name), f.bytes).kept(f.mark);
+            if let Some(coding) = f.coding {
+                reply.headers.push((header::CONTENT_ENCODING, coding.to_owned()));
+                reply.headers.push((header::VARY, "Accept-Encoding".to_owned()));
+            }
+            reply
+        } else if builtin {
+            // `/simple/` is the small page, which a window at `/` hides
+            let path = path.strip_prefix("/simple").unwrap_or(&path);
+            builtin_file(if path.is_empty() { "/" } else { path })
         } else {
             alt_file(&settings.alt_webui_path, &path, caller.session.is_some()).await
         }
@@ -896,7 +953,7 @@ fn finish(
         h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
     }
     if builtin && !is_api {
-        let mut csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; object-src 'none'; form-action 'self'; base-uri 'self'".to_owned();
+        let mut csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; form-action 'self'; base-uri 'self'".to_owned();
         if settings.clickjacking {
             csp.push_str("; frame-ancestors 'self'");
         }
@@ -941,6 +998,7 @@ fn mime(path: &str) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("ttf") => "font/ttf",
         Some("txt") => "text/plain; charset=UTF-8",
+        Some("wasm") => "application/wasm",
         Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     }

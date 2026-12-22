@@ -1,7 +1,8 @@
 //! The demo engine's search plugins: a few made-up ones (one broken, one off), Python found,
 //! searches whose results come in over a second or two, and one saved search tab.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use anyhow::{Context as _, bail};
 
@@ -121,8 +122,8 @@ const RESULTS: [(&str, &str, f64, u32, u32, u64); 11] = [
 
 impl DemoPlugins {
     pub fn new() -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut me = Self {
             settings: PluginSettings {
@@ -296,8 +297,8 @@ impl DemoPlugins {
     }
 
     pub fn start(&mut self, query: &str, category: &str) -> u64 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let hits: Vec<(Duration, SearchResult)> = self
             .matching(query, category, now)

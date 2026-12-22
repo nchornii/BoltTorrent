@@ -193,12 +193,12 @@ pub fn qb_line(n: usize, button: AnyElement, dense: bool, p: &Palette) -> Statef
 /// «Изменить»: the folder picker Settings uses; the folder chosen is saved with «Отменить»
 /// in the toast (`AppModel::set_download_dir`).
 pub fn pick_download_dir(model: Entity<AppModel>, cx: &mut App) {
-    let rx = cx.prompt_for_paths(PathPromptOptions {
+    let rx = crate::pick::paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
         prompt: None,
-    });
+    }, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let picked = match rx.await {
             Ok(Ok(Some(paths))) => paths.into_iter().next(),

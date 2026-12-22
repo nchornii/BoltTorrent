@@ -1,0 +1,24 @@
+services:
+  bolttorrent:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: bolttorrent
+    container_name: bolttorrent
+    environment:
+      PUID: 1000 # `id -u` of the user the files should belong to
+      PGID: 1000 # `id -g`
+      TZ: Etc/UTC
+      WEBUI_PORT: 8080 # change it here and in `ports`, both numbers: the Web UI checks them
+      TORRENTING_PORT: 6881
+      # WEBUI_USERNAME: admin
+      # WEBUI_PASSWORD: # empty: one is made up at the first start, see `docker logs bolttorrent`
+    volumes:
+      - ./config:/config
+      - ./downloads:/downloads
+    ports:
+      - 8080:8080
+      - 6881:6881
+      - 6881:6881/udp
+    stop_grace_period: 1m # the list of torrents is saved
+    restart: unless-stopped

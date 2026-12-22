@@ -290,7 +290,7 @@ mod tests {
         /// Files whose words are for Windows, or go through `i18n::here` or the engine's list.
         const OTHER: &[&str] = &[
             "sys.rs", "shell.rs", "tray.rs", "cli.rs", "engine_ru.rs", "present.rs", "demo.rs",
-            "demo_search.rs", "keys.rs", "theme.rs", "mac.rs",
+            "demo_search.rs", "keys.rs", "theme.rs", "mac.rs", "web_texts.rs",
         ];
         let literal = regex::Regex::new(r#""((?:[^"\\\n]|\\.)*)""#).unwrap();
         let word = regex::Regex::new(

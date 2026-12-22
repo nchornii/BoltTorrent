@@ -15,8 +15,9 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeZone as _, Timelike as _, Weekday};
 use parking_lot::Mutex;
@@ -26,7 +27,9 @@ use bolttorrent_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ServiceEvent, files, state::AppState};
+use crate::files;
+#[cfg(not(target_family = "wasm"))]
+use crate::{ServiceEvent, state::AppState};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -58,7 +61,7 @@ const ANT: u64 = MIB;
 const BALANCE_FROM: u64 = 10 * GIB;
 
 /// One achievement. The order is the catalogue's (`RULES`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub enum Award {
     FirstCopy,
     Copies10,
@@ -127,7 +130,7 @@ pub enum Award {
 }
 
 /// The sections of the gallery. `Secret` ones are hidden until earned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub enum AwardGroup {
     Sharing,
     Intake,
@@ -152,7 +155,7 @@ impl AwardGroup {
     ];
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub enum Tier {
     Bronze,
     Silver,
@@ -357,7 +360,7 @@ impl Metric {
 }
 
 /// How a value reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum Unit {
     Count,
     /// Hundredths of a copy.
@@ -526,7 +529,7 @@ impl Facts {
 }
 
 /// One achievement as the window shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct AwardState {
     pub award: Award,
     pub group: AwardGroup,
@@ -1197,6 +1200,7 @@ impl Achievements {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Runs the rules over a snapshot, at most every 15 s unless `force`. Sends the window the new
 /// list when anything in it changed.
 pub fn watch(state: &Arc<AppState>, snap: &Snapshot, force: bool) {
@@ -1250,6 +1254,7 @@ pub fn watch(state: &Arc<AppState>, snap: &Snapshot, force: bool) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Runs the rules on the engine's snapshots, on a task of their own. The first run waits a few
 /// seconds: the engine settles, and the window, which asks for the list when it connects, has
 /// usually had it by then.
@@ -1268,6 +1273,7 @@ pub fn start(state: &Arc<AppState>) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A torrent was created here: counted and checked at once.
 pub fn note_created(state: &Arc<AppState>) {
     {
@@ -1278,6 +1284,7 @@ pub fn note_created(state: &Arc<AppState>) {
     watch(state, &state.engine.snapshot(), true);
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     /// The window has opened the gallery: on the anniversary of the first day that is a feat.
     pub fn achievements_opened(&self) {

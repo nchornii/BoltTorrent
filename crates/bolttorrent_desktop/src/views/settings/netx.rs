@@ -147,8 +147,8 @@ fn bad_lines(text: &str) -> Vec<usize> {
 }
 
 fn ago_text(unix: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mins = now.saturating_sub(unix) / 60;
     if mins < 1 {

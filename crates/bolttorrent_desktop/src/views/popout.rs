@@ -213,6 +213,10 @@ pub fn open(cx: &mut App, panel: Panel) -> Task<anyhow::Result<Option<sys::Windo
 
 /// `open`, for a menu or a button: nobody waits for the window.
 pub fn take_out(cx: &mut App, panel: Panel) {
+    // A page has one window.
+    if cfg!(target_family = "wasm") {
+        return;
+    }
     let opening = open(cx, panel);
     cx.spawn(async move |_| {
         if let Err(e) = opening.await {
@@ -379,6 +383,8 @@ pub fn button(id: &'static str, panel: Panel, p: &Palette) -> gpui_kit::Stateful
             ),
         }))
         .on_click(move |_, _, cx| cx.defer(move |cx| toggle(cx, panel)))
+        // A page has one window. Last: `flex` above would show it again.
+        .when(cfg!(target_family = "wasm"), |d| d.hidden())
 }
 
 /// The main window went: its panels go with it, still marked open for the next start.

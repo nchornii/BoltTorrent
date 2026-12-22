@@ -393,6 +393,7 @@ mod imp {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use async_channel::Sender;
+    #[cfg(not(target_family = "wasm"))]
     use bolttorrent_services::Services;
 
     use super::WindowAction;
@@ -406,6 +407,7 @@ mod imp {
             false
         }
 
+        #[cfg(not(target_family = "wasm"))]
         pub fn sync(&mut self, _: &Services, _: bool, _: &Sender<WindowAction>) {}
 
         pub fn sync_language(&self) {}

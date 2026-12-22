@@ -259,7 +259,9 @@ function showLogin() {
       });
       if (r.status === 403) { err.textContent = t("banned"); return; }
       if (!r.ok) { err.textContent = (await r.text()) === "Fails." ? t("wrong") : t("refused"); return; }
-      start();
+      // Signed in, this address may be the app's window: the page is asked for again.
+      if (/\/simple\/?$/.test(location.pathname)) start();
+      else location.reload();
     } catch (e) { err.textContent = e.message; }
   };
   root().replaceChildren(el("form", { class: "login", onsubmit: submit },

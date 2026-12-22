@@ -15,10 +15,9 @@ path = "src/main.rs"
 pictures = ["gpui-kit/test-support"]
 
 [dependencies]
-gpui-kit = "1.0.0"
+bolttorrent-api = { path = "../bolttorrent_api" }
 bolttorrent-core = { path = "../bolttorrent_core" }
 bolttorrent-services = { path = "../bolttorrent_services" }
-tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util"] }
 tracing.workspace = true
 anyhow.workspace = true
 futures.workspace = true
@@ -28,12 +27,29 @@ serde_json.workspace = true
 regex.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 async-channel = "2"
+# std's clock, and the browser's where std has none
+web-time = "1.1"
 futures-timer = "3"
 png = "0.18"
 # The trophies of the awards (`views::achievements::lottie`): GPUI brings all three already.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui-kit = "1.0.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util"] }
+
+# The window in a browser. Without `web-threads`: those need a nightly toolchain and pages served
+# with cross-origin isolation.
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+chrono = { workspace = true, features = ["clock", "wasmbind"] }
+futures-timer = { version = "3", features = ["wasm-bindgen"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Location", "Navigator", "Window", "console"] }
 
 [dev-dependencies]
 # Headless windows for UI tests (clicks, keys, the test platform's clipboard).

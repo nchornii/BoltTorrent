@@ -32,8 +32,8 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::PopupMenu;
@@ -564,7 +564,7 @@ pub struct ClassicView {
     /// A dialog was open last frame (`AppModel::modal_open`), and until when the table takes
     /// back a focus the closed dialog left outside the layout.
     modal_was: bool,
-    reclaim_until: Option<std::time::Instant>,
+    reclaim_until: Option<web_time::Instant>,
     /// Where a dragged column or section would land: before (false) or after this one.
     col_drop: Option<(Column, bool)>,
     /// The column whose header is being dragged.
@@ -983,20 +983,21 @@ impl ClassicView {
     }
 
     fn add_magnet(&mut self, cx: &mut Context<Self>) {
-        let clip = cx
-            .read_from_clipboard()
-            .and_then(|c| c.text())
-            .and_then(|t| crate::model::source_of(&t))
-            .filter(|s| matches!(s, Source::Magnet(_)));
-        self.model.update(cx, |m, cx| match clip {
-            Some(s) => m.receive(vec![s], cx),
-            None => {
-                let gate = Gate {
-                    kind: m.mode,
-                    source: None,
-                };
-                m.open_gate(Some(gate), cx)
-            }
+        let model = self.model.clone();
+        crate::pick::clipboard(cx, move |text, cx| {
+            let clip = text
+                .and_then(|t| crate::model::source_of(&t))
+                .filter(|s| matches!(s, Source::Magnet(_)));
+            model.update(cx, |m, cx| match clip {
+                Some(s) => m.receive(vec![s], cx),
+                None => {
+                    let gate = Gate {
+                        kind: m.mode,
+                        source: None,
+                    };
+                    m.open_gate(Some(gate), cx)
+                }
+            });
         });
     }
 
@@ -1272,12 +1273,12 @@ impl Render for ClassicView {
         // that has the focus keeps it.
         let modal = self.model.read(cx).modal_open();
         if self.modal_was && !modal {
-            self.reclaim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            self.reclaim_until = Some(web_time::Instant::now() + std::time::Duration::from_secs(1));
         }
         self.modal_was = modal;
         let reclaim = self
             .reclaim_until
-            .is_some_and(|t| std::time::Instant::now() < t);
+            .is_some_and(|t| web_time::Instant::now() < t);
         if !reclaim {
             self.reclaim_until = None;
         }

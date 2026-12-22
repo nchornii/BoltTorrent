@@ -13,10 +13,12 @@ members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/dualstack_sockets",
+    "crates/bolttorrent_api",
     "crates/bolttorrent_core",
     "crates/bolttorrent",
     "crates/bolttorrent_services",
     "crates/bolttorrent_desktop",
+    "crates/bolttorrent_server",
     "crates/bolttorrent_winint",
     "crates/bolttorrent_setup",
     "crates/i2p_sam",
@@ -43,6 +45,12 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# The window for a browser: what counts there is the size of the download.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+panic = "abort"
 
 # The patched socket layer (Windows adapter binding) must also be used by
 # librqbit-utp, which depends on the crates.io release of this crate.

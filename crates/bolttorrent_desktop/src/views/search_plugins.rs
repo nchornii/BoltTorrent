@@ -347,12 +347,12 @@ impl PluginsDialog {
     }
 
     fn pick_file(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::own_files(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
@@ -483,12 +483,12 @@ impl PluginsDialog {
     }
 
     fn choose_python(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.into_iter().next()

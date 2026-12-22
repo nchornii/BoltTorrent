@@ -165,7 +165,7 @@ impl AddingSettings {
 
 /// What one add asks besides the source, the folder and the files. None takes the default of
 /// [`AddingSettings`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct AddOptions {
     pub layout: Option<ContentLayout>,
     pub auto_tmm: Option<bool>,
@@ -190,7 +190,7 @@ pub struct AddOptions {
 
 /// A torrent's past in another client: its dates and counters, its renamed files and its own
 /// settings, so it goes on here as it was there.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Carried {
     pub added_unix: Option<u64>,
     /// None for an unfinished download.
@@ -512,7 +512,7 @@ fn class(p: &[char], c: char) -> Option<(bool, usize)> {
 // ---- automatic torrent management ------------------------------------------------------------
 
 /// How a torrent was filed before its category went or changed (`Engine::restore_categories`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Filed {
     pub info_hash: String,
     pub category: String,

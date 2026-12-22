@@ -1,13 +1,12 @@
 //! What the UI shows. Plain data, cheap to clone, no references into the engine.
 
-use std::{net::SocketAddr, path::PathBuf, time::SystemTime};
-
+use std::{net::SocketAddr, path::PathBuf};
 use serde::{Deserialize, Serialize};
-
 use crate::{
     adapter::AdapterInfo,
     store::{AirHour, CopyMark, EngineSettings, FilePriority, Kind, PauseReason},
 };
+use web_time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub enum Link {
@@ -325,7 +324,7 @@ pub struct Snapshot {
 
 /// A start of the download session with its list (issue #12). On thousands of torrents on hard
 /// disks it takes minutes, and without it the window only says "starting".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Startup {
     pub step: StartupStep,
     /// Of the step: downloads in the session (loading) or checked (checking), of how many.
@@ -344,7 +343,7 @@ pub struct Startup {
     pub seeding: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum StartupStep {
     /// The session opens its port and its network.
     #[default]
@@ -401,7 +400,7 @@ pub struct Sample {
 }
 
 /// Bytes moved, a value a step, oldest first; the last step is the one `end_unix` is in.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct History {
     pub end_unix: u64,
     /// Seconds in a step (`ChartSpan::step`): 1 in the half hour.
@@ -420,7 +419,7 @@ pub struct History {
     pub peak_down: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct WindowShare {
     pub info_hash: String,
     pub name: String,
@@ -492,7 +491,7 @@ pub struct FileRow {
 
 /// A file in a check of the torrent's files (issue #9). The check reads the files in their
 /// order, one after another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum FileCheck {
     /// The check has not come to it yet (or waits for its turn and will read it again).
     Waiting,
@@ -505,7 +504,7 @@ pub enum FileCheck {
 }
 
 /// What the check of a torrent's files is doing (issue #9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum CheckPhase {
     /// Nothing is read: the check waits for its turn, or it was paused.
     Waiting,
@@ -607,7 +606,7 @@ impl FoundFiles {
 }
 
 /// The check of a torrent's files, while it is on (issue #9).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CheckRow {
     pub phase: CheckPhase,
     /// The file it reads now; None while nothing is read.
@@ -615,7 +614,7 @@ pub struct CheckRow {
 }
 
 /// The file a check reads now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CheckingFile {
     pub index: usize,
     /// Its path in the torrent.
@@ -639,7 +638,7 @@ pub struct TrackerListRow {
 
 /// A tracker taken off a torrent, with its place in the list (`Engine::restore_tracker`). The
 /// address is whole, personal key and all: it is never shown or logged.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct RemovedTracker {
     pub entry: crate::store::TrackerEntry,
     pub at: usize,

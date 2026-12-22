@@ -12,17 +12,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bolttorrent_core::{
-    Category, Source,
-    qb_import::{self, Found, GlobalLimits},
-};
+use bolttorrent_core::{Category, Source};
+#[cfg(not(target_family = "wasm"))]
+use bolttorrent_core::{qb_import::self, qb_import::Found, qb_import::GlobalLimits};
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::{Services, state::AppState};
 
 /// What there is to take over.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QbLook {
     /// Torrents in qBittorrent's list; 0 without a list.
     pub total: usize,
@@ -38,7 +38,7 @@ pub struct QbLook {
 }
 
 /// How the import went.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QbImported {
     pub added: usize,
     /// Of them, stopped because their files are not where qBittorrent left them.
@@ -54,7 +54,7 @@ pub struct QbImported {
 
 /// A torrent brought over stopped because its files are not where qBittorrent had them: the
 /// window offers to point it at the folder they are in ("Use existing folder…").
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QbLost {
     pub info_hash: String,
     pub name: String,
@@ -65,6 +65,7 @@ pub struct QbLost {
     pub beside: Option<PathBuf>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Where qBittorrent keeps its things.
 #[derive(Debug, Clone)]
 struct Places {
@@ -74,6 +75,7 @@ struct Places {
     config: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Places {
     #[cfg(not(windows))]
     fn of_user() -> Option<Self> {
@@ -196,6 +198,7 @@ impl Drop for Done {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Services {
     /// Looks at qBittorrent's list. Reads only names, so it is quick.
     pub async fn qb_look(&self) -> Result<QbLook> {
@@ -223,12 +226,14 @@ impl Services {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The hashes in BoltTorrent's list.
 fn listed(state: &AppState) -> HashSet<String> {
     let snap = state.engine.snapshot();
     snap.torrents.iter().map(|t| t.info_hash.clone()).collect()
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn import(state: &Arc<AppState>, places: Places, stopped: bool) -> Result<QbImported> {
     let _done = {
         let mut running = running().lock();
@@ -303,6 +308,7 @@ enum Added {
     Already,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// `lost`: its files are not where qBittorrent had them, with the folder beside that holds
 /// them when there is one.
 async fn add(
@@ -357,15 +363,18 @@ async fn add(
     Ok(lost.map_or(Added::New, Added::WithoutFiles))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A file removed when it is not needed any more.
 struct Temp(PathBuf);
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The category of that name here (names that differ only in capital letters are one category
 /// in BoltTorrent); made when there is none.
 async fn category(state: &Arc<AppState>, name: &str, folder: Option<PathBuf>) -> Result<String> {
@@ -382,6 +391,7 @@ async fn category(state: &Arc<AppState>, name: &str, folder: Option<PathBuf>) ->
     Ok(name.to_owned())
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// qBittorrent runs on this computer.
 #[cfg(windows)]
 fn is_open() -> bool {
@@ -413,6 +423,7 @@ fn is_open() -> bool {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(not(windows))]
 fn is_open() -> bool {
     // The programs of this user, by name only.

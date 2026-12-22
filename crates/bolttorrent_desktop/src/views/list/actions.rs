@@ -597,24 +597,24 @@ fn queue_what() -> &'static str {
 /// "Add magnet link": one link on the clipboard goes to the add dialog, several to "Add links",
 /// none opens the add dialog on its first step.
 pub(crate) fn add_from_clipboard<V: 'static>(model: &Entity<AppModel>, cx: &mut Context<V>) {
-    let text = cx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .unwrap_or_default();
-    let (links, _) = crate::views::dialogs::links::parse_links(&text);
-    model.update(cx, |m, cx| match links.len() {
-        0 => {
-            let gate = Gate {
-                kind: m.mode,
-                source: None,
-            };
-            m.open_gate(Some(gate), cx)
-        }
-        1 => m.receive(links, cx),
-        _ => {
-            let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
-            m.open_links(Some(text.join("\n")), cx)
-        }
+    let model = model.clone();
+    crate::pick::clipboard(cx, move |text, cx| {
+        let text = text.unwrap_or_default();
+        let (links, _) = crate::views::dialogs::links::parse_links(&text);
+        model.update(cx, |m, cx| match links.len() {
+            0 => {
+                let gate = Gate {
+                    kind: m.mode,
+                    source: None,
+                };
+                m.open_gate(Some(gate), cx)
+            }
+            1 => m.receive(links, cx),
+            _ => {
+                let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
+                m.open_links(Some(text.join("\n")), cx)
+            }
+        });
     });
 }
 
@@ -953,7 +953,7 @@ pub(crate) fn run<V: 'static>(
 pub(crate) fn content_path(t: &Torrent) -> std::path::PathBuf {
     let folder = std::path::Path::new(&t.folder);
     let own = folder.join(&t.original_name);
-    if !t.original_name.is_empty() && own.exists() {
+    if !t.original_name.is_empty() && (cfg!(target_family = "wasm") || own.exists()) {
         own
     } else {
         folder.to_path_buf()

@@ -22,17 +22,21 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+},
+    time::Duration,
 };
+use web_time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+#[cfg(not(target_family = "wasm"))]
 use tokio::sync::{Notify, broadcast};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::{ServiceEvent, state::AppState, sys};
 use manifest::{MANIFEST_FILE, MANIFEST_MAX, Manifest, PUBLIC_KEYS, SETUP_FILE, Version};
+#[cfg(not(target_family = "wasm"))]
 use place::Place;
 
 /// This build's version.
@@ -73,7 +77,7 @@ pub enum UpdateMode {
     Off,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 pub enum UpdatePhase {
     /// Not looked yet.
     #[default]
@@ -94,7 +98,7 @@ pub enum UpdatePhase {
 }
 
 /// What went wrong the last time, in words the window knows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum UpdateFault {
     /// No answer from GitHub (the reason, in English).
     Offline(String),
@@ -110,14 +114,14 @@ pub enum UpdateFault {
     Install(Option<i32>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct FoundUpdate {
     pub version: String,
     pub size: u64,
     pub notes: manifest::Notes,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct UpdateView {
     pub current: String,
     /// The copy was installed, so it can be updated. False for a portable one.
@@ -219,6 +223,7 @@ impl Source {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct Updates {
     src: Source,
     /// `<data>\updates`.
@@ -240,6 +245,7 @@ pub struct Updates {
     held: AtomicBool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Updates {
     pub fn load(
         data_dir: &Path,
@@ -773,6 +779,7 @@ fn launch_args(r: &Relaunch, config: &Path) -> String {
     args.join(" ")
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The file is there, whole and the one that was signed.
 async fn fits(file: PathBuf, m: &Manifest) -> bool {
     let want = m.setup.clone();
@@ -789,6 +796,7 @@ async fn fits(file: PathBuf, m: &Manifest) -> bool {
     .is_ok_and(|r| r.unwrap_or(false))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn offline(e: reqwest::Error) -> UpdateFault {
     UpdateFault::Offline(format!("{:#}", crate::feed::http_error(e)))
 }
@@ -811,13 +819,14 @@ fn write_json(path: &Path, v: &impl Serialize) -> std::io::Result<()> {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 // ---- the app's side ------------------------------------------------------------------------------
 
+#[cfg(not(target_family = "wasm"))]
 /// Looks, and goes on as the mode says. False when there was no usable answer.
 async fn round(state: &Arc<AppState>) -> bool {
     let u = &state.updates;
@@ -832,10 +841,12 @@ async fn round(state: &Arc<AppState>) -> bool {
     true
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn mode(state: &AppState) -> UpdateMode {
     state.settings.lock().behaviour.updates
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Windows' notification of a new version, once for each.
 fn tell(state: &AppState) {
     let Some(version) = state.updates.view().found.map(|f| f.version) else {
@@ -859,6 +870,7 @@ fn tell(state: &AppState) {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The background job: what an earlier update came to, then a look twice a day.
 pub(crate) fn start(state: &Arc<AppState>) {
     // Checks off screen never go online, unless a local server stands in for GitHub.
@@ -891,6 +903,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub fn update_view(&self) -> UpdateView {
         self.state.updates.view()
@@ -946,6 +959,7 @@ impl crate::Services {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A start into the tray with a downloaded version waiting: installs it before anything is opened.
 /// True: the installer is running and starts BoltTorrent again, this one must end.
 pub async fn install_at_start(data_dir: &Path, config: &Path) -> bool {

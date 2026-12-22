@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
-use librqbit::{NameRules, torrent_from_bytes};
+use crate::rq::{NameRules, torrent_from_bytes};
 
-use crate::{engine::PreviewFile, status::host_of};
+use crate::{request::PreviewFile, status::host_of};
 
 #[derive(Debug, Clone)]
 pub struct Analysis {
@@ -116,14 +116,14 @@ impl Metainfo {
         Self::from_torrent_with(meta, rules)
     }
 
-    pub fn from_torrent<B: AsRef<[u8]> + Clone + From<librqbit::StaticBytes>>(
-        meta: librqbit::TorrentMetaV1<B>,
+    pub fn from_torrent<B: AsRef<[u8]> + Clone + From<crate::rq::StaticBytes>>(
+        meta: crate::rq::TorrentMetaV1<B>,
     ) -> anyhow::Result<Self> {
         Self::from_torrent_with(meta, NameRules::default())
     }
 
-    fn from_torrent_with<B: AsRef<[u8]> + Clone + From<librqbit::StaticBytes>>(
-        meta: librqbit::TorrentMetaV1<B>,
+    fn from_torrent_with<B: AsRef<[u8]> + Clone + From<crate::rq::StaticBytes>>(
+        meta: crate::rq::TorrentMetaV1<B>,
         rules: NameRules,
     ) -> anyhow::Result<Self> {
         let mut tracker_hosts: Vec<_> = meta

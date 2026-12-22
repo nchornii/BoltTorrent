@@ -10,7 +10,7 @@ mod reserve;
 mod writer;
 
 use anyhow::Context;
-pub use librqbit::EncryptionMode;
+pub use crate::rq::EncryptionMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -370,7 +370,7 @@ impl HourRing {
 }
 
 /// One clock hour of Air: what happened while BoltTorrent counted it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct AirHour {
     /// Peers that connected to us themselves.
     pub incoming: u64,
@@ -665,10 +665,10 @@ fn pause_reason_compat<S: serde::Serializer>(
 impl Seed {
     /// How its .torrent's names are read (`names`): every time the torrent is read again, at a
     /// start, by Air, for a rename, the Web API.
-    pub fn name_rules(&self) -> librqbit::NameRules {
+    pub fn name_rules(&self) -> crate::rq::NameRules {
         match self.names {
-            0 => librqbit::NameRules::Legacy,
-            _ => librqbit::NameRules::Utf8,
+            0 => crate::rq::NameRules::Legacy,
+            _ => crate::rq::NameRules::Utf8,
         }
     }
 

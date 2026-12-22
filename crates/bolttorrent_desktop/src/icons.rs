@@ -83,10 +83,17 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = crate::brand::FILES.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
+        // In a browser the kit would fetch the rest from its makers' server: never do that.
+        #[cfg(target_family = "wasm")]
+        return Ok(None);
+        #[cfg(not(target_family = "wasm"))]
         gpui_kit::assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        #[cfg(target_family = "wasm")]
+        let mut all: Vec<SharedString> = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
         let mut all = gpui_kit::assets::AllAssets.list(path)?;
         for (p, _) in FILES {
             if p.starts_with(path) && !all.iter().any(|a| a.as_ref() == *p) {

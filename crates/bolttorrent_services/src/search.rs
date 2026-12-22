@@ -10,7 +10,9 @@ use anyhow::bail;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::{feed, files};
+use crate::files;
+#[cfg(not(target_family = "wasm"))]
+use crate::feed;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -58,7 +60,7 @@ pub struct IndexerError {
     pub error: String,
 }
 
-#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, serde::Deserialize)]
 pub struct Found {
     pub results: Vec<Hit>,
     pub errors: Vec<IndexerError>,
@@ -116,6 +118,7 @@ impl Indexers {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn hit(item: feed::ParsedItem, indexer: &str) -> Hit {
     Hit {
         title: item.title,
@@ -130,6 +133,7 @@ fn hit(item: feed::ParsedItem, indexer: &str) -> Hit {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Asks every indexer given at once. Results come sorted by seeders, most first; an indexer
 /// that fails or is too slow gives an entry in `errors` and the others still count.
 pub async fn ask_all(
@@ -198,6 +202,7 @@ pub async fn ask_all(
     found
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub fn indexers(&self) -> Vec<Indexer> {
         self.state.indexers.list()

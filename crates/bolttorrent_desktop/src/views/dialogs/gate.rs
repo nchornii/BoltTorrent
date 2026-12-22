@@ -573,12 +573,13 @@ impl GateView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let ask = if folder { crate::pick::paths } else { crate::pick::own_files };
+        let rx = ask(PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {

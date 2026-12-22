@@ -8,8 +8,8 @@ use crate::theme::KeyStop as _;
 use std::{
     collections::HashMap,
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike as _, Timelike as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -1669,7 +1669,7 @@ impl RssView {
             return;
         };
         let dir = crate::views::dialogs::downloads_dir();
-        let rx = cx.prompt_for_new_path(&dir, Some("download_rules.json"));
+        let rx = crate::pick::own_place(&dir, "download_rules.json", cx);
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let what = L("Couldn't export the rules", "Не удалось сохранить правила");
@@ -1686,7 +1686,7 @@ impl RssView {
                 m.act(what, call, cx)
             });
             let Some(text) = task.await else { return };
-            match std::fs::write(&to, text) {
+            match crate::pick::write(&to, text) {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
                         let shown = to.display().to_string();
@@ -1710,12 +1710,12 @@ impl RssView {
 
     /// Reads a qBittorrent rules file into the list as unsaved changes.
     fn import_rules(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::own_files(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let what = L("Couldn't import the rules", "Не удалось загрузить правила");
@@ -1730,7 +1730,7 @@ impl RssView {
                 }
                 _ => return,
             };
-            let text = match std::fs::read_to_string(&path) {
+            let text = match crate::pick::read(&path) {
                 Ok(t) => t,
                 Err(e) => {
                     let e = anyhow::Error::from(e);
@@ -1910,12 +1910,12 @@ impl RssView {
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
