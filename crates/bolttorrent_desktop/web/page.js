@@ -94,8 +94,8 @@
     }),
 
     /// The user's own files: [name, bytes, name, bytes, …]; empty when none was chosen.
-    pickFiles: (multiple) => new Promise((done, fail) => {
-      const input = el("input", { type: "file", multiple });
+    pickFiles: (multiple, accept) => new Promise((done, fail) => {
+      const input = el("input", { type: "file", multiple, accept });
       input.addEventListener("cancel", () => done([]));
       input.addEventListener("change", () => bolt.read([...input.files]).then(done, fail));
       input.click();

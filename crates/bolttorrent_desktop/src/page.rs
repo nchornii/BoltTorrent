@@ -17,7 +17,7 @@ extern "C" {
     #[wasm_bindgen(js_namespace = bolt)]
     fn watched() -> Promise;
     #[wasm_bindgen(js_namespace = bolt, js_name = pickFiles)]
-    fn pick_files(multiple: bool) -> Promise;
+    fn pick_files(multiple: bool, accept: &str) -> Promise;
     #[wasm_bindgen(js_namespace = bolt, js_name = pickOnServer)]
     fn pick_on_server(folder: bool, name: Option<String>) -> Promise;
     #[wasm_bindgen(js_namespace = bolt, js_name = handOver)]
@@ -109,9 +109,10 @@ pub async fn on_server(folder: bool, name: Option<String>) -> anyhow::Result<Opt
     end.await?
 }
 
-/// Files of the user's own computer: sent to the server, whose paths come back.
-pub async fn from_user(multiple: bool) -> anyhow::Result<Option<Vec<PathBuf>>> {
-    let files = JsFuture::from(pick_files(multiple))
+/// Files of the user's own computer: sent to the server, whose paths come back. `accept` is what
+/// the browser's picker shows, as in HTML; empty for all files.
+pub async fn from_user(multiple: bool, accept: &str) -> anyhow::Result<Option<Vec<PathBuf>>> {
+    let files = JsFuture::from(pick_files(multiple, accept))
         .await
         .map_err(|e| anyhow::Error::msg(words(&e)))?;
     let paths = upload(&Array::from(&files), 0).await?;

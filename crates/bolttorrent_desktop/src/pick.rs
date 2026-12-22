@@ -24,9 +24,23 @@ pub fn paths(o: PathPromptOptions, cx: &App) -> Picked {
 /// Files of the user's own, which the engine then reads (`paths` says where they are).
 pub fn own_files(o: PathPromptOptions, cx: &App) -> Picked {
     #[cfg(target_family = "wasm")]
-    return answer(cx, crate::page::from_user(o.multiple));
+    return answer(cx, crate::page::from_user(o.multiple, ""));
     #[cfg(not(target_family = "wasm"))]
     cx.prompt_for_paths(o)
+}
+
+/// The same for .torrent files. A browser's picker shows only those; GPUI's has no filter, and a
+/// browser's can be switched to all files, so the answer still goes through `is_torrent`.
+pub fn own_torrents(o: PathPromptOptions, cx: &App) -> Picked {
+    #[cfg(target_family = "wasm")]
+    return answer(cx, crate::page::from_user(o.multiple, ".torrent,application/x-bittorrent"));
+    #[cfg(not(target_family = "wasm"))]
+    cx.prompt_for_paths(o)
+}
+
+/// Whether the name ends in .torrent, in any case.
+pub fn is_torrent(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
 }
 
 /// A folder of the user's own to put files in; a browser has its own for that.
@@ -109,4 +123,19 @@ fn answer<T: 'static>(
         })
         .detach();
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_torrent_files_pass() {
+        for yes in ["a.torrent", "/x/My File.TORRENT"] {
+            assert!(is_torrent(Path::new(yes)), "{yes}");
+        }
+        for no in ["a.txt", "a.torrent.zip", "torrent", "/x.torrent/a"] {
+            assert!(!is_torrent(Path::new(no)), "{no}");
+        }
+    }
 }

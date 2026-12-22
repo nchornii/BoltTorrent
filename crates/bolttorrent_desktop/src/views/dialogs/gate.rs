@@ -566,14 +566,14 @@ impl GateView {
         }
     }
 
-    /// A file or folder picker; `then` gets the chosen path.
+    /// A picker of a .torrent or a folder; `then` gets the chosen path.
     fn pick(
         &mut self,
         folder: bool,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
-        let ask = if folder { crate::pick::paths } else { crate::pick::own_files };
+        let ask = if folder { crate::pick::paths } else { crate::pick::own_torrents };
         let rx = ask(PathPromptOptions {
             files: !folder,
             directories: folder,
@@ -585,6 +585,16 @@ impl GateView {
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
+                        if !folder && !crate::pick::is_torrent(&path) {
+                            let _ = this.update(cx, |this, cx| {
+                                this.toast(
+                                    L("Choose a .torrent file", "Выберите файл .torrent"),
+                                    ToastTone::Error,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
                         let path = path.to_string_lossy().into_owned();
                         let _ = this.update(cx, |this, cx| then(this, path, cx));
                     }
