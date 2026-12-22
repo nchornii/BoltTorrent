@@ -7,6 +7,7 @@
 //! put a file on the release page still cannot make BoltTorrent run it without the private key.
 
 use anyhow::{Context as _, bail, ensure};
+#[cfg(not(target_family = "wasm"))]
 use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey},
@@ -86,6 +87,7 @@ fn signed_bytes(manifest: &str) -> Vec<u8> {
     [CONTEXT, manifest.as_bytes()].concat()
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Manifest {
     pub fn new(version: &str, published: u64, setup: SetupFile, notes: Notes) -> Self {
         Manifest {
@@ -163,6 +165,7 @@ impl Manifest {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A new key pair: the private half as PKCS#8, the public one as it goes into `PUBLIC_KEYS`.
 pub fn new_key() -> anyhow::Result<(Vec<u8>, String)> {
     let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
@@ -172,6 +175,7 @@ pub fn new_key() -> anyhow::Result<(Vec<u8>, String)> {
     Ok((key, public))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The public half of a PKCS#8 private key.
 pub fn public_of(key: &[u8]) -> anyhow::Result<String> {
     let pair = Ed25519KeyPair::from_pkcs8(key)

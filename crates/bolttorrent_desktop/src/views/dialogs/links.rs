@@ -247,12 +247,12 @@ impl LinksView {
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Some(dir) = super::picked_folder(rx, &model, cx).await {

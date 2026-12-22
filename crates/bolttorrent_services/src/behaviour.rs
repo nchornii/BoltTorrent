@@ -72,6 +72,7 @@ impl WindowBehaviour {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     /// Pauses or resumes the session of `kind` (or both); see `Engine::pause_session`.
     pub async fn pause_session(

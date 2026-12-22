@@ -155,6 +155,10 @@ pub fn open(cx: &mut App, mode: Option<Kind>) -> Task<anyhow::Result<Option<sys:
 }
 
 pub fn toggle(cx: &mut App) {
+    // A page has one window.
+    if cfg!(target_family = "wasm") {
+        return;
+    }
     // A Mac's menu bar is there before the window is made.
     let Some(state) = cx.try_global::<Windows>().filter(|s| !s.locked) else {
         return;

@@ -11,28 +11,39 @@ use bolttorrent_services::{self as service, ServiceEvent, Services};
 use tokio::{runtime::Handle, sync::broadcast::error::RecvError};
 
 use super::*;
-use crate::tray::WindowAction;
+
+/// What the services ask of the program around the window rather than of the window's contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Show,
+    SettingsChanged,
+    Exit,
+}
 
 pub struct LiveBackend {
     services: Services,
     rt: Handle,
     events: async_channel::Receiver<BackendEvent>,
+    fault_words: fn(&UpdateFault) -> String,
 }
 
 impl LiveBackend {
+    /// `ask` gets what is for the program itself; `fault_words` says why an update failed.
     pub fn new(
         services: Services,
         rt: Handle,
-        window: async_channel::Sender<WindowAction>,
+        ask: impl Fn(Ask) + Send + Sync + 'static,
+        fault_words: fn(&UpdateFault) -> String,
     ) -> Arc<Self> {
         let (tx, events) = async_channel::unbounded();
         let source = services.subscribe();
         let live = services.clone();
-        rt.spawn(relay(source, tx, window, move |s| snapshot(&live, s)));
+        rt.spawn(relay(source, tx, ask, move |s| snapshot(&live, s)));
         Arc::new(Self {
             services,
             rt,
             events,
+            fault_words,
         })
     }
 
@@ -51,7 +62,7 @@ impl LiveBackend {
 async fn relay(
     mut source: tokio::sync::broadcast::Receiver<ServiceEvent>,
     tx: async_channel::Sender<BackendEvent>,
-    window: async_channel::Sender<WindowAction>,
+    ask: impl Fn(Ask),
     snapshot_of: impl Fn(&core::Snapshot) -> Snapshot,
 ) {
     loop {
@@ -78,15 +89,15 @@ async fn relay(
                 BackendEvent::DiskGuardPaused(volume)
             }
             Ok(ServiceEvent::ShowRequested) => {
-                let _ = window.try_send(WindowAction::Show);
+                ask(Ask::Show);
                 continue;
             }
             Ok(ServiceEvent::AppSettingsChanged) => {
-                let _ = window.try_send(WindowAction::SettingsChanged);
+                ask(Ask::SettingsChanged);
                 continue;
             }
             Ok(ServiceEvent::ExitRequested) => {
-                let _ = window.try_send(WindowAction::Exit);
+                ask(Ask::Exit);
                 continue;
             }
             Ok(ServiceEvent::Achievements(list)) => BackendEvent::Achievements(list),
@@ -128,10 +139,11 @@ impl Backend for LiveBackend {
     }
 
     fn install_update(&self, minimized: bool) -> Call<()> {
+        let words = self.fault_words;
         self.call(async move |s| {
             s.install_update(service::update::Relaunch { minimized })
                 .await
-                .map_err(|f| anyhow::anyhow!(crate::views::settings::updates::fault_words(&f)))
+                .map_err(|f| anyhow::anyhow!(words(&f)))
         })
     }
 
@@ -922,7 +934,7 @@ fn snapshot(services: &Services, s: &core::Snapshot) -> Snapshot {
     out
 }
 
-fn convert_snapshot(
+pub(crate) fn convert_snapshot(
     s: &core::Snapshot,
     quiet_upload_bps: u64,
     (dht, utp): (bool, bool),
@@ -1038,7 +1050,7 @@ fn convert_snapshot(
     }
 }
 
-fn torrent(t: &core::TorrentRow, content: &str) -> Torrent {
+pub(crate) fn torrent(t: &core::TorrentRow, content: &str) -> Torrent {
     use core::SeedState;
     let (state, check_fraction) = match t.state {
         SeedState::WaitingAdapter => (StateName::WaitingAdapter, None),
@@ -1152,64 +1164,6 @@ fn torrent(t: &core::TorrentRow, content: &str) -> Torrent {
             "app" => ContentHint::App,
             _ => ContentHint::Other,
         },
-    }
-}
-
-impl From<core::Kind> for Kind {
-    fn from(value: core::Kind) -> Self {
-        match value {
-            core::Kind::Air => Self::Air,
-            core::Kind::Intake => Self::Intake,
-        }
-    }
-}
-
-impl From<Kind> for core::Kind {
-    fn from(value: Kind) -> Self {
-        match value {
-            Kind::Air => Self::Air,
-            Kind::Intake => Self::Intake,
-        }
-    }
-}
-
-impl From<core::SpeedMode> for SpeedMode {
-    fn from(value: core::SpeedMode) -> Self {
-        match value {
-            core::SpeedMode::Full => Self::Full,
-            core::SpeedMode::Quiet => Self::Quiet,
-        }
-    }
-}
-
-impl From<SpeedMode> for core::SpeedMode {
-    fn from(value: SpeedMode) -> Self {
-        match value {
-            SpeedMode::Full => Self::Full,
-            SpeedMode::Quiet => Self::Quiet,
-        }
-    }
-}
-
-impl From<core::EncryptionMode> for Encryption {
-    fn from(value: core::EncryptionMode) -> Self {
-        match value {
-            core::EncryptionMode::Prefer => Self::Prefer,
-            core::EncryptionMode::Require => Self::Require,
-            core::EncryptionMode::Allow => Self::Allow,
-            core::EncryptionMode::Off => Self::Off,
-        }
-    }
-}
-
-impl From<Encryption> for core::EncryptionMode {
-    fn from(value: Encryption) -> Self {
-        match value {
-            Encryption::Prefer => Self::Prefer,
-            Encryption::Require => Self::Require,
-            Encryption::Allow => Self::Allow,
-            Encryption::Off => Self::Off,
-        }
     }
 }
 
@@ -1735,8 +1689,8 @@ mod tests {
             assert!(services.send(ServiceEvent::ExitRequested).is_ok());
             assert!(services.send(ServiceEvent::RssChanged).is_ok());
             drop(services);
-            relay(source, tx, window, |_| unreachable!()).await;
-            assert_eq!(actions.recv().await.unwrap(), WindowAction::Exit);
+            relay(source, tx, move |a| window.try_send(a).unwrap(), |_| unreachable!()).await;
+            assert_eq!(actions.recv().await.unwrap(), Ask::Exit);
             assert!(matches!(events.recv().await, Ok(BackendEvent::RssChanged)));
         });
     }

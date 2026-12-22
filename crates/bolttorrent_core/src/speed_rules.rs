@@ -60,6 +60,7 @@ impl PeerRules {
     }
 
     /// The rules a session gets.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn for_session(&self, kind: Kind) -> librqbit::PeerRulesConfig {
         let n = |v: Option<u32>| v.map(|v| v as usize);
         librqbit::PeerRulesConfig {

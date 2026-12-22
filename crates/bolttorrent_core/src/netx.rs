@@ -9,7 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, ensure};
-use librqbit::{EnvProxy, HttpRoute};
+use crate::rq::{EnvProxy, HttpRoute};
 use serde::{Deserialize, Serialize};
 
 use crate::store::TrackerEntry;
@@ -175,7 +175,7 @@ pub fn http_route(
 }
 
 /// What the extras are doing now, for the window.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct NetExtrasStatus {
     /// The trackers last fetched from `add_trackers_url`.
     pub url_trackers: usize,
@@ -192,7 +192,7 @@ pub struct NetExtrasStatus {
     pub tracker_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct NetExtrasView {
     pub settings: NetExtras,
     pub status: NetExtrasStatus,
@@ -418,6 +418,7 @@ fn prefix_len(from: IpAddr, to: IpAddr) -> Option<u32> {
     (aligned && host_bits <= width).then_some(width - host_bits)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The single addresses and the ranges of a ban list; lines that do not read are skipped.
 pub fn split_bans(list: &[String]) -> (Vec<IpAddr>, librqbit::IpRanges) {
     let mut ips = Vec::new();

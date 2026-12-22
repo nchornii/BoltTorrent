@@ -17,5 +17,12 @@ sha1-ring = ["aws-lc-rs"]
 
 [dependencies]
 assert_cfg.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 crypto-hash = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+
+# a browser has neither OpenSSL nor aws-lc
+[target.'cfg(target_family = "wasm")'.dependencies]
+sha1 = "0.10"
+sha2 = "0.10"

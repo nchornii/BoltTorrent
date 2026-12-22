@@ -367,11 +367,16 @@ impl SettingsView {
             // A Mac keeps no such page of its settings: the switches above are all there is.
             .rows((!cfg!(target_os = "macos")).then_some(default_apps));
 
-        div()
-            .flex()
-            .flex_col()
-            .child(interface.build(p))
-            .child(startup.build(p))
+        let page = div().flex().flex_col().child(interface.build(p));
+        if cfg!(target_family = "wasm") {
+            // The rest is about a program with a window on this computer; the server's new
+            // versions come as a new image.
+            return page
+                .child(confirm.build(p))
+                .child(window_group.build(p))
+                .child(torrents.build(p));
+        }
+        page.child(startup.build(p))
             .child(self.updates(app, p, cx).build(p))
             .child(files.build(p))
             .child(confirm.build(p))

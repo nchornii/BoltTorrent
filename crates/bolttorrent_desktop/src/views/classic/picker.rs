@@ -3,7 +3,8 @@
 //! lifts under the mouse; ← and → move between them, Enter picks. The pick is saved, the window
 //! turns into the chosen layout and the choice fades away over it.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gpui_kit::{
     AsyncApp, Context, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _,

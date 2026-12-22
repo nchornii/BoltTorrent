@@ -11,14 +11,14 @@
 //! another, and never again. Another period or direction is simply there (the owner's rule for
 //! switches), and so is new data.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
-
+use std::{cell::Cell, rc::Rc};
 use chrono::Datelike as _;
 use gpui_kit::{
     Bounds, Context, DispatchPhase, Div, FontWeight, Hsla, InteractiveElement as _,
     MouseMoveEvent, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
     Window, canvas, div, prelude::FluentBuilder as _, px,
 };
+use web_time::Instant;
 
 use crate::{format, i18n::L, motion, prefs::Flow, theme, views::tablo::meters::Snap};
 

@@ -350,7 +350,7 @@ pub fn preferences(state: &AppState) -> Map<String, Value> {
     })));
     m.extend(obj(json!({
         // Connection
-        "listen_port": s.intake_port.map_or(0, i64::from),
+        "listen_port": s.intake_port.or(state.engine.fixed_ports().1).map_or(0, i64::from),
         "random_port": false,
         "upnp": s.intake_upnp,
         "upnp_lease_duration": 0,
@@ -1050,7 +1050,8 @@ async fn set_preferences_now(ctx: &mut Ctx<'_>) -> ApiResult {
 
     // ---- Intake's network
     if let Some(port) = j.i64("listen_port")
-        && s.intake_port.map(i64::from) != Some(port)
+        // As `preferences` tells it: a client that sends all of them back changes nothing
+        && s.intake_port.or(engine.fixed_ports().1).map(i64::from) != Some(port)
         && port > 0
     {
         // Intake's port alone: Air keeps its port and goes on seeding

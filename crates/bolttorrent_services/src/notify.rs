@@ -8,13 +8,11 @@ use std::{
 
 use bolttorrent_core::{Event, Kind};
 
-use crate::{
-    ServiceEvent,
-    alerts::Alerts,
-    state::{AfterDone, AppSettings, AppState},
-    update::UpdateMode,
-};
+use crate::{alerts::Alerts, state::AfterDone, state::AppSettings, update::UpdateMode};
+#[cfg(not(target_family = "wasm"))]
+use crate::{ServiceEvent, state::AppState};
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "macos")]
 use crate::mac::toast as tauri_winrt_notification;
 
@@ -245,6 +243,7 @@ pub fn program_warning(template: &str) -> Option<&'static str> {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A plain notification (the alerts of `alerts.rs`); nothing in background checks.
 pub(crate) fn show(state: &AppState, title: &'static str, text: String) {
     if state.background || cfg!(test) {
@@ -263,6 +262,7 @@ fn icon_file(data_dir: &Path) -> PathBuf {
 
 pub const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(any(windows, target_os = "macos"))]
 fn make_toast(title: &str, text: &str, icon: Option<&Path>) -> tauri_winrt_notification::Toast {
     use tauri_winrt_notification::{IconCrop, Toast};
@@ -273,6 +273,7 @@ fn make_toast(title: &str, text: &str, icon: Option<&Path>) -> tauri_winrt_notif
     t
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(any(windows, target_os = "macos"))]
 fn show_toast(t: tauri_winrt_notification::Toast) {
     if let Err(e) = t.show() {
@@ -280,14 +281,17 @@ fn show_toast(t: tauri_winrt_notification::Toast) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(any(windows, target_os = "macos"))]
 fn toast(title: &str, text: &str, icon: Option<&Path>) {
     show_toast(make_toast(title, text, icon));
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(not(any(windows, target_os = "macos")))]
 fn toast(_title: &str, _text: &str, _icon: Option<&Path>) {}
 
+#[cfg(not(target_family = "wasm"))]
 #[cfg(any(windows, target_os = "macos"))]
 pub fn on_disk_guard(state: &AppState, volume: &str) {
     if !state.alerts.get().show {
@@ -307,6 +311,7 @@ pub fn on_disk_guard(state: &AppState, volume: &str) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Whether any notification may come, so that Windows must know the sender.
 pub fn wants_sender(s: &AppSettings, a: &Alerts) -> bool {
     a.show
@@ -321,15 +326,18 @@ pub fn wants_sender(s: &AppSettings, a: &Alerts) -> bool {
             || a.tracker_errors)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Brings the sender's registration in line with the settings as they are now.
 pub fn sync_sender(state: &AppState) {
     let on = wants_sender(&state.settings.lock(), &state.alerts.get());
     register_sender(state, on);
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn register_sender(state: &AppState, on: bool) {
-    // macOS knows the app by itself, and asks the user about the first notification.
-    if state.background || cfg!(test) || cfg!(target_os = "macos") {
+    // Only Windows has one: macOS knows the app by itself, and asks the user about the first
+    // notification.
+    if state.background || cfg!(test) || !cfg!(windows) {
         return;
     }
     let root = crate::winint::Root::user();
@@ -350,6 +358,7 @@ fn register_sender(state: &AppState, on: bool) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn on_adapter_lost(state: &AppState) {
     if state.background
         || cfg!(test)
@@ -373,6 +382,7 @@ fn adapter_lost_text(adapter: &str, l: Translate) -> String {
     .replace("{}", adapter)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The countdown to sleep, shutdown or quitting has started: said by Windows too, as the window
 /// with its own countdown may be in the tray. "Cancel" stops this countdown and no later one.
 /// With notifications off the window itself comes up.
@@ -436,6 +446,7 @@ fn after_done_text(action: AfterDone, l: Translate) -> Option<&'static str> {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// .torrent files of a watch folder that could not be added, said once for a round.
 pub fn on_watch_failed(state: &AppState, names: &[String]) {
     if names.is_empty() || !state.alerts.get().show {
@@ -462,6 +473,7 @@ fn watch_failed_text(names: &[String], l: Translate) -> String {
     text.replace("{}", &what)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A download finished: tell the user, run their program and send the e-mail, as the settings
 /// say. With a folder for finished downloads the engine reports the download once its move is
 /// over, so %D and %F are in the new folder; when the move failed, in the old one.

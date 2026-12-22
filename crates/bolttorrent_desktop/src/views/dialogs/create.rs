@@ -336,12 +336,12 @@ impl CreateView {
     }
 
     fn pick(&mut self, folder: bool, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::paths(PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
@@ -442,7 +442,7 @@ impl CreateView {
             "release".to_owned()
         };
         let file = format!("{}.torrent", file_safe(&base));
-        let rx = cx.prompt_for_new_path(&downloads_dir(), Some(&file));
+        let rx = crate::pick::place(&downloads_dir(), &file, cx);
         let model = self.model.clone();
         let mut req = CreateRequest {
             path: self.path.clone(),

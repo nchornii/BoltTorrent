@@ -1056,6 +1056,10 @@ impl PaletteView {
                 PaletteAction::ResumeAll(m.scope()),
             ),
         ];
+        // A page has one window.
+        if cfg!(target_family = "wasm") {
+            action_defs.retain(|a| !matches!(a.4, PaletteAction::ToggleMini | PaletteAction::Detach(_)));
+        }
 
         // Only while there is something to mend, and then first.
         if fixes_n > 0 {

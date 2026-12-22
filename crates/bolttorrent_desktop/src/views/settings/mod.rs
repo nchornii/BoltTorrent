@@ -58,8 +58,9 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
@@ -414,6 +415,10 @@ fn section_often(
 ) -> Vec<(&'static str, &'static str)> {
     use SettingsSection::*;
     match s {
+        General if cfg!(target_family = "wasm") => vec![
+            ("set-lang-row", L("Language", "Язык")),
+            ("set-confirm-remove", L("Confirmations", "Подтверждения")),
+        ],
         General => vec![
             ("set-lang-row", L("Language", "Язык")),
             ("set-tray", L("Close to the tray", "Закрывать в трей")),
@@ -1897,12 +1902,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::paths(PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         // The row that asked: the change made after the picker is named after it.
         let asker = ui::touched();

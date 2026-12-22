@@ -9,11 +9,9 @@ use bolttorrent_core::Source;
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::{
-    plugins::{self, SearchPlugin},
-    search::Hit,
-    state::AppState,
-};
+use crate::{plugins::self, plugins::SearchPlugin, search::Hit};
+#[cfg(not(target_family = "wasm"))]
+use crate::state::AppState;
 
 /// One search engine as `search/plugins` lists it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -84,6 +82,7 @@ pub trait SearchRun: Send + Sync {
     fn stop(&self);
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub trait SearchProvider: Send + Sync {
     fn plugins(&self, state: Arc<AppState>) -> SearchFuture<Vec<WebSearchPlugin>>;
     /// `category`: "all" or one of qBittorrent's category ids.
@@ -186,6 +185,7 @@ fn plugin_ids(list: &[SearchPlugin], names: &[String]) -> anyhow::Result<Vec<Str
         .collect()
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Run {
     state: Arc<AppState>,
     /// The plugins' search in `crate::plugins`, and the site of each plugin.
@@ -195,6 +195,7 @@ struct Run {
     torznab_task: Option<tokio::task::AbortHandle>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl SearchRun for Run {
     fn results(&self) -> (Vec<WebSearchResult>, bool) {
         let (mut out, mut running) = self.torznab.lock().clone();
@@ -226,6 +227,7 @@ impl SearchRun for Run {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl SearchProvider for BoltTorrent {
     fn plugins(&self, state: Arc<AppState>) -> SearchFuture<Vec<WebSearchPlugin>> {
         Box::pin(async move {

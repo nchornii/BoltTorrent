@@ -1370,7 +1370,7 @@ pub fn save_torrent_dialog<V: 'static>(
     cx: &mut Context<V>,
 ) {
     let file = format!("{}.torrent", file_safe(name));
-    let rx = cx.prompt_for_new_path(&dir, Some(&file));
+    let rx = crate::pick::own_place(&dir, &file, cx);
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let what = L(
             "Couldn't save the .torrent",
@@ -1412,12 +1412,12 @@ pub fn move_storage_dialog<V: 'static>(
     on_moving: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) {
-    let rx = cx.prompt_for_paths(PathPromptOptions {
+    let rx = crate::pick::paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
         prompt: None,
-    });
+    }, cx);
     cx.spawn(async move |this: WeakEntity<V>, cx: &mut AsyncApp| {
         let picked = match rx.await {
             Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -1527,7 +1527,7 @@ pub fn save_torrents_dialog<V: 'static>(
     if torrents.is_empty() {
         return;
     }
-    let rx = cx.prompt_for_paths(folder_prompt(None));
+    let rx = crate::pick::own_folder(folder_prompt(None), cx);
     let b = model.read(cx).backend();
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let Some(dir) = picked_folder(rx, &model, cx).await else {
@@ -1576,7 +1576,7 @@ pub fn to_folder_dialog<V: 'static>(
     if hashes.is_empty() {
         return;
     }
-    let rx = cx.prompt_for_paths(folder_prompt(None));
+    let rx = crate::pick::paths(folder_prompt(None), cx);
     let b = model.read(cx).backend();
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let Some(dir) = picked_folder(rx, &model, cx).await else {

@@ -10,13 +10,17 @@ use std::{
 
 use anyhow::Context;
 use bolttorrent_core::{AddRequest, Kind, Source};
+#[cfg(not(target_family = "wasm"))]
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
 
-use crate::{state::AppState, wire};
+#[cfg(not(target_family = "wasm"))]
+use crate::wire;
+#[cfg(not(target_family = "wasm"))]
+use crate::state::AppState;
 
 /// Who may use a listener: the player listener needs the random token in the path; the API
 /// listener serves rqbit's paths too.
@@ -52,6 +56,7 @@ pub fn token() -> String {
         .collect()
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Starts the player listener on a random loopback port.
 pub async fn start_player(
     state: Arc<AppState>,
@@ -65,6 +70,7 @@ pub async fn start_player(
     ))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Reserve a new port before committing the settings or stopping the old listener.
 pub async fn bind_api(port: u16) -> anyhow::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -72,6 +78,7 @@ pub async fn bind_api(port: u16) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("Port 127.0.0.1:{port} is in use"))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn start_api(state: Arc<AppState>, listener: TcpListener, token: String) -> JoinHandle<()> {
     state
         .rt
@@ -79,6 +86,7 @@ pub fn start_api(state: Arc<AppState>, listener: TcpListener, token: String) -> 
         .spawn(serve(listener, state, Door::Api, token))
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn serve(listener: TcpListener, state: Arc<AppState>, door: Door, token: String) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
@@ -134,6 +142,7 @@ fn local_host(value: &str) -> bool {
         )
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn read_request(stream: &mut BufReader<TcpStream>) -> anyhow::Result<Request> {
     let mut line = String::new();
     stream.read_line(&mut line).await?;
@@ -182,6 +191,7 @@ async fn read_request(stream: &mut BufReader<TcpStream>) -> anyhow::Result<Reque
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn reply(
     stream: &mut BufReader<TcpStream>,
     status: &str,
@@ -223,6 +233,7 @@ fn or_refuse<T>(status: &'static str, r: anyhow::Result<T>) -> anyhow::Result<T>
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn json(stream: &mut BufReader<TcpStream>, v: &impl serde::Serialize) -> anyhow::Result<()> {
     reply(
         stream,
@@ -258,6 +269,7 @@ pub fn is_media(name: &str) -> bool {
     mime(name) != "application/octet-stream"
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A playlist of a torrent's playable files, for VLC and similar players.
 pub fn playlist(
     state: &AppState,
@@ -292,6 +304,7 @@ impl Drop for Playing<'_> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn stream_file(
     stream: &mut BufReader<TcpStream>,
     state: &AppState,
@@ -353,6 +366,7 @@ async fn stream_file(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn handle(
     stream: TcpStream,
     state: &Arc<AppState>,
@@ -373,6 +387,7 @@ async fn handle(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn answer(
     stream: &mut BufReader<TcpStream>,
     req: Request,

@@ -17,9 +17,12 @@ use anyhow::bail;
 use chrono::{Datelike, Timelike};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
 use tokio::sync::Notify;
 
-use crate::{files, state::AppState};
+use crate::files;
+#[cfg(not(target_family = "wasm"))]
+use crate::state::AppState;
 
 /// Limits in KiB/s as the engine takes them: None (or 0) = unlimited.
 pub type Limits = (Option<u32>, Option<u32>);
@@ -147,12 +150,14 @@ pub fn step(st: &mut Applied, sched: &Schedule, inside: bool, current: Limits) -
     Step::Nothing
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct Scheduler {
     file: PathBuf,
     applied: Mutex<Applied>,
     pub wake: Notify,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Scheduler {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join("schedule.json");
@@ -165,13 +170,14 @@ impl Scheduler {
 }
 
 /// The schedule's hours are on: the limits that come back after them, and when.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ScheduleNow {
     pub normal: Limits,
     /// "HH:MM"; None when the hours are the whole day.
     pub until: Option<String>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Scheduler {
     pub fn now(&self, sched: &Schedule) -> Option<ScheduleNow> {
         let st = self.applied.lock();
@@ -206,6 +212,7 @@ fn now_local() -> (u8, u32) {
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// One look at the clock: applies or restores the limits when the window opens or closes.
 pub async fn tick(state: &Arc<AppState>) {
     let sched = state.settings.lock().schedule.clone();
@@ -257,6 +264,7 @@ pub async fn tick(state: &Arc<AppState>) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Looks at the clock every 20 seconds and whenever the settings change.
 pub async fn run(state: Arc<AppState>) {
     loop {

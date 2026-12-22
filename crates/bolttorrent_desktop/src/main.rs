@@ -23,6 +23,7 @@ mod model_chart;
 mod model_update;
 mod motion;
 mod prefs;
+#[cfg(not(target_family = "wasm"))]
 #[path = "../../recover_list.rs"]
 mod recover_list;
 mod present;
@@ -35,21 +36,39 @@ mod theme;
 mod tray;
 mod trouble;
 mod views;
+#[cfg(target_family = "wasm")]
+mod web;
 
 #[cfg(test)]
 mod input_tests;
 
 use std::{ffi::OsString, path::Path, sync::Arc, time::Duration};
 
+#[cfg(not(target_family = "wasm"))]
 use bolttorrent_core::{Config, SystemProbe};
+#[cfg(not(target_family = "wasm"))]
 use bolttorrent_services::{Logging, Services};
 
+#[cfg(not(target_family = "wasm"))]
 use api::{
     demo::{DemoBackend, DemoOptions},
-    live::LiveBackend,
+    live::{Ask, LiveBackend},
 };
+#[cfg(not(target_family = "wasm"))]
 use tray::WindowAction;
 
+#[cfg(target_family = "wasm")]
+mod page;
+#[cfg(any(test, target_family = "wasm"))]
+mod web_texts;
+mod pick;
+
+#[cfg(target_family = "wasm")]
+fn main() {
+    web::main();
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn main() {
     #[cfg(target_os = "macos")]
     sys::path_of_a_shell();
@@ -107,7 +126,15 @@ fn main() {
 }
 
 fn run_options(args: cli::Args, prefs_path: Option<std::path::PathBuf>) -> app::RunOptions {
-    let mut prefs = prefs::Prefs::load_from(prefs_path.as_deref());
+    let prefs = prefs::Prefs::load_from(prefs_path.as_deref());
+    run_options_with(args, prefs, prefs_path)
+}
+
+fn run_options_with(
+    args: cli::Args,
+    mut prefs: prefs::Prefs,
+    prefs_path: Option<std::path::PathBuf>,
+) -> app::RunOptions {
     // `--lang` and `--theme` are for this run: the saved choice changes only in Settings.
     if let Some(l) = args.lang {
         prefs.lang = l;
@@ -152,10 +179,12 @@ fn run_options(args: cli::Args, prefs_path: Option<std::path::PathBuf>) -> app::
             acts: args.acts,
         }),
         shot_delay: Duration::from_millis(args.shot_delay_ms),
+        #[cfg(not(target_family = "wasm"))]
         live: None,
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     let config_path = args
         .config
@@ -247,7 +276,21 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     let offscreen = args.offscreen;
     let services = Services::new(engine, handle.clone(), &config_path, logging, offscreen);
     let (win_tx, win_rx) = async_channel::unbounded::<WindowAction>();
-    let backend = LiveBackend::new(services.clone(), handle.clone(), win_tx.clone());
+    let backend = LiveBackend::new(
+        services.clone(),
+        handle.clone(),
+        {
+            let win_tx = win_tx.clone();
+            move |ask| {
+                let _ = win_tx.try_send(match ask {
+                    Ask::Show => WindowAction::Show,
+                    Ask::SettingsChanged => WindowAction::SettingsChanged,
+                    Ask::Exit => WindowAction::Exit,
+                });
+            }
+        },
+        views::settings::updates::fault_words,
+    );
     let starts_minimized =
         cfg!(any(windows, target_os = "macos"))
             && !offscreen
@@ -310,6 +353,7 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     result
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn route_launch(
     items: Vec<String>,
     services: &Services,

@@ -15,13 +15,15 @@ use bolttorrent_core::{Event, EventKind, TorrentRow};
 use serde::{Deserialize, Serialize};
 
 pub use crate::mailer::MailSecurity;
+use crate::files::{self, now_unix};
+#[cfg(not(target_family = "wasm"))]
 use crate::{
     dpapi,
-    files::{self, now_unix},
     mailer::{self, Outgoing},
     programs,
-    state::AppState,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::state::AppState;
 
 fn yes() -> bool {
     true
@@ -89,6 +91,7 @@ pub struct AlertStore {
     told: Mutex<HashMap<(String, u8), u64>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl AlertStore {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join("alerts.json");
@@ -151,6 +154,7 @@ impl AlertStore {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The message to send with these settings (`password`: a new one typed in the window, else the
 /// saved one).
 pub fn outgoing(mail: &Mail, password: Option<&str>) -> anyhow::Result<Outgoing> {
@@ -257,6 +261,7 @@ pub fn done_mail(row: &TorrentRow) -> (String, String) {
     (subject, body)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Sends the completion mail when it is on; runs on the runtime, never blocks the caller.
 pub fn mail_done(state: &Arc<AppState>, row: &TorrentRow) {
     let a = state.alerts.get();
@@ -277,6 +282,7 @@ pub fn mail_done(state: &Arc<AppState>, row: &TorrentRow) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// "Send test e-mail": with the settings as the window has them now (`password`: one typed
 /// there, else the saved one). Returns whom it went to.
 pub async fn test_mail(mail: Mail, password: Option<String>) -> anyhow::Result<String> {
@@ -296,6 +302,7 @@ pub async fn test_mail(mail: Mail, password: Option<String>) -> anyhow::Result<S
     Ok(o.to.join(", "))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// An event the alerts care about: a notification and the "on added" program, as set.
 pub fn on_event(state: &Arc<AppState>, e: &Event) {
     if state.background || cfg!(test) {
@@ -355,6 +362,7 @@ pub fn on_event(state: &Arc<AppState>, e: &Event) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub fn alerts(&self) -> Alerts {
         self.state.alerts.for_window()

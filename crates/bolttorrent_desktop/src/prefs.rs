@@ -328,6 +328,13 @@ fn first_lang() -> Lang {
     if crate::sys::speaks_russian() {
         return Lang::Ru;
     }
+    #[cfg(target_family = "wasm")]
+    if web_sys::window()
+        .and_then(|w| w.navigator().language())
+        .is_some_and(|l| l.starts_with("ru"))
+    {
+        return Lang::Ru;
+    }
     Lang::default()
 }
 

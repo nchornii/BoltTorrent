@@ -392,7 +392,7 @@ pub struct Toast {
     pub tone: ToastTone,
     pub action: Option<ToastAction>,
     /// When it came and how many seconds it stays (0: until closed), for its countdown dots.
-    pub born: std::time::Instant,
+    pub born: web_time::Instant,
     pub ttl: u32,
     /// Only power countdowns show live seconds and require an explicit Cancel button.
     pub power: Option<AfterDone>,
@@ -676,13 +676,13 @@ pub struct AppModel {
     remembered: Option<String>,
     /// The free space of the download folder's disk, for the line over the empty Intake
     /// (`free_space_of`): the folder asked about, the answer once it came, when it was asked.
-    free: Option<(String, Option<u64>, std::time::Instant)>,
+    free: Option<(String, Option<u64>, web_time::Instant)>,
     /// The remembered folder of the add dialogs and whether it was there at the last look
     /// (`check_add_folder`).
     add_folder_there: Option<(String, bool)>,
     /// Torrents of qBittorrent on this computer that are not here yet, for the line over the
     /// empty Intake (`qb_waiting`), and when it was asked.
-    qb_fresh: Option<(usize, std::time::Instant)>,
+    qb_fresh: Option<(usize, web_time::Instant)>,
 }
 
 /// Settings → Network's row of Air's adapter, where «Выбрать адаптер» leads
@@ -1177,7 +1177,7 @@ impl AppModel {
                 let due = crate::views::session_ctl::take_snapshot(
                     &mut self.win.snap_at,
                     every,
-                    std::time::Instant::now(),
+                    web_time::Instant::now(),
                 );
                 if !news && !due {
                     self.settle_engine_edits();
@@ -2886,8 +2886,8 @@ impl AppModel {
     /// Counts what each unfinished download received since the last snapshot (`Received`);
     /// one that finished or left is forgotten.
     pub(crate) fn note_received(&mut self, s: &Snapshot) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let fetching = |t: &&Torrent| t.kind == Kind::Intake && !t.finished;
         let still: HashSet<&str> = s
@@ -3038,7 +3038,7 @@ impl AppModel {
             None => (0, false),
         };
         if !fresh {
-            self.qb_fresh = Some((known, std::time::Instant::now()));
+            self.qb_fresh = Some((known, web_time::Instant::now()));
             let call = self.backend.qb_look();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 if let Ok(look) = call.await {
@@ -3071,7 +3071,7 @@ impl AppModel {
             _ => (None, false),
         };
         if !fresh {
-            self.free = Some((folder.to_owned(), known, std::time::Instant::now()));
+            self.free = Some((folder.to_owned(), known, web_time::Instant::now()));
             let call = self.backend.free_space(folder);
             let asked = folder.to_owned();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -3138,7 +3138,7 @@ impl AppModel {
         let path = std::path::PathBuf::from(&folder);
         let look = cx
             .background_executor()
-            .spawn(async move { path.is_dir() });
+            .spawn(async move { cfg!(target_family = "wasm") || path.is_dir() });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let there = look.await;
             let _ = this.update(cx, |m, _| {
@@ -3482,7 +3482,7 @@ impl AppModel {
             text: text.into(),
             tone,
             action,
-            born: std::time::Instant::now(),
+            born: web_time::Instant::now(),
             ttl,
             power: None,
             awards: Vec::new(),
@@ -3755,8 +3755,8 @@ pub fn engine_options_of(s: &EngineSettings) -> EngineOptions {
 
 /// Now, in unix seconds.
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 

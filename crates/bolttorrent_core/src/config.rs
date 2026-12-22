@@ -194,11 +194,18 @@ pub const EXAMPLE_DIR: &str = if cfg!(target_os = "macos") {
 };
 
 impl Config {
-    /// `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent` (or
+    /// `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent`; Linux:
+    /// `$XDG_CONFIG_HOME/bolttorrent`, else `~/.config/bolttorrent` (or
     /// `./bolttorrent-data` when the system does not say where that is).
     pub fn default_dir() -> PathBuf {
         let base = if cfg!(target_os = "macos") {
             std::env::home_dir().map(|h| h.join("Library/Application Support/BoltTorrent"))
+        } else if cfg!(target_os = "linux") {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
+                .map(|p| p.join("bolttorrent"))
         } else {
             std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("bolttorrent"))
         };

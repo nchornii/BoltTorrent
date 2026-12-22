@@ -9,11 +9,18 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use bolttorrent_core::{Engine, Kind, PauseReason, SeedState, Snapshot, TorrentRow};
+use bolttorrent_core::{Kind, PauseReason, SeedState, Snapshot, TorrentRow};
+#[cfg(not(target_family = "wasm"))]
+use bolttorrent_core::Engine;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
 use tokio::sync::{OnceCell, broadcast};
 
-use crate::{ServiceEvent, content::ContentCache, schedule::Schedule, sys};
+use crate::schedule::Schedule;
+#[cfg(not(target_family = "wasm"))]
+use crate::content::ContentCache;
+#[cfg(not(target_family = "wasm"))]
+use crate::{ServiceEvent, sys};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -209,6 +216,7 @@ static WINDOW_JSON_LOCK: Mutex<()> = Mutex::new(());
 
 /// Atomically updates `window.json` while keeping every unknown key intact. Fails instead of
 /// dropping keys if an existing file cannot be read or parsed.
+#[cfg(not(target_family = "wasm"))]
 pub fn update_window_json(
     path: &Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
@@ -231,6 +239,48 @@ pub fn update_window_json(
     bolttorrent_core::store::save_json(path, &map)
 }
 
+/// What `update_window_json` works on in a browser, and who hears what changed.
+#[cfg(target_family = "wasm")]
+type Kept = (serde_json::Map<String, serde_json::Value>, Box<dyn Fn(WindowKeys) + Send>);
+#[cfg(target_family = "wasm")]
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// Keys of `window.json` with their new values; None for one that goes.
+pub type WindowKeys = std::collections::BTreeMap<String, Option<serde_json::Value>>;
+
+/// In a browser `window.json` is on the server: `saved` is what it holds, `send` takes what
+/// the window changes in it.
+#[cfg(target_family = "wasm")]
+pub fn keep_window_json(
+    saved: serde_json::Map<String, serde_json::Value>,
+    send: impl Fn(WindowKeys) + Send + 'static,
+) {
+    *KEPT.lock() = Some((saved, Box::new(send)));
+}
+
+#[cfg(target_family = "wasm")]
+pub fn update_window_json(
+    _: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> anyhow::Result<()> {
+    let mut kept = KEPT.lock();
+    let Some((map, send)) = kept.as_mut() else {
+        return Ok(());
+    };
+    let before = map.clone();
+    edit(map);
+    let mut changed: WindowKeys = map
+        .iter()
+        .filter(|(k, v)| before.get(*k) != Some(*v))
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .collect();
+    changed.extend(before.keys().filter(|k| !map.contains_key(*k)).map(|k| (k.clone(), None)));
+    if !changed.is_empty() {
+        send(changed);
+    }
+    Ok(())
+}
+
 /// `window.json` before the services start, whatever can be read of it.
 fn peek(data_dir: &Path) -> Saved {
     std::fs::read(data_dir.join("window.json"))
@@ -248,6 +298,7 @@ pub fn saved_update_mode(data_dir: &Path) -> crate::update::UpdateMode {
     peek(data_dir).behaviour.unwrap_or_default().updates
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub rt: tokio::runtime::Handle,
@@ -298,6 +349,7 @@ fn default_download_dir() -> String {
         .to_string()
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl AppState {
     pub fn new(
         engine: Arc<Engine>,
@@ -651,6 +703,7 @@ impl Completion {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Starts the countdown when Intake is up and the last download has finished.
 pub fn watch_after_done(state: &Arc<AppState>, snap: &Snapshot) {
     // Settings before completion, as in store_settings. Never hold either across the wait.
@@ -688,6 +741,7 @@ pub fn watch_after_done(state: &Arc<AppState>, snap: &Snapshot) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// What the countdown ends with, once: the choice is "nothing" again first.
 async fn carry_out(state: &Arc<AppState>, action: AfterDone) {
     state.after_done_used();

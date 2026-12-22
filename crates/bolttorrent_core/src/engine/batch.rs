@@ -4,47 +4,6 @@
 
 use super::*;
 
-/// What a command on many torrents did.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Batch {
-    /// The torrents it changed, by info hash.
-    pub done: Vec<String>,
-    /// Of these, the finished ones that had reached a share limit and now seed without any.
-    pub unlimited: Vec<String>,
-    /// The torrents it could not be done to, each with the reason.
-    pub failed: Vec<(String, String)>,
-    /// Of `done`, the removed ones some of whose files could not be deleted, each with what
-    /// stays and why ("Removed from the list, but ...").
-    pub left: Vec<(String, String)>,
-}
-
-impl Batch {
-    fn fail(&mut self, hash: &str, error: &anyhow::Error) {
-        self.failed.push((hash.to_owned(), format!("{error:#}")));
-    }
-
-    /// The answer of a command on one torrent: its failure, if any.
-    pub fn one(self) -> anyhow::Result<Self> {
-        match self.failed.into_iter().next() {
-            Some((_, why)) => Err(anyhow!(why)),
-            None => Ok(Self {
-                failed: Vec::new(),
-                ..self
-            }),
-        }
-    }
-}
-
-/// A torrent's name in the list, category and tags, as `set_torrents_meta` takes them.
-#[derive(Debug, Clone)]
-pub struct TorrentMeta {
-    pub hash: String,
-    /// None or empty: the torrent's own name.
-    pub name: Option<String>,
-    pub category: Option<String>,
-    pub tags: Vec<String>,
-}
-
 /// Which torrents a pause or a resume is for.
 #[derive(Debug, Clone)]
 pub(super) enum Which {

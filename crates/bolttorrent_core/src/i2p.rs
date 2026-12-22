@@ -99,6 +99,7 @@ impl I2pSettings {
     }
 
     /// What Intake's session gets; None while I2P is off.
+    #[cfg(not(target_family = "wasm"))]
     pub fn session_options(&self, data_dir: &Path) -> Option<librqbit::i2p::I2pOptions> {
         self.enabled.then(|| librqbit::i2p::I2pOptions {
             sam_host: self.sam_host.trim().to_owned(),
@@ -119,7 +120,7 @@ impl I2pSettings {
 }
 
 /// What I2P is doing now.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct I2pState {
     /// I2P is on and Intake's session runs with it.
     pub active: bool,
@@ -133,12 +134,13 @@ pub struct I2pState {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct I2pView {
     pub settings: I2pSettings,
     pub state: I2pState,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// An I2P peer's address for tables: `….b32.i2p` for its stand-in `IP:port`, else as it is.
 pub fn peer_address(addr: &str) -> Option<String> {
     let sock: std::net::SocketAddr = addr.parse().ok()?;

@@ -254,7 +254,8 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
     let any = n.has_target;
     let t = n.cursor.as_ref();
     match which {
-        Menu::File => vec![
+        Menu::File => {
+            let mut v = vec![
             item(L("Add torrent…", "Добавить торрент…"), "plus", AddTorrent),
             item(
                 L("Add magnet link…", "Добавить магнет-ссылку…"),
@@ -288,7 +289,13 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
             ),
             Line::Sep,
             item(L("Quit", "Выход"), "power", Quit),
-        ],
+            ];
+            // A page is closed as any other: the server goes on without it.
+            if cfg!(target_family = "wasm") {
+                v.truncate(v.len() - 2);
+            }
+            v
+        }
         Menu::Edit => vec![
             item_if(L("Start", "Старт"), "play", StartSelected, n.can_start),
             item_if(L("Pause", "Пауза"), "pause", PauseSelected, n.can_pause),
@@ -510,6 +517,10 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 )
             },
             ];
+            // A page has one window.
+            if cfg!(target_family = "wasm") {
+                v.remove(1);
+            }
             v.extend([
             Line::Sep,
             Line::Sub {

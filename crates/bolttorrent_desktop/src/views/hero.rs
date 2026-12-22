@@ -17,8 +17,8 @@ use crate::theme::KeyStop as _;
 use std::{
     cell::Cell,
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{

@@ -14,6 +14,7 @@
 
 pub mod meta;
 pub mod python;
+#[cfg(not(target_family = "wasm"))]
 mod run;
 #[cfg(test)]
 mod with_python;
@@ -22,8 +23,10 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::Duration,
 };
+use std::time::SystemTime;
+use web_time::Instant;
 
 use anyhow::{Context as _, bail};
 use parking_lot::Mutex;
@@ -213,6 +216,7 @@ struct Stored {
     plugins: Vec<SearchPlugin>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Job {
     hits: Vec<Hit>,
     errors: Vec<IndexerError>,
@@ -221,6 +225,7 @@ struct Job {
     finished: Option<Instant>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The plugins' folder, their list and the searches under way.
 pub struct Plugins {
     root: PathBuf,
@@ -239,6 +244,7 @@ pub struct Plugins {
     route: crate::route::Route,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Plugins {
     pub fn load(data_dir: &Path) -> Self {
         let root = data_dir.join("search");
@@ -890,6 +896,7 @@ pub fn id_from_url(url: &str) -> Option<String> {
 /// Largest plugin file.
 const MAX_PLUGIN_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(not(target_family = "wasm"))]
 /// A plugin's text over https only (a redirect to plain http is refused too), read piece by
 /// piece and given up as soon as it passes `MAX_PLUGIN_BYTES`.
 async fn fetch_text(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
@@ -935,6 +942,7 @@ fn https_of(url: &str) -> Option<String> {
         .then(|| format!("https://{}", &url[7..]))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A file of a plugin update. A plain http:// address is read over https:// instead (a
 /// plugin is a program and plain http lets anyone on the way swap it); when that fails the
 /// update says it needs https rather than failing without a reason.
@@ -968,6 +976,7 @@ fn clean_downloads(dir: &Path) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub async fn search_plugins(&self, fresh_python: bool) -> PluginsView {
         self.state.plugins.view(fresh_python).await

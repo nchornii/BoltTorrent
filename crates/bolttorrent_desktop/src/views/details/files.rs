@@ -10,8 +10,9 @@ use crate::views::list::actions::RenameTorrent;
 use std::{
     collections::{BTreeSet, HashMap},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::{
     AnyElement, Context, Div, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,

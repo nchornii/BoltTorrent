@@ -13,8 +13,9 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::{
     App, Bounds, Corners, Div, Global, ParentElement as _, Pixels, RenderImage, Styled as _,

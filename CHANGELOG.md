@@ -13,6 +13,9 @@ items into the signed update file. -->
 
 ### New
 
+- BoltTorrent runs on a Linux server in Docker, with the same window in your browser: `docker/README.md`
+  tells how to set it up.
+- On a server, a script can sort finished films and shows into folders for Jellyfin and keep them seeding: `docker/README.md`.
 - “Quit BoltTorrent” closes the app when downloads finish and leaves the computer on. You have a minute to cancel.
   It applies once, in both Tablo and Classic.
 - The Web API now reports the status, working count and message for each torrent's trackers in the torrent list.
@@ -26,6 +29,7 @@ items into the signed update file. -->
 - Classic and the Web API leave torrents that are still opening or checking out of Completed.
   Unknown progress at startup appears as a dash. The Russian labels distinguish opening the list from downloading.
 - Number fields in Settings now grow to fit longer units, leaving room for the value and the cursor.
+- Choosing a file in Add Torrent now takes only .torrent files. In a browser, the file picker shows only those.
 - You can drag the scrollbar in Classic and Tablo, even in lists with thousands of torrents.
   Click above or below the thumb to move one page.
 - Before reading a block queued for upload, BoltTorrent checks that the piece is still marked as available.

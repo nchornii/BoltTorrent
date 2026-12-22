@@ -17,3 +17,8 @@ docs/internal/
 # pictures from tools\gpui-shots.ps1 and tools\gpui-film.ps1; README's own are in docs\media
 docs/screenshots/
 __pycache__/
+
+# the server's data and passwords when it runs from docker/
+/docker/config/
+/docker/downloads/
+/docker/.env

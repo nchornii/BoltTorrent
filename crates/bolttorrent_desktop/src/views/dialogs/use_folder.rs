@@ -148,7 +148,7 @@ pub fn use_folder_dialog<V: 'static>(
     if hashes.is_empty() {
         return;
     }
-    let rx = cx.prompt_for_paths(folder_prompt(Some(L("Use this folder", "Взять эту папку"))));
+    let rx = crate::pick::paths(folder_prompt(Some(L("Use this folder", "Взять эту папку"))), cx);
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let Some(dir) = picked_folder(rx, &model, cx).await else {
             return;

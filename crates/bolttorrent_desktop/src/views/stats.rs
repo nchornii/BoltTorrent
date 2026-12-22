@@ -278,7 +278,7 @@ impl StatsView {
             Flow::Down => "daily-received",
         };
         let name = format!("bolttorrent-{what}-{}.csv", Local::now().format("%Y-%m-%d"));
-        let rx = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
+        let rx = crate::pick::own_place(&downloads_dir(), &name, cx);
         let model = self.model.clone();
         cx.spawn(async move |_, cx: &mut AsyncApp| {
             let what = L(
@@ -296,7 +296,7 @@ impl StatsView {
             let shown = path.to_string_lossy().into_owned();
             let written = cx
                 .background_executor()
-                .spawn(async move { std::fs::write(&path, csv) })
+                .spawn(async move { crate::pick::write(&path, csv) })
                 .await;
             model.update(cx, |m, cx| match written {
                 Ok(()) => {

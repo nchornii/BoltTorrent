@@ -138,8 +138,9 @@ use crate::theme::KeyStop as _;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{

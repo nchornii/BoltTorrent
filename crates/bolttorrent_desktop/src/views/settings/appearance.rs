@@ -1687,7 +1687,7 @@ impl SettingsView {
             .map(|h| h.join("Documents"))
             .filter(|d| d.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let rx = cx.prompt_for_new_path(&dir, Some("bolttorrent-theme.json"));
+        let rx = crate::pick::own_place(&dir, "bolttorrent-theme.json", cx);
         let model = self.model.clone();
         cx.spawn(async move |_: WeakEntity<Self>, cx: &mut AsyncApp| {
             let path = match rx.await {
@@ -1704,7 +1704,7 @@ impl SettingsView {
             };
             let written = serde_json::to_string_pretty(&a)
                 .map_err(anyhow::Error::from)
-                .and_then(|text| std::fs::write(&path, text).map_err(anyhow::Error::from));
+                .and_then(|text| crate::pick::write(&path, text).map_err(anyhow::Error::from));
             model.update(cx, |m, cx| match written {
                 Ok(()) => {
                     let text = match lang() {
@@ -1727,12 +1727,12 @@ impl SettingsView {
     }
 
     fn import_appearance(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let rx = crate::pick::own_files(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        });
+        }, cx);
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let path = match rx.await {
@@ -1750,7 +1750,7 @@ impl SettingsView {
                 }
                 _ => return,
             };
-            let read = std::fs::read_to_string(&path)
+            let read = crate::pick::read(&path)
                 .map_err(anyhow::Error::from)
                 .and_then(|t| Appearance::from_json(&t).map_err(anyhow::Error::msg));
             match read {

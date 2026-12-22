@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// How much time the speed chart shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub enum ChartSpan {
     #[default]
     HalfHour,
@@ -142,7 +142,7 @@ pub struct Part<'a> {
 }
 
 /// A torrent's upload by the quarter of a day (`Engine::upload_days`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct UploadDays {
     /// Oldest first; the last is the current quarter so far.
     pub quarters: Vec<u64>,

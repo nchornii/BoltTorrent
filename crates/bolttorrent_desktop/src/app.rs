@@ -478,29 +478,38 @@ impl AppView {
         if !self.free(cx) {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-            return;
-        };
-        // Several links at once go to "Add links".
-        let (links, _) = crate::views::dialogs::links::parse_links(&text);
-        if links.len() > 1 {
-            let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
-            let text = text.join("\n");
-            self.model.update(cx, |m, cx| m.open_links(Some(text), cx));
-            return;
-        }
-        let Some(source) = source_of(&text) else {
-            return;
-        };
-        // The tab decides the network: a link pasted on Air is resolved only through the adapter.
-        self.model.update(cx, |m, cx| {
-            let gate = Gate {
-                kind: m.mode,
-                source: Some(source),
-            };
-            m.open_gate(Some(gate), cx)
+        let model = self.model.clone();
+        crate::pick::clipboard(cx, move |text, cx| {
+            if let Some(text) = text
+                && !model.read(cx).modal_open()
+            {
+                add_pasted(&model, &text, cx);
+            }
         });
     }
+}
+
+/// Links pasted into the window itself.
+pub(crate) fn add_pasted(model: &Entity<AppModel>, text: &str, cx: &mut App) {
+    // Several links at once go to "Add links".
+    let (links, _) = crate::views::dialogs::links::parse_links(text);
+    if links.len() > 1 {
+        let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
+        let text = text.join("\n");
+        model.update(cx, |m, cx| m.open_links(Some(text), cx));
+        return;
+    }
+    let Some(source) = source_of(text) else {
+        return;
+    };
+    // The tab decides the network: a link pasted on Air is resolved only through the adapter.
+    model.update(cx, |m, cx| {
+        let gate = Gate {
+            kind: m.mode,
+            source: Some(source),
+        };
+        m.open_gate(Some(gate), cx)
+    });
 }
 
 /// Tablo's inspector edge being dragged.
@@ -981,9 +990,11 @@ pub struct RunOptions {
     pub shot_delay: Duration,
     /// Frames while a script plays (`--film`), then quit.
     pub film: Option<crate::film::Film>,
+    #[cfg(not(target_family = "wasm"))]
     pub live: Option<LiveRun>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct LiveRun {
     pub services: bolttorrent_services::Services,
     pub rt: tokio::runtime::Handle,
@@ -998,6 +1009,7 @@ pub struct LiveRun {
     pub at_exit: Option<Box<dyn FnOnce()>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl LiveRun {
     fn sync_tray(&self, offscreen: bool, cx: &mut App) {
         cx.global_mut::<tray::Tray>()
@@ -1005,8 +1017,10 @@ impl LiveRun {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(not(target_family = "wasm"))]
 /// Opens the window and runs until it closes. Returns the exit code; on a Mac it does not return:
 /// the system ends the program once its quit callbacks have run.
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1392,7 +1406,7 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                     sys::round_window_corners(main);
                 }
                 if let Some(film) = o.film {
-                    let t0 = std::time::Instant::now();
+                    let t0 = web_time::Instant::now();
                     // The script plays on the main thread while the frames are taken
                     // on another; both count from t0.
                     let acts = film.acts.clone();
@@ -1400,7 +1414,7 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         for (at, act) in acts {
                             let due = t0 + Duration::from_millis(at);
-                            let now = std::time::Instant::now();
+                            let now = web_time::Instant::now();
                             if due > now {
                                 cx.background_executor().timer(due - now).await;
                             }
@@ -1419,11 +1433,11 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                             let mut frames = Vec::new();
                             let start = t0 + Duration::from_millis(from);
                             let end = t0 + Duration::from_millis(to);
-                            let now = std::time::Instant::now();
+                            let now = web_time::Instant::now();
                             if start > now {
                                 std::thread::sleep(start - now);
                             }
-                            while std::time::Instant::now() < end {
+                            while web_time::Instant::now() < end {
                                 let at = t0.elapsed().as_millis() as u64;
                                 match sys::grab_window(target) {
                                     Ok(f) => frames.push((at, f)),
@@ -1495,13 +1509,13 @@ async fn picture(
             })
         })
         .context("the window is gone")?;
-    let end = std::time::Instant::now() + delay;
+    let end = web_time::Instant::now() + delay;
     loop {
         window.update(cx, |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
-        if std::time::Instant::now() >= end {
+        if web_time::Instant::now() >= end {
             break;
         }
         cx.background_executor().timer(Duration::from_millis(40)).await;
@@ -1565,6 +1579,7 @@ fn show_notifications(cx: &mut App) {
     .detach();
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// What "Pause all" or "Resume all" of the tray and the taskbar could not do: in the window,
 /// or in a notification while there is no window to see it in.
 fn paused_from_the_tray(

@@ -31,6 +31,7 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+#[cfg(not(target_family = "wasm"))]
 use librqbit::{
     ManagedTorrentShared, TorrentMetadata,
     storage::{
@@ -177,6 +178,7 @@ pub(crate) fn plan_rename(
     Ok(moved)
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// A file of the torrent: where it belongs and where it is now.
 struct Place {
     /// The folder its path starts from: the torrent's, or for a while another one
@@ -191,6 +193,7 @@ struct Place {
     preallocated: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Place {
     /// Its own name in its folder, without the `.!qB` ending.
     fn full(&self) -> PathBuf {
@@ -198,6 +201,7 @@ impl Place {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// The handle of one file.
 enum Slot {
     /// Not open: opened by the next read or write.
@@ -207,8 +211,10 @@ enum Slot {
     Gone,
 }
 
+#[cfg(not(target_family = "wasm"))]
 type Slots = Vec<RwLock<Slot>>;
 
+#[cfg(not(target_family = "wasm"))]
 /// Where each file of one download is, shared by the engine and the download's storage.
 pub(crate) struct DiskLayout {
     /// The torrent's folder, where its files are unless a `Place` names another one.
@@ -231,6 +237,7 @@ pub(crate) struct DiskLayout {
     found: AtomicBool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl DiskLayout {
     pub(crate) fn new(
         folder: &Path,
@@ -652,10 +659,12 @@ impl DiskLayout {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Folders a rename into acts as if they were on another drive: the copy is tested so.
 #[cfg(test)]
 pub(crate) static OTHER_DRIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+#[cfg(not(target_family = "wasm"))]
 /// Files in another folder than the torrent's (`Seed::split`).
 impl DiskLayout {
     /// Moves file `index` from `src` to `dst`, which is in `folder`, while nothing can open it
@@ -862,6 +871,20 @@ pub(crate) fn set_len_with_room(file: &File, length: u64) -> std::io::Result<()>
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Ok(want) = i64::try_from(length)
+        && length > file.metadata()?.len()
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the File owns the live descriptor.
+        if unsafe { libc::fallocate64(file.as_raw_fd(), 0, 0, want) } != 0 {
+            let e = std::io::Error::last_os_error();
+            // Network drives and FUSE may not know it: the size alone.
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                return Err(e);
+            }
+        }
+    }
     file.set_len(length)
 }
 
@@ -873,7 +896,12 @@ pub(crate) fn is_sparse(meta: &std::fs::Metadata) -> bool {
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
         meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = meta;
+        false
+    }
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
         meta.blocks() * 512 < meta.len()
@@ -898,7 +926,7 @@ pub(crate) fn room_taken(path: &Path, length: u64) -> u64 {
             return length.min((u64::from(high) << 32) | u64::from(low));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     if let Ok(meta) = std::fs::metadata(path) {
         use std::os::unix::fs::MetadataExt as _;
         return length.min(meta.blocks() * 512);
@@ -933,7 +961,17 @@ pub fn free_room(folder: &Path) -> Option<u64> {
         let known = unsafe { libc::statfs(path.as_ptr(), &raw mut s) } == 0;
         known.then(|| s.f_bavail.saturating_mul(u64::from(s.f_bsize)))
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all zeros is a valid statvfs, the path ends with a 0.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        let known = unsafe { libc::statvfs(path.as_ptr(), &raw mut s) } == 0;
+        #[allow(clippy::unnecessary_cast)] // 32 bits wide on some systems
+        known.then(|| (s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    }
+    #[cfg(target_family = "wasm")]
     {
         let _ = folder;
         None
@@ -1022,7 +1060,43 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (c_from, c_to) = (c(from)?, c(to)?);
+    // The call itself, not glibc's `renameat2`: musl has none.
+    // SAFETY: both paths end with a 0 and live through the call.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0;
+    if done {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        // A drive that cannot promise it (NFS, FUSE), or an old kernel.
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::hard_link(from, to)?;
     if let Err(e) = std::fs::remove_file(from) {
@@ -1066,6 +1140,7 @@ pub(crate) fn remove_empty_parents(root: &Path, rels: &[PathBuf]) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Makes `DiskStorage`s over one `DiskLayout`. It counts as a filesystem storage, so the
 /// session keeps its fast-resume data.
 #[derive(Clone)]
@@ -1073,12 +1148,14 @@ pub(crate) struct DiskStorageFactory {
     layout: Arc<DiskLayout>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl DiskStorageFactory {
     pub(crate) fn new(layout: Arc<DiskLayout>) -> Self {
         Self { layout }
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl StorageFactory for DiskStorageFactory {
     type Storage = DiskStorage;
 
@@ -1103,6 +1180,7 @@ impl StorageFactory for DiskStorageFactory {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct DiskStorage {
     layout: Arc<DiskLayout>,
     /// By torrent file index.
@@ -1111,6 +1189,7 @@ pub(crate) struct DiskStorage {
     checked: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl DiskStorage {
     fn slot(&self, index: usize) -> anyhow::Result<&RwLock<Slot>> {
         self.slots.get(index).context("no such file")
@@ -1146,6 +1225,7 @@ impl DiskStorage {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl TorrentStorage for DiskStorage {
     /// Finds the files that are there. Nothing is opened or created yet.
     fn init(

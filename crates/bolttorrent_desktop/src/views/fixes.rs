@@ -1790,7 +1790,7 @@ mod tests {
             })
             .collect();
         let s = snap(list);
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let found = read(&s, &[], false);
         let took = t.elapsed();
         println!("20000 torrents, one silent tracker: {took:?}");

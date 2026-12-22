@@ -2,7 +2,9 @@
 //! TS ones (which follow the engine's serde names); numbers take the engine's own types (bytes,
 //! speeds and unix times u64, counts u32, ports u16, fractions and ratios f32).
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Air,
@@ -26,7 +28,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     Manual,
     Queue,
@@ -37,7 +39,7 @@ pub enum PauseReason {
 }
 
 /// `StateName` of types.ts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateName {
     WaitingAdapter,
     /// Intake only: its session on the regular network is not running yet.
@@ -64,7 +66,7 @@ impl StateName {
 }
 
 /// What the biggest file of a torrent is, for the library tiles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentHint {
     Video,
     Audio,
@@ -76,7 +78,7 @@ pub enum ContentHint {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tracker {
     /// Host only: the full URL carries a personal key.
     pub host: String,
@@ -90,14 +92,14 @@ pub struct Tracker {
     pub warning: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     /// Share of the pieces the peer has, 0..1.
     pub progress: Option<f32>,
     pub up_bps: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Torrent {
     pub info_hash: String,
     pub name: String,
@@ -212,21 +214,21 @@ pub use bolttorrent_core::{
 pub use bolttorrent_core::copy_milestones;
 
 /// A copy milestone a torrent reached: `copies` full copies given away.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyMark {
     pub copies: u32,
     /// When; None: reached before BoltTorrent kept the dates (only "earlier" is known).
     pub at_unix: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Priority {
     Skip,
     Normal,
     High,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TorrentInfo {
     pub comment: Option<String>,
     pub created_by: Option<String>,
@@ -239,7 +241,7 @@ pub struct TorrentInfo {
 }
 
 /// A tracker of a torrent; a personal key in the URL is masked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackerRow {
     /// The address itself in a number: what removing it goes by.
     pub id: u64,
@@ -247,7 +249,7 @@ pub struct TrackerRow {
     pub tier: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Category {
     pub name: String,
     pub folder: Option<String>,
@@ -255,7 +257,7 @@ pub struct Category {
 
 /// Air's adapter. `adapter` is its name: the one config.toml names while it is looked for or
 /// gone, the one found once it is up.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Link {
     Starting {
         reason: String,
@@ -288,7 +290,7 @@ impl Link {
 }
 
 /// Intake's session runs on the regular network, apart from the adapter.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IntakeLink {
     Starting { reason: String },
     Error { reason: String },
@@ -302,7 +304,7 @@ impl IntakeLink {
 }
 
 /// What set_network takes; Air accepts only dht and utp.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSettings {
     pub dht: bool,
     pub utp: bool,
@@ -310,14 +312,14 @@ pub struct NetworkSettings {
     pub upnp: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeedMode {
     Full,
     Quiet,
 }
 
 /// prefer: encrypted first, plain if refused; require: encrypted only; allow: plain first; off: never.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encryption {
     Prefer,
     Require,
@@ -361,7 +363,7 @@ impl EngineSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub max_active_downloads: u32,
     pub default_ratio_limit: Option<f32>,
@@ -436,7 +438,7 @@ pub use bolttorrent_core::{
     TorrentFileAfter, WatchFolder,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirReach {
     pub incoming: u64,
     /// The adapter's IPv4 is a private one (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16).
@@ -451,7 +453,7 @@ pub struct AirReach {
 pub use bolttorrent_core::AirHour;
 
 /// A network adapter Air or Intake can be bound to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdapterInfo {
     pub name: String,
     pub description: String,
@@ -466,7 +468,7 @@ pub struct AdapterInfo {
 }
 
 /// Everything set_engine_options takes; all fields are sent every time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineOptions {
     pub peer_limit_global: Option<u32>,
     pub peer_limit_default: Option<u32>,
@@ -478,7 +480,7 @@ pub struct EngineOptions {
 }
 
 /// Bytes moved during one second.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sample {
     pub at_unix: u64,
     /// Both networks together.
@@ -489,7 +491,7 @@ pub struct Sample {
     pub disk: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Air's adapter.
     pub link: Link,
@@ -506,6 +508,25 @@ pub struct Snapshot {
     /// The download session's start with its list: its step and how far it got (issue #12).
     /// None once the list is in and the checks the start found are over.
     pub startup: Option<Startup>,
+}
+
+impl Snapshot {
+    /// Everything but the torrents.
+    pub fn without_torrents(&self) -> Snapshot {
+        Snapshot {
+            link: self.link.clone(),
+            intake_link: self.intake_link.clone(),
+            air_reach: self.air_reach,
+            torrents: Vec::new(),
+            up_bps: self.up_bps,
+            down_bps: self.down_bps,
+            notice: self.notice.clone(),
+            settings: self.settings.clone(),
+            sample: self.sample,
+            events_rev: self.events_rev,
+            startup: self.startup.clone(),
+        }
+    }
 }
 
 /// A start of the download session with its list, as the engine tells it.
@@ -537,7 +558,7 @@ pub enum EventKind {
 }
 
 /// What an [`EventKind::Upload`] event says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadSpell {
     pub bytes: u64,
     pub secs: u64,
@@ -579,7 +600,7 @@ impl EventKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineEvent {
     /// The engine's handle on the row while it runs (its revision), for clearing it.
     pub id: u64,
@@ -595,7 +616,7 @@ pub struct EngineEvent {
     pub hidden: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DayTotal {
     /// YYYY-MM-DD, local date.
     pub date: String,
@@ -618,20 +639,20 @@ impl DayTotal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayPeak {
     pub bytes_per_sec: u64,
     pub at_unix: u64,
     pub kind: Kind,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DailyHistory {
     pub days: Vec<DayTotal>,
     pub archive: bolttorrent_core::DailyArchive,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileRow {
     pub index: u32,
     pub path: Vec<String>,
@@ -647,7 +668,7 @@ pub struct FileRow {
     pub check: Option<FileCheck>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Haves {
     /// One bit per piece, most significant bit first.
     pub bits: Vec<u8>,
@@ -663,7 +684,7 @@ impl Haves {
 }
 
 /// A .torrent on disk, a magnet link or an http(s) link to a .torrent (fetched through the adapter).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     File(String),
     Magnet(String),
@@ -679,7 +700,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFile {
     pub index: u32,
     pub path: Vec<String>,
@@ -687,7 +708,7 @@ pub struct PreviewFile {
 }
 
 /// The result of checking a folder against a torrent before seeding it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AirCheck {
     pub folder: String,
     pub files_total: u32,
@@ -696,7 +717,7 @@ pub struct AirCheck {
     pub wrong_size: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Preview {
     pub info_hash: String,
     pub name: String,
@@ -715,7 +736,7 @@ pub struct Preview {
     pub info_hash_v2: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddRequest {
     pub source: Source,
     pub kind: Kind,
@@ -727,7 +748,7 @@ pub struct AddRequest {
     pub opts: AddOptions,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AfterDone {
     Nothing,
     Sleep,
@@ -736,7 +757,7 @@ pub enum AfterDone {
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemePref {
     #[default]
     System,
@@ -764,7 +785,7 @@ impl ThemePref {
 }
 
 /// Settings of the window itself, kept by the app next to the engine's data.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemePref,
     pub after_done: AfterDone,
@@ -815,7 +836,7 @@ pub use bolttorrent_services::update::{
 };
 
 /// Alternative speed limits inside a time window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Schedule {
     pub enabled: bool,
     /// "HH:MM"
@@ -827,7 +848,7 @@ pub struct Schedule {
     pub down_kib: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RssFeed {
     pub id: String,
     pub url: String,
@@ -843,7 +864,7 @@ pub struct RssFeed {
     pub fails: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RssItem {
     pub id: String,
     pub feed_id: String,
@@ -889,14 +910,14 @@ pub use bolttorrent_core::{I2pSettings, I2pState, I2pView};
 pub use bolttorrent_core::adding::Filed;
 pub use bolttorrent_core::{RemovedTracker, web_seeds::HttpSource};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Associations {
     pub torrent: bool,
     pub magnet: bool,
 }
 
 /// One connected (or known) peer of a torrent, as rqbit counts it.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct PeerDetail {
     pub addr: String,
     pub client: Option<String>,
@@ -924,20 +945,20 @@ pub struct PeerDetail {
     pub host: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ConnStat {
     pub attempts: u64,
     pub successes: u64,
     pub errors: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DhtStats {
     pub nodes: u32,
     pub outstanding_requests: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
     pub uptime_secs: u64,
     pub downloaded_bytes: u64,
@@ -967,7 +988,7 @@ pub struct SessionStats {
 }
 
 /// BEP 52: the format of a torrent being created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TorrentFormat {
     #[default]
     V1,
@@ -975,7 +996,7 @@ pub enum TorrentFormat {
     Hybrid,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct CreateRequest {
     pub path: String,
     pub name: Option<String>,
@@ -1000,7 +1021,7 @@ pub struct CreateRequest {
     pub align_files_from: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Created {
     pub info_hash: String,
     pub name: String,
@@ -1014,7 +1035,7 @@ pub struct Created {
     pub seed_error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
     Error,
     Warn,
@@ -1035,7 +1056,7 @@ impl LogLevel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogLine {
     pub at_ms: u64,
     pub level: LogLevel,
@@ -1051,7 +1072,7 @@ impl Torrent {
     }
 
     /// Match an already validated prefix of the v1 or v2 info hash (BEP 52).
-    pub(crate) fn hash_prefix(&self, q: &str) -> bool {
+    pub fn hash_prefix(&self, q: &str) -> bool {
         let prefix = |h: &str| h.get(..q.len()).is_some_and(|p| p.eq_ignore_ascii_case(q));
         prefix(&self.info_hash) || self.info_hash_v2.as_deref().is_some_and(prefix)
     }

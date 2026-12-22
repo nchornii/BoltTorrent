@@ -93,7 +93,8 @@ fn web_precheck(s: &WebUiSettings) -> Option<String> {
                 .to_owned(),
             );
         }
-        if !std::path::Path::new(dir).is_dir() {
+        // In a browser the folder is not on this computer: the server says when it is not there.
+        if !cfg!(target_family = "wasm") && !std::path::Path::new(dir).is_dir() {
             return Some(tr(
                 format!("Folder not found: {dir}"),
                 format!("Папка не найдена: {dir}"),

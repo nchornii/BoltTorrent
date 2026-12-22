@@ -17,8 +17,9 @@
 
 use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use gpui_kit::{
     Animation, AnimationExt as _, App, ElementId, Hsla, IntoElement, ParentElement as _, Styled,

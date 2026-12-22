@@ -157,8 +157,8 @@ pub fn mark_of_the_web(file: &Path, _source_url: Option<&str>) -> std::io::Resul
     if read_zone_identifier(file).is_some() {
         return Ok(()); // the user may have opened it already: that is kept in the mark
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     // Flags (downloaded, not opened yet), the time, the program, no record in the system's list.
     write_quarantine(file, &format!("0081;{now:08x};BoltTorrent;"))

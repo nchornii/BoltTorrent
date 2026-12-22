@@ -5,8 +5,8 @@ use std::{
     collections::VecDeque,
     fmt::Write as _,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -92,7 +92,11 @@ impl tracing::field::Visit for Text {
     }
 }
 
-struct Capture(Arc<LogBuffer>);
+struct Capture {
+    buffer: Arc<LogBuffer>,
+    /// Every line goes to the standard output too (the server: `docker logs`).
+    print: bool,
+}
 
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
@@ -110,13 +114,20 @@ impl<S: Subscriber> Layer<S> for Capture {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or_default();
-        self.0.push(LogLine {
+        let line = LogLine {
             at_ms,
             level,
             target: meta.target().to_owned(),
             // the same masking the engine uses for tracker keys in URLs
             text: bolttorrent_core::status::sanitize(&text.0),
-        });
+        };
+        if self.print {
+            use std::io::Write as _;
+            let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            // Nobody reads it any more: not a reason to stop.
+            let _ = writeln!(std::io::stdout(), "{at} {level:<5} {}", line.text);
+        }
+        self.buffer.push(line);
     }
 }
 
@@ -139,11 +150,20 @@ fn filter_for(level: &str) -> EnvFilter {
 impl Logging {
     /// Installs the global subscriber. Call once, before anything logs.
     pub fn install(level: &str) -> Self {
+        Self::install_with(level, false)
+    }
+
+    /// [`Logging::install`], with every line on the standard output as well.
+    pub fn install_printing(level: &str) -> Self {
+        Self::install_with(level, true)
+    }
+
+    fn install_with(level: &str, print: bool) -> Self {
         let buffer = Arc::new(LogBuffer::default());
         let (filter, handle) = reload::Layer::new(filter_for(level));
         let _ = tracing_subscriber::registry()
             .with(filter)
-            .with(Capture(buffer.clone()))
+            .with(Capture { buffer: buffer.clone(), print })
             .try_init();
         Self {
             buffer,

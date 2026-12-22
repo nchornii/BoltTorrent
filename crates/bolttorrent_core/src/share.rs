@@ -12,7 +12,8 @@
 //! * The queue: "Maximum active torrents" counts downloads and seeds together, and a torrent
 //!   slower than the thresholds for a while does not count towards any queue limit.
 
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap};
+use web_time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +50,7 @@ impl ShareAction {
 }
 
 /// One share limit of a torrent: the global value, none, or its own.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum LimitChoice<T> {
     Global,
     Unlimited,
@@ -76,7 +77,7 @@ impl<T: Copy> LimitChoice<T> {
 }
 
 /// A torrent's share limits as its Options show them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct SeedLimits {
     pub ratio: LimitChoice<f32>,
     pub seed_time_mins: LimitChoice<u32>,
@@ -331,7 +332,7 @@ pub fn reached(seed: &Seed, selected_bytes: u64, r: &Resolved) -> Option<Hit> {
 }
 
 /// The global limits as they would be, for `Engine::would_remove`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ShareTry {
     pub share: ShareSettings,
     pub ratio: Option<f32>,

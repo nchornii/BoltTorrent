@@ -14,16 +14,16 @@ use std::{
 
 use anyhow::{Context, bail};
 use parking_lot::Mutex;
-use bolttorrent_core::{AddRequest, ContentLayout, EngineSettings, Kind, Source};
+use bolttorrent_core::{AddRequest, ContentLayout, Kind, Source};
+#[cfg(not(target_family = "wasm"))]
+use bolttorrent_core::EngineSettings;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
 use tokio::sync::{Notify, watch};
 
-use crate::{
-    feed::{self, ParsedFeed},
-    files::{self, now_unix},
-    rss_match::{self, Expr, SmartFilter},
-    state::AppState,
-};
+use crate::{files, files::now_unix, rss_match, rss_match::Expr, rss_match::SmartFilter};
+#[cfg(not(target_family = "wasm"))]
+use crate::{feed::self, feed::ParsedFeed, state::AppState};
 
 pub const DEFAULT_REFRESH_MINS: u32 = 30;
 /// Articles kept per feed unless the settings say otherwise (qBittorrent: 50; BoltTorrent kept
@@ -244,7 +244,7 @@ pub struct RssItem {
 }
 
 /// A change of the feed list that is not a feed's own settings.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum FeedOp {
     AddFolder(String),
     RenameFolder {
@@ -543,6 +543,7 @@ fn migrate_rule(r: &mut Rule) -> bool {
     true
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct Rss {
     file: PathBuf,
     data: Mutex<Data>,
@@ -561,6 +562,7 @@ pub struct Rss {
     pub wake: Notify,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Rss {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join("rss.json");
@@ -1508,6 +1510,7 @@ fn display_name(f: &Feed) -> String {
         .unwrap_or_else(|| host(&f.url))
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// What a match of a rule is added with; None when its link is not one the engine takes.
 fn request(p: &Planned, settings: &EngineSettings, download_dir: &str) -> Option<AddRequest> {
     let source = source_of(&p.link)?;
@@ -1540,6 +1543,7 @@ fn request(p: &Planned, settings: &EngineSettings, download_dir: &str) -> Option
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Adds what the rules want to Intake. Waits while Intake is not up: the engine needs it.
 pub async fn apply_rules(state: &Arc<AppState>) {
     let _turn = state.rss.apply.lock().await;
@@ -1554,6 +1558,7 @@ pub async fn apply_rules(state: &Arc<AppState>) {
     .await;
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// One after another while the adds are quick, so the queue keeps the articles' order. One that
 /// takes longer than `quick` (a magnet nobody has, a slow server) lets the next ones go on, a few
 /// at a time.
@@ -1573,6 +1578,7 @@ where
     while under_way.join_next().await.is_some() {}
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn add_one(state: &Arc<AppState>, p: Planned) {
     let rss = &state.rss;
     if !rss.still_wanted(&p) {
@@ -1641,6 +1647,7 @@ async fn add_one(state: &Arc<AppState>, p: Planned) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn refresh_all(
     state: &Arc<AppState>,
     ids: Vec<String>,
@@ -1653,6 +1660,7 @@ async fn refresh_all(
     .await
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Runs `refresh` for every feed at once, results in the order of `ids`. A refresh that panics
 /// still leaves an error and the time on its feed, so the feed waits its turn instead of being
 /// fetched (and panicking) again on every pass.
@@ -1691,6 +1699,7 @@ where
     out.into_iter().map(|(_, r)| r).collect()
 }
 
+#[cfg(not(target_family = "wasm"))]
 /// Fetches the feeds whose turn has come, then applies the rules; forever.
 pub async fn run(state: Arc<AppState>) {
     // the engine and the window start first
@@ -1717,6 +1726,7 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub fn rss_feeds(&self) -> Vec<RssFeed> {
         self.state.rss.feeds()
