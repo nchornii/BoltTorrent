@@ -44,3 +44,29 @@ Compose settings are in `compose.yaml`:
 - An update is a new image: `git pull && docker compose up -d --build`.
 - The Web UI talks plain HTTP. Beyond the home network put it behind a reverse proxy with HTTPS;
   let the proxy wait at least 30 seconds for an answer (the window asks for news that way).
+
+## Sorting for Jellyfin
+
+`jellyfin-sort.py` names finished downloads the way Jellyfin likes, moves them by their category and
+points the torrent at the new place, so it goes on seeding:
+
+- **Films** (or Movies): `/downloads/Movies/Title (Year)/Title (Year).mkv`
+- **Shows** (or Series, TV): `/downloads/Shows/Title (Year)/Season 01/Title-S01E01.mkv`
+
+```sh
+cp jellyfin-sort.py <your config folder>/
+docker exec -u 1000:1000 bolttorrent /config/jellyfin-sort.py --setup    # PUID:PGID
+```
+
+`--setup` makes the two categories, runs the script when a download finishes, and keeps unfinished
+downloads in `/downloads/incomplete` with the ending `.!qB`. The script signs in with `WEBUI_PASSWORD`;
+without it, let localhost in without a password in the Web UI's settings. The watcher below always
+needs the password: put `WEBUI_PASSWORD=...` into `docker/.env`.
+
+- A torrent without a category stays where it is. To have it sorted once it gets one, or when the
+  category changes, start the watcher too: `docker compose --profile jellyfin up -d`. It looks every
+  10 seconds. What had finished before its first start is sorted only when its category changes.
+- The title and the year come from the torrent's name. The year in "Loki - Season 2 (2023)" is the
+  season's, so a new folder gets none; rename the torrent to "Loki (2021) S02" for `Loki (2021)`.
+- What is not clear (several films in one torrent, no episode number) stays where it is.
+  `/config/jellyfin-sort.log` says why. By hand: `jellyfin-sort.py --dry-run <hash>`, then without it.

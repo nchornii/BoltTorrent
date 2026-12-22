@@ -15,6 +15,7 @@ items into the signed update file. -->
 
 - BoltTorrent runs on a Linux server in Docker, with the same window in your browser: `docker/README.md`
   tells how to set it up.
+- On a server, a script can sort finished films and shows into folders for Jellyfin and keep them seeding: `docker/README.md`.
 - “Quit BoltTorrent” closes the app when downloads finish and leaves the computer on. You have a minute to cancel.
   It applies once, in both Tablo and Classic.
 - The Web API now reports the status, working count and message for each torrent's trackers in the torrent list.

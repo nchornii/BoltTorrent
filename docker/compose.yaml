@@ -12,8 +12,8 @@ services:
       WEBUI_PORT: 8080 # change it here and in `ports`, both numbers: the Web UI checks them
       TORRENTING_PORT: 6881
       # WEBUI_USERNAME: admin
-      # WEBUI_PASSWORD: # empty: one is made up at the first start, see `docker logs bolttorrent`
-    volumes:
+      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-} # from docker/.env; empty: one is made up at the first start, see `docker logs bolttorrent`
+    volumes: &folders
       - ./config:/config
       - ./downloads:/downloads
     ports:
@@ -21,4 +21,23 @@ services:
       - 6881:6881
       - 6881:6881/udp
     stop_grace_period: 1m # the list of torrents is saved
+    restart: unless-stopped
+
+  # Sorts for Jellyfin what gets its category after it finished, see README.md. Only with
+  # `docker compose --profile jellyfin up -d`.
+  jellyfin-sort:
+    profiles: [jellyfin]
+    image: bolttorrent
+    container_name: bolttorrent-jellyfin-sort
+    depends_on: [bolttorrent]
+    init: true
+    user: "1000:1000" # PUID:PGID
+    entrypoint: [/config/jellyfin-sort.py, --watch]
+    environment:
+      TZ: Etc/UTC
+      BOLTTORRENT_URL: http://bolttorrent:8080 # WEBUI_PORT
+      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
+    volumes: *folders
+    healthcheck:
+      disable: true
     restart: unless-stopped
