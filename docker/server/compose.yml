@@ -1,0 +1,45 @@
+# BoltTorrent on a server from a ready image: nothing is built here.
+# Beside this file: `.env` with WEBUI_PASSWORD=..., and the folders config and downloads.
+#   docker compose --profile jellyfin up -d
+name: bolttorrent
+
+services:
+  bolttorrent:
+    image: &image registry.valetzyzy.pp.ua/devops/bolttorrent:2.6.0
+    container_name: bolttorrent
+    environment:
+      PUID: 1000 # `id -u` of the user the files should belong to
+      PGID: 1000 # `id -g`
+      TZ: Etc/UTC
+      WEBUI_PORT: 8080 # change it here and in `ports`, both numbers: the Web UI checks them
+      TORRENTING_PORT: 6881
+      WEBUI_USERNAME: admin
+      WEBUI_PASSWORD: &password ${WEBUI_PASSWORD:?write it to .env beside this file}
+    volumes: &folders
+      - ./config:/config
+      - ./downloads:/downloads
+    ports:
+      - 8080:8080
+      - 6881:6881
+      - 6881:6881/udp
+    stop_grace_period: 1m # the list of torrents is saved
+    restart: unless-stopped
+
+  # Sorts for Jellyfin what gets its category after it finished, see ../README.md. Only with
+  # `--profile jellyfin`; config/jellyfin-sort.py must be there first.
+  jellyfin-sort:
+    profiles: [jellyfin]
+    image: *image
+    container_name: bolttorrent-jellyfin-sort
+    depends_on: [bolttorrent]
+    init: true
+    user: "1000:1000" # PUID:PGID
+    entrypoint: [/config/jellyfin-sort.py, --watch]
+    environment:
+      TZ: Etc/UTC
+      BOLTTORRENT_URL: http://bolttorrent:8080 # WEBUI_PORT
+      WEBUI_PASSWORD: *password
+    volumes: *folders
+    healthcheck:
+      disable: true
+    restart: unless-stopped

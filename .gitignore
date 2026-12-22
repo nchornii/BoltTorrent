@@ -22,3 +22,6 @@ __pycache__/
 /docker/config/
 /docker/downloads/
 /docker/.env
+/docker/server/.env
+/docker/server/config/
+/docker/server/downloads/
