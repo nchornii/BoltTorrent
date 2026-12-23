@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- .torrent files are known to every desktop; this gives them BoltTorrent's picture. The picture has a name of its own:
+     two packages may not bring a file of the same name. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-bittorrent">
+    <comment>BitTorrent file</comment>
+    <comment xml:lang="ru">файл BitTorrent</comment>
+    <icon name="bolttorrent-file"/>
+    <glob pattern="*.torrent"/>
+  </mime-type>
+</mime-info>

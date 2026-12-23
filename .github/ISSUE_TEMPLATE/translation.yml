@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        BoltTorrent speaks English and Russian. Other languages wait for a translation system that is still to be built: say here which one you would like, and whether you could translate it.
+        A language of BoltTorrent is one file, and anybody can make or correct one: [how to translate](https://github.com/Piwqust/BoltTorrent/blob/main/languages/README.md). With a finished file, open a pull request right away. Here you can tell about a wrong text, or say which language you would like and whether you could translate it.
   - type: dropdown
     id: kind
     attributes:

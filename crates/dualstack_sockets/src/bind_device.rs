@@ -1,10 +1,10 @@
 //! Binding sockets to one network adapter.
 //!
 //! Upstream librqbit-dualstack-sockets supports this on Linux and macOS only.
-//! This vendored copy adds Windows, and gives macOS the same two layers:
+//! This vendored copy adds Windows, and gives all three the same two layers:
 //!
-//! 1. `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (Windows), `IP_BOUND_IF` / `IPV6_BOUND_IF` (macOS)
-//!    force every packet of the socket out of the adapter's interface index, whatever the
+//! 1. `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (Windows), `IP_BOUND_IF` / `IPV6_BOUND_IF` (macOS),
+//!    `SO_BINDTOIFINDEX` (Linux) force every packet of the socket out of the adapter's interface index, whatever the
 //!    routing table says.
 //! 2. Wildcard bind addresses are rewritten to the adapter's own IP address, and
 //!    outgoing connections are bound to it as well. Listeners therefore never accept
@@ -19,56 +19,7 @@ use std::str::FromStr;
 
 use crate::Error;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-mod unix_impl {
-    use super::*;
-    use std::{ffi::CString, num::NonZeroU32};
-
-    #[derive(Debug, Clone)]
-    pub struct BindDevice {
-        #[allow(unused)]
-        index: NonZeroU32,
-        #[allow(unused)]
-        name: CString,
-    }
-
-    impl BindDevice {
-        pub fn new_from_name(name: &str) -> crate::Result<Self> {
-            let name = CString::new(name).map_err(|_| Error::BindDeviceInvalid)?;
-
-            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-            let index = NonZeroU32::new(index)
-                .ok_or_else(|| Error::BindDeviceInvalidError(std::io::Error::last_os_error()))?;
-            Ok(Self { index, name })
-        }
-
-        pub fn index(&self) -> NonZeroU32 {
-            self.index
-        }
-
-        pub fn name(&self) -> &str {
-            // We constructed from a string so this can't fail
-            unsafe { std::str::from_utf8_unchecked(self.name.to_bytes()) }
-        }
-
-        /// On Unix the device is applied through the socket option, addresses stay as they are.
-        pub fn resolve_bind_addr(&self, addr: SocketAddr) -> crate::Result<SocketAddr> {
-            Ok(addr)
-        }
-
-        pub fn bind_sref(&self, sref: &socket2::Socket, _is_v6: bool) -> crate::Result<()> {
-            let name = self.name.as_bytes_with_nul();
-            sref.bind_device(Some(name))
-                .map_err(Error::BindDeviceSetDeviceError)
-        }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub use unix_impl::BindDevice;
-
 /// What is the same wherever an adapter is bound by its index and its address.
-#[cfg(any(windows, target_os = "macos"))]
 mod adapter {
     use super::{os::list_adapters, *};
     use std::{
@@ -82,13 +33,21 @@ mod adapter {
         /// The name people know it by. Windows: the one in "Network Connections". macOS: the
         /// network service's in System Settings ("Wi-Fi"); a tunnel without a service is called
         /// by its address ("TUN 172.31.254.1"), because its `utun` number is another one after
-        /// every reconnect.
+        /// every reconnect. Linux: the interface's ("wg0", "enp3s0").
         pub name: String,
-        /// The system's own name: the `{GUID}` on Windows, `en0` or `utun4` on macOS.
+        /// The system's own name: the `{GUID}` on Windows, `en0` or `utun4` on macOS, `name` again
+        /// on Linux.
         pub guid: String,
+        /// Windows: what its driver calls itself. macOS: `guid`. Linux: what kind of adapter it is
+        /// ("WireGuard tunnel", "Wi-Fi (iwlwifi)").
         pub description: String,
+        /// Another program made it for its own use (Docker's bridge): nothing to choose in a list.
+        /// Known on Linux only.
+        pub internal: bool,
         pub ipv4_metric: u32,
-        pub dns_servers: Vec<SocketAddr>,
+        /// See `dns()`. On Linux a listing does not know them.
+        #[cfg(any(windows, target_os = "macos"))]
+        pub(super) dns_servers: Vec<SocketAddr>,
         pub index: u32,
         pub up: bool,
         pub ipv4: Vec<Ipv4Addr>,
@@ -101,10 +60,41 @@ mod adapter {
     }
 
     impl AdapterSummary {
+        /// The DNS servers the system would ask through this adapter, never ones it would ask
+        /// through another; empty when it names none. None: the system is still being asked, for
+        /// two seconds at the most (Linux). Never waits.
+        pub fn dns(&self) -> Option<Vec<SocketAddr>> {
+            #[cfg(any(windows, target_os = "macos"))]
+            return Some(self.dns_servers.clone());
+            #[cfg(target_os = "linux")]
+            return super::os::dns::about(self).map(|about| about.servers);
+        }
+
+        /// The connection of NetworkManager's this adapter belongs to, by the name its user gave it.
+        /// The outer None as in `dns`.
+        #[cfg(target_os = "linux")]
+        pub fn connection(&self) -> Option<Option<String>> {
+            super::os::dns::about(self).map(|about| about.connection)
+        }
+
+        /// A tunnel by the kernel's own word, whatever it is called: a VPN's, and never a card, a
+        /// bridge or the network of a container (`veth`).
+        #[cfg(target_os = "linux")]
+        pub fn is_tunnel(&self) -> bool {
+            super::os::is_tunnel(&self.description)
+        }
+
         /// Whether `wanted` names this adapter: its name (in any case), or the system's own name
-        /// of it. On macOS also its IPv4 address, the one thing about a tunnel that stays.
+        /// of it. On macOS also its IPv4 address, the one thing about a tunnel that stays. On Linux
+        /// `tun0` and `TUN0` are two adapters. No name names none.
         pub fn is_called(&self, wanted: &str) -> bool {
             let wanted = wanted.trim();
+            if wanted.is_empty() {
+                return false;
+            }
+            if cfg!(target_os = "linux") {
+                return self.name == wanted;
+            }
             self.name.eq_ignore_ascii_case(wanted)
                 || self.guid.eq_ignore_ascii_case(wanted)
                 || cfg!(target_os = "macos")
@@ -159,7 +149,7 @@ mod adapter {
             &self.name
         }
 
-        /// The `{GUID}` on Windows, `en0` or `utun4` on macOS.
+        /// The `{GUID}` on Windows, `en0` or `utun4` on macOS, `wg0` on Linux.
         pub fn system_name(&self) -> &str {
             &self.system_name
         }
@@ -200,7 +190,10 @@ mod adapter {
 
         /// Pins the socket to the adapter (must be called before bind/connect).
         pub fn bind_sref(&self, sref: &socket2::Socket, is_v6: bool) -> crate::Result<()> {
-            os::pin(sref, self.index, is_v6).map_err(Error::BindDeviceSetDeviceError)
+            os::pin(sref, self.index, is_v6).map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied if cfg!(target_os = "linux") => Error::AdapterRefused,
+                _ => Error::BindDeviceSetDeviceError(e),
+            })
         }
 
         /// Reads the pinned interface index back from the socket (used by tests).
@@ -212,6 +205,10 @@ mod adapter {
 
 #[cfg(target_os = "macos")]
 #[path = "bind_device/macos.rs"]
+mod os;
+
+#[cfg(target_os = "linux")]
+#[path = "bind_device/linux.rs"]
 mod os;
 
 #[cfg(windows)]
@@ -375,6 +372,7 @@ mod os {
                 name: wide_to_string(a.FriendlyName),
                 guid: ansi_to_string(a.AdapterName),
                 description: wide_to_string(a.Description),
+                internal: false,
                 ipv4_metric: a.Ipv4Metric,
                 dns_servers,
                 index,
@@ -521,11 +519,13 @@ mod os {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub use {
     adapter::{AdapterSummary, BindDevice},
     os::{ipv4_default_gateway, ipv4_default_route, list_adapters},
 };
+
+#[cfg(target_os = "linux")]
+pub use os::route_from;
 
 impl FromStr for BindDevice {
     type Err = crate::Error;

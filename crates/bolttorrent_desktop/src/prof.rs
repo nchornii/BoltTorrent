@@ -11,10 +11,9 @@ use std::{
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
-},
-    time::Duration,
+    },
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 /// 0 not decided yet, 1 off, 2 on.
 static STATE: AtomicU8 = AtomicU8::new(0);

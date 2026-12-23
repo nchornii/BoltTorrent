@@ -1,4 +1,4 @@
-//! Power and free-space monitoring for Intake downloads, on Windows and macOS.
+//! Power and free-space monitoring for Intake downloads.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -83,6 +83,9 @@ impl Drop for Awake {
     }
 }
 
+#[cfg(target_os = "linux")]
+use crate::linux::power::Awake;
+
 fn downloading(t: &TorrentRow) -> bool {
     t.kind == Kind::Intake && !t.finished && t.state == SeedState::Downloading
 }
@@ -101,16 +104,15 @@ async fn run(state: &AppState, mut stopped: oneshot::Receiver<()>) {
     let mut disk_checks = tokio::time::interval(Duration::from_secs(1));
     disk_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut notified = HashSet::new();
+    let own_box = state.mode == crate::RunMode::Server && crate::server_mode::in_container();
     loop {
         let (down, seed) = {
             let s = state.settings.lock();
             (s.keep_awake, s.behaviour.keep_awake_seeding)
         };
-        awake.set(stay_awake(
-            down,
-            seed,
-            &snapshots.borrow_and_update().torrents,
-        ));
+        let stay = stay_awake(down, seed, &snapshots.borrow_and_update().torrents);
+        // A container cannot speak for the computer it runs on.
+        awake.set(stay && !own_box);
         tokio::select! {
             biased;
             _ = &mut stopped => break,
@@ -197,6 +199,25 @@ async fn check_disks(
     });
 }
 
+#[cfg(target_os = "linux")]
+fn volume_of(folder: &Path) -> Option<(OsString, PathBuf)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let path = sys::existing(folder)?.canonicalize().ok()?;
+    let dev = path.metadata().ok()?.dev();
+    let mut mount = path.as_path();
+    while let Some(parent) = mount.parent() {
+        if parent == mount {
+            break;
+        }
+        if parent.metadata().ok().is_some_and(|m| m.dev() == dev) {
+            mount = parent;
+        } else {
+            break;
+        }
+    }
+    Some((dev.to_string().into(), mount.to_path_buf()))
+}
+
 #[cfg(target_os = "macos")]
 fn volume_of(folder: &Path) -> Option<(OsString, PathBuf)> {
     use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
@@ -265,5 +286,8 @@ mod tests {
         let (id, root) = volume_of(dir.path()).unwrap();
         assert_eq!(volume_of(&dir.path().join("not-created")).unwrap().0, id);
         assert!(sys::free_space(&root).is_some());
+        assert!(dir.path().canonicalize().unwrap().starts_with(root.canonicalize().unwrap()));
+        #[cfg(target_os = "linux")]
+        assert_eq!(volume_of(Path::new("/proc/self/fd")).unwrap().1, Path::new("/proc"));
     }
 }

@@ -8,9 +8,9 @@ use gpui_kit::{
     Styled as _,
 };
 
-use super::{DetailsView, l2, ui};
+use super::{DetailsView, ui};
 use crate::{
-    i18n::L,
+    i18n::{L, Lf},
     model::ToastTone,
     theme::{Palette, glyph},
 };
@@ -34,10 +34,7 @@ impl DetailsView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let tip = l2(
-            format!("Copy the path of “{name}”"),
-            format!("Скопировать путь к «{name}»"),
-        );
+        let tip = Lf!("Copy the path of “{name}”", "Скопировать путь к «{name}»");
         let model = self.model.clone();
         ui::icon_button(id, glyph::COPY, true, &tip, p)
             .flex_shrink_0()
@@ -47,13 +44,7 @@ impl DetailsView {
                 cx.stop_propagation();
                 cx.write_to_clipboard(ClipboardItem::new_string(full.display().to_string()));
                 model.update(cx, |m, cx| {
-                    m.toast(
-                        L("Path copied", "Путь скопирован"),
-                        ToastTone::Ok,
-                        None,
-                        None,
-                        cx,
-                    )
+                    m.say(L("Path copied", "Путь скопирован"), ToastTone::Ok, cx)
                 });
             }))
             .into_any_element()

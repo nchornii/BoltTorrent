@@ -42,7 +42,7 @@ fn a_closed_gallery_frees_its_pictures(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
     w.update_model(|m, cx| m.open_achievements(true, None, cx));
     w.frames(4);
-    let full = w.cx.update(|_, cx| art::held(cx));
+    let full = w.cx.update(|_, cx| art::held(art::Room::Gallery, cx));
     assert!(full > 0);
     let close = |w: &mut super::Win| {
         w.update_model(|m, cx| m.open_achievements(false, None, cx));
@@ -54,10 +54,10 @@ fn a_closed_gallery_frees_its_pictures(cx: &mut TestAppContext) {
     w.frames(1);
     w.cx.executor().advance_clock(Duration::from_secs(90));
     w.frames(1);
-    assert!(w.cx.update(|_, cx| art::held(cx)) >= full);
+    assert!(w.cx.update(|_, cx| art::held(art::Room::Gallery, cx)) >= full);
     // Closed for longer: gone.
     close(&mut w);
     w.cx.executor().advance_clock(Duration::from_secs(90));
     w.frames(1);
-    assert_eq!(w.cx.update(|_, cx| art::held(cx)), 0);
+    assert_eq!(w.cx.update(|_, cx| art::held(art::Room::Gallery, cx)), 0);
 }

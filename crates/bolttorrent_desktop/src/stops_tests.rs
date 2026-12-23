@@ -3,20 +3,13 @@ use std::{collections::HashMap, rc::Rc};
 use super::*;
 use crate::{
     api::{CheckPhase, CheckRow, Hits, Kind, Origins},
-    i18n::{TEST_LOCK, set_lang},
+    i18n::{Lang, TEST_LOCK, set_lang},
     theme::Palette,
     views::{classic, details, list::sort},
 };
 use sort::tests::torrent;
 
 const LANGS: [Lang; 2] = [Lang::En, Lang::Ru];
-
-/// The languages above are all there are: one more does not compile until it is among them.
-fn known(l: Lang) {
-    match l {
-        Lang::En | Lang::Ru => {}
-    }
-}
 
 fn finished(state: StateName, reason: PauseReason) -> Torrent {
     let mut t = torrent("a", Kind::Intake, state);
@@ -109,7 +102,6 @@ fn every_state_and_every_cause_has_words_of_its_own() {
         ]
     };
     for l in LANGS {
-        known(l);
         set_lang(l);
         let filters = [
             classic::Status::Completed.label().to_lowercase(),
@@ -191,7 +183,7 @@ fn a_limit_is_told_with_its_numbers_and_its_category() {
     t.limits_hit = Hits::default();
     assert_eq!((limit_facts(&t), asks(&t)), (None, false));
     assert!(hint(&t).unwrap().contains("changed since"));
-    assert_eq!(crate::present::line(&t, None), "limit reached · shared 3.0×");
+    assert_eq!(crate::present::line(&t, None), "limit reached · sent 2.9\u{a0}KB");
     // Air that its own limit stopped says so too, not only what it sent.
     t.kind = Kind::Air;
     t.limits_hit = Hits { ratio: true, ..Hits::default() };
@@ -243,6 +235,7 @@ fn the_question_says_what_would_happen() {
     let nothing: ToastRun = Rc::new(|_, _| {});
     let say = |list: &[&Torrent], started| {
         let c = question(list, started, nothing.clone(), nothing.clone());
+        assert_eq!(c.about.is_some(), list.len() == 1, "whose limit it is, under the title");
         (c.title, c.text, c.ok, c.other.unwrap().0)
     };
     set_lang(Lang::En);
@@ -251,7 +244,7 @@ fn the_question_says_what_would_happen() {
     assert_eq!(title, "Seed without a limit?");
     assert_eq!(
         text,
-        "“a” has reached its limit: ratio 3.00 of 3.00. Resumed with that limit, it stops again at once. Without a limit it seeds until you stop it."
+        "Limit reached: ratio 3.00 of 3.00. Resumed with that limit, it stops again at once. Without a limit it seeds until you stop it."
     );
     assert_eq!((ok.as_str(), other.as_str()), ("Seed", "Change the limit…"));
     // With an action that removes, a plain start would take it off the list: said.
@@ -267,10 +260,10 @@ fn the_question_says_what_would_happen() {
     assert!(say(&[&plain, &t], 0).1.contains("leave the list"));
     set_lang(Lang::Ru);
     let (title, text, ..) = say(&[&plain], 0);
-    assert_eq!(title, "Раздавать без лимита?");
+    assert_eq!(title, "Раздавать без предела?");
     assert_eq!(
         text,
-        "«a»: лимит достигнут, рейтинг 3,00 из 3,00. С этим лимитом раздача сразу снова остановится. Без лимита она идёт, пока вы её не остановите."
+        "Предел достигнут: рейтинг 3,00 из 3,00. С этим пределом раздача сразу снова остановится. Без предела она идёт, пока вы её не остановите."
     );
     set_lang(Lang::En);
 }

@@ -83,7 +83,11 @@ fn child_env(
 
 impl Runner {
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        self.command_in(args, std::env::vars_os())
+        #[cfg(target_os = "linux")]
+        let vars = crate::linux::outside_env(std::env::vars_os());
+        #[cfg(not(target_os = "linux"))]
+        let vars = std::env::vars_os();
+        self.command_in(args, vars)
     }
 
     /// The command, with `parent` in place of the environment it would inherit.

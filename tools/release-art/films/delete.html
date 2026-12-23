@@ -1,0 +1,54 @@
+<!doctype html>
+<!-- "Delete some files, seed the rest" (2.6.0). Close over one file, the app's question, its pieces go one after another and the
+     space is counted; the camera draws back once, and the others are still being sent. -->
+<meta charset="utf-8">
+<title>delete</title>
+<link rel="stylesheet" href="film.css">
+<div id="stage">
+  <canvas id="map"></canvas>
+  <div id="phrase"><div></div><div></div></div>
+  <div class="ask" style="width:640px;height:292px"><div class="t">Delete “01 — part 1.mkv”<br>from the disk?</div>
+    <div class="b" style="right:232px;width:180px">Cancel</div><div class="b go" style="right:36px;width:180px;background:var(--red)">Delete</div></div>
+</div>
+<script src="film.js"></script>
+<script src="pieces.js"></script>
+<script>
+const FILM = { dur: 6800, still: 4700 };
+function START() {
+  const b = brush($("#map")), ask = $(".ask"), go = $(".go"), mouse = pointer($("#stage"));
+  const files = table([["01 — part 1.mkv", "603 MB", 603], ["02 — part 2.mkv", "433 MB", 433], ["03 — part 3.mkv", "717 MB", 717], ["04 — part 4.mkv", "347 MB", 347]], 7);
+  const [l1, l2] = $$("#phrase div"), A = letters(l1, "Delete one."), B = letters(l2, "Seed the rest.");
+  const ASK = 420, PRESS = 1560, GO = PRESS + 120, FREE = GO + 640, BACK = 2900, SAY = 3500, OUT = 5700;
+  const near = { x: 400, y: 176, s: 1.5, tilt: 44, rot: -13, ox: -20, oy: -90 };
+
+  FILM.seek = (t) => {
+    // one move: from close over the file back to the whole torrent, and home again
+    const p = seg(t, BACK, BACK + 1250, E.io3) - seg(t, OUT, OUT + 1100, E.io3);
+    b.look({ x: mix(near.x, 603, p), y: mix(near.y, files.height / 2, p), s: mix(near.s, 0.985, p), tilt: mix(near.tilt, 52, p), rot: mix(near.rot, 0, p), ox: mix(near.ox, 0, p), oy: mix(near.oy, 168, p) });
+
+    const up = [];
+    for (const file of files) {
+      const first = file.f === 0, gone = first ? seg(t, GO, GO + 400) * (1 - seg(t, OUT + 200, OUT + 700)) : 0;
+      b.word(file.name, LEFT, file.y + 40, { o: 1 - 0.6 * gone });
+      b.word(file.size, LEFT + COLS * PITCH - 7, file.y + 40, { right: true, o: 1 - 0.6 * gone });
+      // the space it gave back lies where the file was
+      const away = seg(t, OUT + 40, OUT + 360);
+      for (const c of file.cells) {
+        if (!first) { const s = seeding(b, c, t, FILM.dur); if (s) up.push(s); continue; }
+        // red, up a little and away, from left to right; at the end they are laid down again the same way
+        const wait = c.c * 24 + c.r * 55 + 60 * c.a, red = seg(t, GO + wait - 160, GO + wait), off = seg(t, GO + wait, GO + wait + 560, E.io3), on = seg(t, OUT + 150 + wait * 0.6, OUT + 150 + wait * 0.6 + 420, E.out3);
+        if (off > 0 && on < 1) b.hole(c, { o: clamp(off * 2) * (1 - on) * (1 - 0.55 * seg(t, FREE, FREE + 700) * (1 - away)) });
+        if (t < OUT) { if (off < 1) (off > 0 ? up.push({ p: c, z: 70 * off, s: 1 - off, o: 1, c: LEMON.map((v, i) => mix(v, RED[i], red)) }) : b.tile(c, { c: LEMON.map((v, i) => mix(v, RED[i], red)) })); }
+        else if (on > 0) b.tile(c, { z: 40 * (1 - on), s: on });
+      }
+    }
+    b.word("603 MB free", LEFT - 5, files[0].y + 153, { size: 124, weight: 700, c: "#e4f21a", upto: seg(t, FREE, FREE + 820, E.io3), o: 1 - seg(t, OUT + 40, OUT + 360) });
+    for (const u of up) b.tile(u.p, u);
+
+    card(ask, t, ASK, PRESS + 90, 500, 452);
+    pressed(go, t, PRESS);
+    mouse(t, [[ASK - 100, 1260, 860], [PRESS - 220, 1026, 676], [PRESS + 260, 1026, 676], [PRESS + 1000, 1270, 870]], PRESS);
+    rise(A, t, SAY, OUT - 60); rise(B, t, SAY + 380, OUT);
+  };
+}
+</script>

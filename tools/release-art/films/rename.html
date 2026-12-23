@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- "Rename before you download" (2.6.0). The name itself is made of pieces, and none of them is here yet: outlines. They regroup
+     into the new name, and only then the download fills it. Seen straight on, the camera never moves. -->
+<meta charset="utf-8">
+<title>rename</title>
+<link rel="stylesheet" href="film.css">
+<div id="stage"><canvas id="map"></canvas></div>
+<script src="film.js"></script>
+<script src="pieces.js"></script>
+<script>
+const FILM = { dur: 6800, still: 5000 };
+const GLYPHS = {
+  P: "11110 10001 10001 11110 10000 10000 10000", A: "01110 10001 10001 11111 10001 10001 10001", R: "11110 10001 10001 11110 10100 10010 10001",
+  T: "11111 00100 00100 00100 00100 00100 00100", 1: "010 110 010 010 010 010 111", " ": "0 0 0 0 0 0 0",
+  I: "111 010 010 010 010 010 111", N: "10001 11001 11001 10101 10011 10011 10001", O: "01110 10001 10001 10001 10001 10001 01110",
+};
+function START() {
+  const b = brush($("#map")), X = 57, Y = 206;
+  const spell = (text) => {
+    let col = 0; const cells = [];
+    for (const ch of text) {
+      const rows = GLYPHS[ch].split(" ");
+      rows.forEach((row, r) => [...row].forEach((v, c) => { if (v === "1") cells.push({ c: col + c, r, x: X + (col + c) * PITCH + TILE / 2, y: Y + r * PITCH + TILE / 2 }); }));
+      col += rows[0].length + 1;
+    }
+    cells.sort((p, q) => p.c - q.c || p.r - q.r);
+    return Object.assign(cells, { end: X + (col - 1) * PITCH });
+  };
+  const from = spell("PART 1"), to = spell("INTRO"), n = Math.max(from.length, to.length);
+  const cells = Array.from({ length: n }, (_, i) => ({ p: from[Math.floor(i * from.length / n)], q: to[Math.floor(i * to.length / n)], a: rnd(i * 2.3 + 4), u: i / n }));
+  const EDIT = 380, MOVE = 850, LAND = 2650, OUT = 5750;
+
+  FILM.seek = (t) => {
+    b.look(FRONT);
+    for (let r = 0; r < 7; r++) for (let c = 0; c < 30; c++) b.hole({ x: X + c * PITCH + TILE / 2, y: Y + r * PITCH + TILE / 2 }, { c: "#1b1b1f", w: 2 });
+
+    const up = [];
+    for (const k of cells) {
+      const go = seg(t, MOVE + 420 * k.u + 120 * k.a, MOVE + 420 * k.u + 120 * k.a + 820, E.io3) - seg(t, OUT + 120 + 260 * k.u, OUT + 120 + 260 * k.u + 640, E.io3);
+      const at = { x: mix(k.p.x, k.q.x, go), y: mix(k.p.y, k.q.y, go) };
+      const down = seg(t, LAND + 1500 * k.a, LAND + 1500 * k.a + 560, E.out3), off = seg(t, OUT + 200 * k.u, OUT + 200 * k.u + 260, E.io3), ripe = seg(t, LAND + 1500 * k.a + 340, LAND + 1500 * k.a + 860);
+      if (down < 1 || off > 0) b.hole(at, { c: "#dedee4", w: 4.6, o: down < 1 ? 1 : off });
+      if (down > 0 && off < 1) up.push([at, { z: 150 * (1 - down), s: (0.4 + 0.6 * down) * (1 - off), o: clamp(down * 3), c: blend(WHITE, LEMON, ripe) }]);
+    }
+    for (const [p, o] of up) b.tile(p, o);
+
+    // the caret of somebody typing
+    const w = seg(t, MOVE + 100, MOVE + 1300, E.io3), blink = t < MOVE || t > MOVE + 1360 ? Math.floor((t - EDIT) / (FRAME * 9) + 0.001) % 2 === 0 : true;
+    if (t >= EDIT && t < LAND - 150 && blink) b.bar(mix(from.end, to.end, w) + 6, Y - 14, 9, 7 * PITCH + 21, "#e4f21a", 4);
+
+    // how much of it is here: counted from the tiles that lie
+    const tick = Math.floor(t / FRAME + 0.001) * FRAME, here = cells.filter((k) => tick >= LAND + 1500 * k.a + 340).length / n, gone = seg(t, OUT, OUT + 300);
+    b.word(".mkv", X - 4, 632, { size: 132, weight: 700 });
+    b.word(`${Math.round(here * 100)}%`, 1139, 632, { size: 132, weight: 700, right: true, c: here === 1 ? "#e4f21a" : "#f4f4f5", o: seg(t, LAND - 200, LAND + 100) * (1 - gone) });
+  };
+}
+</script>

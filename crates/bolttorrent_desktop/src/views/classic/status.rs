@@ -1,9 +1,10 @@
 //! The status bar (`.t-sb`, 28 px): the open network's connection and port, DHT nodes, the
 //! speeds with the session's totals and the upload limit, TorrentVPN's address and how many
 //! came in through it, the free space where downloads go. The session numbers come from
-//! `session_stats()` every 2 s, as Tablo's status bar gets them; the free space every 30 s.
+//! `session_stats()` every 2 s, as Tablo's status bar gets them; the free space every 30 s and
+//! when «Освободить место» closes. Too little of it for what still downloads is told in amber.
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -14,14 +15,15 @@ use gpui_kit::{
 
 use crate::{
     api::{IntakeLink, Kind, Link, StartupStep},
+    chrome::Corners as _,
     format::{bytes, speed},
-    i18n::{L, Lang, lang, plural},
+    i18n::{L, Lf, plural},
     layout::StatusItem,
     model::AppModel,
     motion,
     prefs::Look,
     theme::{self, Palette},
-    views::fixes,
+    views::{dialogs::space, fixes},
 };
 
 use super::{
@@ -91,10 +93,10 @@ pub(super) fn poll_free(model: &Entity<AppModel>, cx: &mut Context<ClassicView>)
                 match dir {
                     Some(dir) => {
                         if let Ok(Some(free)) = backend.free_space(&dir).await {
-                            let drive = drive_of(&dir);
+                            let now = Some((dir, free));
                             let alive = this.update(cx, |v, cx| {
-                                if v.free.as_ref() != Some(&(drive.clone(), free)) {
-                                    v.free = Some((drive, free));
+                                if v.free != now {
+                                    v.free = now;
                                     cx.notify();
                                 }
                             });
@@ -117,6 +119,12 @@ pub fn drive_of(path: &str) -> String {
     // A Mac's other disks by their names; its own has none worth telling.
     if let Some(rest) = path.strip_prefix("/Volumes/") {
         return rest.split('/').next().unwrap_or_default().to_owned();
+    }
+    // On Linux where another disk is mounted; the first one is everywhere else.
+    #[cfg(target_os = "linux")]
+    if path.starts_with('/') {
+        let root = bolttorrent_core::disk::volume_root(path.as_ref());
+        return if root == std::path::Path::new("/") { String::new() } else { root.display().to_string() };
     }
     let b = path.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
@@ -180,10 +188,10 @@ impl ClassicView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme::colors(cx);
-        let w = window.viewport_size().width.as_f32();
+        let w = crate::chrome::room(window).width.as_f32();
         let m = self.model.read(cx);
         // «5 ошибок» stands first and always; the parts after it step aside that much sooner.
-        let (fixes_n, fixes_red) = fixes::tally(m);
+        let (fixes_n, fixes_red) = self.mend(cx);
         let fixes_probe = fixes::badge_probe(m);
         let fixes_text = fixes::count_text(fixes_n);
         let w = if fixes_n > 0 {
@@ -195,7 +203,6 @@ impl ClassicView {
         // Bigger text needs a wider window for the same parts.
         let w = w / super::ui::text_scale();
         let snap = m.snap.as_deref();
-        let ru = lang() == Lang::Ru;
         // A first start without an adapter says so, not that one is missing.
         let unset = m.needs_adapter();
         let air = m.air_on();
@@ -213,7 +220,7 @@ impl ClassicView {
         let (w, tight) = match startup {
             Some(st) => {
                 let words = theme::fs(11.5).as_f32();
-                let words = super::ui::text_w(window, &crate::present::startup_text(st), words);
+                let words = super::ui::figures_w(window, &crate::present::startup_text(st), words);
                 let bar = if st.step == StartupStep::Opening { 0. } else { START_BAR };
                 let w = w - (words + bar - CONN_ROOM).max(0.) / super::ui::text_scale();
                 (w, w < NO_WORDS)
@@ -259,11 +266,9 @@ impl ClassicView {
                 Link::Starting { adapter, .. } => (
                     false,
                     true,
-                    match (lang(), adapter.is_empty()) {
-                        (Lang::En, false) => format!("Looking for {adapter}…"),
-                        (Lang::Ru, false) => format!("Ищем {adapter}…"),
-                        (Lang::En, true) => "Looking for the adapter…".to_owned(),
-                        (Lang::Ru, true) => "Ищем адаптер…".to_owned(),
+                    match adapter.is_empty() {
+                        false => Lf!("Looking for {adapter}…", "Ищем {adapter}…"),
+                        true => L("Looking for the adapter…", "Ищем адаптер…").to_owned(),
                     },
                     None,
                 ),
@@ -296,17 +301,20 @@ impl ClassicView {
                 .into_any_element()
         };
         let (hover_bg, press_bg) = (p.raise_2, p.raise_3);
-        let conn = part("cl-sb-conn")
+        // What a click opens has a plate under the pointer; what only tells has none.
+        let pressed = |d: gpui_kit::Stateful<Div>| {
+            d.px(px(6.))
+                .h(px(22.))
+                .mx(px(-6.))
+                .rounded(theme::r(5.))
+                .cursor_pointer()
+                .key_stop()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg))
+        };
+        let conn = pressed(part("cl-sb-conn"))
             .debug_selector(|| "cl-sb-conn".into())
-            .px(px(6.))
-            .h(px(22.))
-            .ml(px(-6.))
-            .rounded(theme::r(5.))
             .gap(px(6.))
-            .cursor_pointer()
-            .key_stop()
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(press_bg))
             .when(!ok && !wait, |d| d.text_color(p.red))
             // A start's words are the last to give way, cut short.
             .when(startup.is_some(), |d| d.flex_shrink_1().min_w_0())
@@ -359,31 +367,32 @@ impl ClassicView {
         let l = self.layout(cx);
         let shows = |i: StatusItem| l.shows(i);
         let mut groups: Vec<Vec<AnyElement>> = Vec::new();
-        if shows(StatusItem::Picked) && w >= NO_PICKED && !f.all.is_empty() && !f.stats_open {
+        if shows(StatusItem::Picked) && w >= NO_PICKED && f.whole > 0 && !f.stats_open {
             let picked = f.picked.len();
             let (n, size) = if picked > 1 {
                 let of: std::collections::HashSet<&String> = f.picked.iter().collect();
                 let list = f.rows.iter().filter(|t| of.contains(&t.info_hash));
                 (picked, list.map(|t| t.selected_bytes).sum::<u64>())
-            } else if f.groups.is_empty() {
-                (f.rows.len(), f.rows.iter().map(|t| t.selected_bytes).sum())
             } else {
                 // Folded groups count as well.
-                (
-                    f.groups.iter().map(|g| g.n).sum(),
-                    f.groups.iter().map(|g| g.bytes).sum(),
-                )
+                (f.shown(), f.bytes)
             };
-            let what = match (lang(), picked > 1) {
-                (Lang::En, true) => "Selected:",
-                (Lang::Ru, true) => "Выбрано:",
-                (Lang::En, false) => "Torrents:",
-                (Lang::Ru, false) => "Раздач:",
+            let what = match picked > 1 {
+                true => L("Selected:", "Выбрано:"),
+                false => L("Torrents:", "Раздач:"),
             };
+            // With a filter on: of how many.
+            let of = (picked <= 1 && n < f.whole).then(|| Lf!(
+                "of {n}",
+                "из {n}",
+                n = grouped(f.whole as u64),
+            ));
             groups.push(vec![
                 part("cl-sb-picked")
+                    .debug_selector(|| "cl-sb-picked".into())
                     .child(what)
                     .child(strong(grouped(n as u64), p.text))
+                    .children(of)
                     .child("·")
                     .child(bytes(size))
                     .tooltip(tip(if picked > 1 {
@@ -444,8 +453,9 @@ impl ClassicView {
         let mut speeds = Vec::new();
         if shows(StatusItem::Down) {
             speeds.push(
-                part("cl-sb-down")
-                    .child(theme::svg_icon_inherit("arrow-down", 12.))
+                pressed(part("cl-sb-down"))
+                    // The colours of the graph right over them.
+                    .child(theme::svg_icon("arrow-down", 12., p.blue))
                     .child(strong(sp(down), p.text))
                     .when_some(down_limit, |d, l| d.child(format!("/ {l}")))
                     .when_some(st.filter(|_| totals), |d, st| {
@@ -455,8 +465,6 @@ impl ClassicView {
                         "Download now / its limit (this session). Click for the statistics",
                         "Приём сейчас / предел (за сессию). Нажмите, чтобы открыть статистику",
                     )))
-                    .cursor_pointer()
-                    .key_stop()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model
                             .update(cx, |m, cx| m.open_session_stats(true, cx));
@@ -466,8 +474,8 @@ impl ClassicView {
         }
         if shows(StatusItem::Up) {
             speeds.push(
-                part("cl-sb-up")
-                    .child(theme::svg_icon_inherit("arrow-up", 12.))
+                pressed(part("cl-sb-up"))
+                    .child(theme::svg_icon("arrow-up", 12., p.green))
                     .child(strong(sp(up), p.text))
                     .when_some(up_limit, |d, l| d.child(format!("/ {l}")))
                     .when_some(st.filter(|_| totals), |d, st| {
@@ -477,8 +485,6 @@ impl ClassicView {
                         "Upload now / its limit (this session). Click for the statistics",
                         "Отдача сейчас / предел (за сессию). Нажмите, чтобы открыть статистику",
                     )))
-                    .cursor_pointer()
-                    .key_stop()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model
                             .update(cx, |m, cx| m.open_session_stats(true, cx));
@@ -501,15 +507,12 @@ impl ClassicView {
                     adapter, address, ..
                 } => {
                     let n = s.air_reach.incoming;
-                    let came = if ru {
-                        format!(
-                            ", {} {}",
-                            grouped(n),
-                            plural(n, ["", ""], ["входящее", "входящих", "входящих"])
-                        )
-                    } else {
-                        format!(", {} incoming", grouped(n))
-                    };
+                    let came = Lf!(
+                        ", {n} incoming",
+                        ", {n} {ru_word}",
+                        n = grouped(n),
+                        ru_word = plural(n, ["", ""], ["входящее", "входящих", "входящих"]),
+                    );
                     div()
                         .flex()
                         .child(format!("{adapter}: "))
@@ -522,20 +525,18 @@ impl ClassicView {
                     .child(match other.adapter() {
                         _ if unset => L("No adapter chosen", "Адаптер не выбран").to_owned(),
                         "" => L("No adapter", "Нет адаптера").to_owned(),
-                        name => format!("{name}: {}", L("no adapter", "нет адаптера")),
+                        name => Lf!("{name}: no adapter", "{name}: нет адаптера"),
                     })
                     .into_any_element(),
             };
             groups.push(vec![
-                part("cl-sb-vpn")
+                pressed(part("cl-sb-vpn"))
                     .debug_selector(|| "cl-sb-vpn".into())
                     .child(vpn)
                     .tooltip(tip(L(
                         "Air's adapter and the connections that came in through it. Click for Air's health",
                         "Адаптер Эфира и соединения, пришедшие через него. Нажмите, чтобы открыть «Здоровье Эфира»",
                     )))
-                    .cursor_pointer()
-                    .key_stop()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.update(cx, |m, cx| m.open_health(true, cx));
                     }))
@@ -545,12 +546,11 @@ impl ClassicView {
 
         let mut bar = div()
             .id("cl-sb")
+            .window_bottom(window)
             .debug_selector(|| "cl-sb".into())
             .h(px(status_h()))
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(14.))
+            .row(14.)
             .px(px(12.))
             .bg(p.bg_2)
             .border_t_1()
@@ -602,23 +602,39 @@ impl ClassicView {
         }
 
         bar = bar.child(div().flex_1());
-        if let Some((drive, free)) = self.free.as_ref().filter(|_| shows(StatusItem::Free)) {
-            let label = if drive.is_empty() {
-                L("Free:", "Свободно:").to_owned()
-            } else if ru {
-                format!("Свободно на {drive}")
-            } else {
-                format!("Free on {drive}")
+        if let Some((dir, free)) = self.free.as_ref().filter(|_| shows(StatusItem::Free)) {
+            // More is still to come than there is room for: said while something can be done.
+            let short = space::lacking(m, &fixes::disk_of(dir), *free);
+            let drive = drive_of(dir);
+            let label = match (short > 0, drive.is_empty()) {
+                (false, true) => L("Free:", "Свободно:").to_owned(),
+                (false, false) => Lf!("Free on {drive}", "Свободно на {drive}"),
+                (true, true) => L("Short of room:", "Не хватит места:").to_owned(),
+                (true, false) => Lf!("Short on {drive}", "На {drive} не хватит"),
             };
+            let ink = if short > 0 { p.amber } else { p.text };
             bar = bar.child(
                 part("cl-sb-free")
                     .debug_selector(|| "cl-sb-free".into())
+                    .when(short > 0, |d| {
+                        let sign = theme::svg_icon_inherit_as("triangle-alert", 12., true);
+                        let sign = div().debug_selector(|| "cl-sb-short".into()).child(sign);
+                        d.text_color(p.amber).child(sign)
+                    })
                     .child(label)
-                    .child(strong(bytes(*free), p.text))
-                    .tooltip(tip(L(
-                        "Free space where downloads go",
-                        "Свободное место в папке загрузок",
-                    ))),
+                    .child(strong(bytes(if short > 0 { short } else { *free }), ink))
+                    .px(px(6.))
+                    .mr(px(-6.))
+                    .h(px(22.))
+                    .rounded(theme::r(5.))
+                    .cursor_pointer()
+                    .key_stop()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(press_bg))
+                    .tooltip(tip(space::room_hint(short > 0)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model.update(cx, |m, cx| m.open_space(None, cx));
+                    })),
             );
         }
         bar.into_any_element()

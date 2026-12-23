@@ -7,7 +7,7 @@
 //! details pane and status bar. Dialogs and toasts lie over either; the first-start choice of
 //! the look lies over everything.
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, TextFont as _};
 use std::{
     cell::OnceCell,
     rc::Rc,
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{TitleBar, input::Undo};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Context, Div, DragMoveEvent, Entity, ExternalPaths,
@@ -31,10 +31,10 @@ use gpui_kit::{
 use crate::{
     api::{Backend, Kind, Source, ThemePref},
     appearance::Appearance,
-    chrome,
+    chrome::{self, Corners as _},
     i18n::L,
     keys,
-    model::{AppModel, Gate, StartOptions, ViewMode, source_of},
+    model::{AppModel, Gate, StartOptions, source_of},
     motion,
     prefs::{Look, Prefs},
     shell::{self, Task},
@@ -43,16 +43,17 @@ use crate::{
     tray::{self, WindowAction},
     views::{
         achievements::AchievementsView,
+        add_window,
         classic::{ClassicView, picker::LookPicker},
         details::DetailsView,
         dialogs::{
             add_peers::AddPeersView, create::CreateView, edit::EditView, gate::GateView,
-            links::LinksView, logs::LogsView, remove::RemoveView,
+            logs::LogsView, remove::RemoveView,
         },
         hero::HeroView,
         list::ListView,
         mini,
-        drop_halves::{DropHalves, FileDrag},
+        drop_halves::{DropHalves, Over},
         fixes::FixesView,
         palette::PaletteView,
         popout,
@@ -112,6 +113,10 @@ actions!(
         CloseTop,
         /// Ctrl+V with a magnet or http(s) link (or a .torrent path) outside a text box
         PasteLink,
+        /// F1
+        ShowKeys,
+        /// Ctrl+Z outside a text box: the torrents just removed come back
+        BringBack,
         /// Ctrl+Shift+L, demo only: drop or bring back the adapter
         ToggleAdapter,
     ]
@@ -133,8 +138,9 @@ pub fn bind_keys(cx: &mut App) {
         keys::bind("ctrl-1", ShowTab1, w),
         keys::bind("ctrl-2", ShowTab2, w),
         keys::bind("ctrl-3", ShowTab3, w),
-        keys::bind("ctrl-o", AddTorrent, w),
+        // The last one is the one menus show: the buttons say Ctrl+O too.
         keys::bind("ctrl-n", AddTorrent, w),
+        keys::bind("ctrl-o", AddTorrent, w),
         keys::bind("ctrl-f", FindTorrent, w),
         keys::bind("ctrl-l", OpenLog, w),
         keys::bind("ctrl-,", OpenSettings, w),
@@ -151,6 +157,8 @@ pub fn bind_keys(cx: &mut App) {
         keys::bind("ctrl-shift-m", ToggleMini, None),
         keys::bind("escape", CloseTop, w),
         keys::bind("ctrl-v", PasteLink, w),
+        keys::bind("f1", ShowKeys, w),
+        keys::bind("ctrl-z", BringBack, w),
         keys::bind("ctrl-shift-l", ToggleAdapter, w),
     ]);
     cx.on_action(|_: &ToggleMini, cx| cx.defer(mini::toggle));
@@ -165,7 +173,7 @@ pub struct AppView {
     /// The window is on the Mica backdrop.
     mica: bool,
     /// The (dark, tab, look, appearance) the theme was last built for.
-    applied: Option<(bool, Kind, Look, Appearance)>,
+    applied: Option<Dress>,
     /// The height of the title bar a Mac's window buttons stand in the middle of.
     bar_height: f32,
     offscreen: bool,
@@ -181,10 +189,14 @@ pub struct AppView {
     remove: Entity<RemoveView>,
     add_peers: Entity<AddPeersView>,
     replace_trackers: Entity<crate::views::dialogs::replace_trackers::ReplaceTrackersView>,
+    speeds: Entity<crate::views::dialogs::speeds::SpeedsView>,
     settings_file: Entity<crate::views::dialogs::settings_file::SettingsFileView>,
     session_stats: Entity<crate::views::dialogs::session_stats::SessionStatsView>,
     health: Entity<crate::views::dialogs::health::HealthView>,
-    links: Entity<LinksView>,
+    space: Entity<crate::views::dialogs::space::SpaceView>,
+    month: Entity<crate::views::stats::month_dialog::MonthPictureView>,
+    /// What a newer version brings, or the one that runs (`views::update`).
+    news: Entity<crate::views::update::news::NewsView>,
     edit: Entity<EditView>,
     logs: Entity<LogsView>,
     settings: Entity<SettingsView>,
@@ -193,6 +205,7 @@ pub struct AppView {
     remote: Entity<crate::views::remote::RemoteScreen>,
     plugins: Entity<PluginsDialog>,
     palette: Entity<PaletteView>,
+    keys: Entity<crate::views::keys_card::KeysCard>,
     achievements: Entity<AchievementsView>,
     toasts: Entity<ToastsView>,
     classic: Entity<ClassicView>,
@@ -215,6 +228,12 @@ pub struct AppView {
 }
 
 impl AppView {
+    /// Statistics as this window shows them.
+    #[cfg(test)]
+    pub fn stats_page(&self) -> Entity<StatsView> {
+        self.stats.clone()
+    }
+
     pub fn new(
         model: Entity<AppModel>,
         mica: bool,
@@ -230,6 +249,13 @@ impl AppView {
         .detach();
         cx.observe_window_appearance(window, |this, window, cx| this.sync_theme(window, cx))
             .detach();
+        // A translation of the user's own that was saved in an editor is read when they come back.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.model.update(cx, |m, cx| m.look_at_own_languages(cx));
+            }
+        })
+        .detach();
         // The first start asks for the look; checks off screen get Tablo without asking.
         if !offscreen && model.read(cx).prefs.look.is_none() {
             model.update(cx, |m, _| m.picking_look = true);
@@ -255,14 +281,37 @@ impl AppView {
             let home = this.remote.read(cx).home();
             let back = home
                 .or_else(|| window.focus_lost_restore_target(cx))
+                .filter(|h| *h != this.focus)
+                // A dialog closed: the keys are the list's again (Del, Del, Del down the rows),
+                // unless one stands under it still (Search under the add dialog takes them itself).
+                .or_else(|| {
+                    let under = this.model.read(cx).modal_open();
+                    if under { None } else { this.list.read(cx).home(cx) }
+                })
                 .unwrap_or_else(|| this.focus.clone());
             window.focus(&back, cx);
         });
+        // In a low window the tiles fold to one line.
+        let low = |window: &Window| chrome::room(window).height.as_f32() < theme::size::low_window();
+        model.update(cx, |m, _| m.low = low(window));
+        cx.observe_window_bounds(window, move |this: &mut Self, window, cx| {
+            let low = low(window);
+            this.model.update(cx, |m, cx| {
+                if m.low != low {
+                    m.low = low;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let placing = (!offscreen && !model.read(cx).is_demo())
             .then(|| cx.observe_window_bounds(window, Self::placement_changed));
         let m = &model;
         let details = cx.new(|cx| DetailsView::new(m.clone(), cx));
         let stats = cx.new(|cx| StatsView::new(m.clone(), cx));
+        if offscreen {
+            stats.update(cx, |s, cx| s.off_screen(cx));
+        }
         let (d, s) = (details.clone(), stats.clone());
         let settings = cx.new(|cx| SettingsView::new(m.clone(), cx));
         let mut this = AppView {
@@ -282,6 +331,7 @@ impl AppView {
             create: cx.new(|cx| CreateView::new(m.clone(), cx)),
             remove: cx.new(|cx| RemoveView::new(m.clone(), cx)),
             add_peers: cx.new(|cx| AddPeersView::new(m.clone(), cx)),
+            speeds: cx.new(|cx| crate::views::dialogs::speeds::SpeedsView::new(m.clone(), cx)),
             replace_trackers: cx.new(|cx| {
                 crate::views::dialogs::replace_trackers::ReplaceTrackersView::new(m.clone(), cx)
             }),
@@ -292,7 +342,11 @@ impl AppView {
                 crate::views::dialogs::session_stats::SessionStatsView::new(m.clone(), cx)
             }),
             health: cx.new(|cx| crate::views::dialogs::health::HealthView::new(m.clone(), cx)),
-            links: cx.new(|cx| LinksView::new(m.clone(), cx)),
+            space: cx.new(|cx| crate::views::dialogs::space::SpaceView::new(m.clone(), cx)),
+            month: cx.new(|cx| {
+                crate::views::stats::month_dialog::MonthPictureView::new(m.clone(), cx)
+            }),
+            news: cx.new(|cx| crate::views::update::news::NewsView::new(m.clone(), cx)),
             edit: cx.new(|cx| EditView::new(m.clone(), cx)),
             logs: cx.new(|cx| LogsView::new(m.clone(), cx)),
             settings: settings.clone(),
@@ -301,6 +355,7 @@ impl AppView {
             remote: cx.new(|cx| crate::views::remote::RemoteScreen::new(m.clone(), cx)),
             plugins: cx.new(|cx| PluginsDialog::new(m.clone(), cx)),
             palette: cx.new(|cx| PaletteView::new(m.clone(), cx).with_settings(settings, cx)),
+            keys: cx.new(|cx| crate::views::keys_card::KeysCard::new(m.clone(), window, cx)),
             achievements: cx.new(|cx| AchievementsView::new(m.clone(), cx)),
             toasts: cx.new(|cx| ToastsView::new(m.clone(), cx)),
             classic: cx.new(|cx| ClassicView::new(m.clone(), d, s, cx)),
@@ -332,7 +387,7 @@ impl AppView {
         let now = if m.look() == Look::Classic {
             self.classic.read(cx).now(cx)
         } else {
-            menu_bar::now_in_tablo(m)
+            menu_bar::now_in_tablo(m, cx)
         };
         menu_bar::sync(&now, cx);
     }
@@ -385,13 +440,7 @@ impl AppView {
 
     /// Builds the theme again when light/dark (the choice or Windows') or the tab changed.
     fn sync_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (pref, smooth) = {
-            let a = &self.model.read(cx).prefs.appearance;
-            (a.motion, a.smooth_scroll)
-        };
-        motion::sync_reduce(cx, pref);
-        // Reduced motion scrolls a step at once, like the rest of the window.
-        crate::smooth::set_enabled(smooth && !cx.reduce_motion());
+        sync_motion(&self.model, cx);
         let m = self.model.read(cx);
         // The first-start choice of the look has Classic's bar too.
         let bar_height = if m.picking_look {
@@ -405,15 +454,8 @@ impl AppView {
             self.bar_height = bar_height;
             chrome::place_lights(bar_height, window);
         }
-        let dark = match m.prefs.theme {
-            ThemePref::Dark => true,
-            ThemePref::Light => false,
-            ThemePref::System => matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
-        };
-        let want = (dark, m.mode, m.look(), m.prefs.appearance.clone());
+        let want = dress_of(m, window);
+        let dark = want.0;
         if self.applied.as_ref() != Some(&want) {
             // Mica where Windows has it and the user keeps it on («Оформление»).
             let mica = self.mica && want.3.mica;
@@ -426,7 +468,7 @@ impl AppView {
             }
             theme::apply(cx, dark, want.1, mica, want.2, &want.3);
             // Bigger text in the smallest window of a Mac: the window takes the room for it.
-            let (now, min) = (window.viewport_size(), sz::window_min(want.3.text_scale()));
+            let (now, min) = (chrome::room(window), sz::window_min(want.3.text_scale()));
             if self.applied.as_ref().is_some_and(|a| a.3.text_size < want.3.text_size)
                 && (now.width < px(min.0) || now.height < px(min.1))
                 && theme::on_mac()
@@ -445,20 +487,34 @@ impl AppView {
     }
 
     /// Files let go over the window. Without a dialog they land in the half under the pointer;
-    /// an open dialog keeps its own drop: the add dialog takes the .torrent it asks for, any
-    /// other lets the add dialog come over it.
+    /// an open dialog keeps its own drop: the add dialog takes them all, any other lets the add
+    /// dialog come over it.
     fn on_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        self.dropping.clear();
+        let drag = self.dropping.let_go(paths);
         cx.notify();
         let m = self.model.read(cx);
-        if !m.modal_open() {
-            let left = crate::views::drop_halves::is_left(
-                window.mouse_position().x,
-                window.viewport_size().width,
-            );
-            let drag = FileDrag::of(paths);
-            self.model.update(cx, |m, cx| drag.drop_on(left, m, cx));
-            return;
+        match Over::of(m) {
+            Over::Window => {
+                let left = crate::views::drop_halves::is_left(
+                    chrome::inside(window.mouse_position(), window).x,
+                    chrome::room(window).width,
+                );
+                self.model.update(cx, |m, cx| drag.drop_on(left, m, cx));
+                return;
+            }
+            Over::Create if drag.is_own() => {
+                let busy = self.create.read(cx).busy();
+                self.model.update(cx, |m, cx| {
+                    if busy {
+                        let text = L("Wait until this torrent is made", "Дождитесь, пока создастся этот торрент");
+                        m.toast(text.to_owned(), crate::model::ToastTone::Info, None, None, cx);
+                    } else {
+                        drag.share(m, cx);
+                    }
+                });
+                return;
+            }
+            _ => {}
         }
         if m.win.locked || m.picking_look {
             return;
@@ -469,20 +525,8 @@ impl AppView {
             self.remote.update(cx, |r, cx| r.take_files(&paths, window, cx));
             return;
         }
-        let mut items: Vec<String> = paths
-            .paths()
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        if let Some(i) = items.iter().position(|s| source_of(s).is_some())
-            && let Some(first) = source_of(&items[i])
-            && self.gate.update(cx, |g, cx| g.take_drop(&first, cx))
-        {
-            items.remove(i);
-            if !items.iter().any(|s| source_of(s).is_some()) {
-                return;
-            }
-        }
+        let items: Vec<String> =
+            paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
         self.model.update(cx, |m, cx| m.take_incoming(&items, cx));
     }
 
@@ -493,8 +537,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let x = ev.event.position.x;
-        let left = crate::views::drop_halves::is_left(x, window.viewport_size().width);
+        let x = chrome::inside(ev.event.position, window).x;
+        let left = crate::views::drop_halves::is_left(x, chrome::room(window).width);
         let paths = ev.drag(cx);
         let news = self.dropping.over(paths, left);
         if news {
@@ -502,42 +546,86 @@ impl AppView {
         }
     }
 
+    /// Ctrl+Z: what was just removed is back. Not from a text box, whose own Undo has nothing
+    /// left to do there, and not under a dialog.
+    fn bring_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.free(cx) && !typing(window) {
+            self.model.update(cx, |m, cx| m.bring_last_back(cx));
+        }
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         if !self.free(cx) {
             return;
         }
-        let model = self.model.clone();
-        crate::pick::clipboard(cx, move |text, cx| {
-            if let Some(text) = text
-                && !model.read(cx).modal_open()
-            {
-                add_pasted(&model, &text, cx);
-            }
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        // Several links at once are a list of downloads.
+        let (links, _) = crate::views::dialogs::links::parse_links(&text);
+        if links.len() > 1 {
+            self.model.update(cx, |m, cx| m.ask_about(Kind::Intake, links, cx));
+            return;
+        }
+        let Some(source) = source_of(&text) else {
+            return;
+        };
+        // The tab decides the network: a link pasted on Air is resolved only through the adapter.
+        self.model.update(cx, |m, cx| {
+            let gate = Gate {
+                kind: m.mode,
+                source: Some(source),
+            };
+            m.open_gate(Some(gate), cx)
         });
     }
 }
 
-/// Links pasted into the window itself.
-pub(crate) fn add_pasted(model: &Entity<AppModel>, text: &str, cx: &mut App) {
-    // Several links at once go to "Add links".
-    let (links, _) = crate::views::dialogs::links::parse_links(text);
-    if links.len() > 1 {
-        let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
-        let text = text.join("\n");
-        model.update(cx, |m, cx| m.open_links(Some(text), cx));
+/// What a theme is made for: dark or light, the tab, the look and what is chosen under «Оформление».
+type Dress = (bool, Kind, Look, Appearance);
+
+fn dress_of(m: &AppModel, window: &Window) -> Dress {
+    let dark = match m.prefs.theme {
+        ThemePref::Dark => true,
+        ThemePref::Light => false,
+        ThemePref::System => matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    };
+    (dark, m.mode, m.look(), m.prefs.appearance.clone())
+}
+
+fn sync_motion(model: &Entity<AppModel>, cx: &mut App) {
+    let a = &model.read(cx).prefs.appearance;
+    let (pref, smooth) = (a.motion, a.smooth_scroll);
+    motion::sync_reduce(cx, pref);
+    // Reduced motion scrolls a step at once, like the rest of the window.
+    crate::smooth::set_enabled(smooth && !cx.reduce_motion());
+}
+
+/// The theme for a small window without the main one, which keeps it otherwise: on Linux that is
+/// not there while it is in the tray.
+pub fn dress_alone(window: &Window, cx: &mut App) {
+    struct Worn(Dress);
+    impl gpui_kit::Global for Worn {}
+    if !mini::out_of_sight(cx) {
         return;
     }
-    let Some(source) = source_of(text) else {
+    let Some(model) = mini::model(cx) else { return };
+    let want = dress_of(model.read(cx), window);
+    if cx.try_global::<Worn>().is_some_and(|worn| worn.0 == want) {
         return;
-    };
-    // The tab decides the network: a link pasted on Air is resolved only through the adapter.
-    model.update(cx, |m, cx| {
-        let gate = Gate {
-            kind: m.mode,
-            source: Some(source),
-        };
-        m.open_gate(Some(gate), cx)
-    });
+    }
+    sync_motion(&model, cx);
+    theme::apply(cx, want.0, want.1, false, want.2, &want.3);
+    cx.set_global(Worn(want));
+    cx.refresh_windows();
+}
+
+/// Whether a text box has the keys now.
+fn typing(window: &Window) -> bool {
+    window.context_stack().iter().any(|c| c.contains("Input"))
 }
 
 /// Tablo's inspector edge being dragged.
@@ -552,14 +640,10 @@ impl AppView {
         let p = theme::colors(cx);
         let m = self.model.read(cx);
         let tl = &m.prefs.layout.tablo;
-        // In the table view the inspector opens on demand, wherever it is docked.
-        let show_side = match m.view {
-            ViewMode::Rows => tl.inspector != InspectorDock::Hidden,
-            ViewMode::Table => m.side_open,
-        };
+        let show_side = m.column_shown();
         let left = tl.inspector == InspectorDock::Left;
         let hero = tl.hero && !tl.tiles_of(m.mode).is_empty();
-        let vw = window.viewport_size().width.as_f32();
+        let vw = chrome::room(window).width.as_f32();
         let side_w = tl.inspector_width(vw, LIST_MIN);
         // The list and the inspector are cached views: a frame asked for by something else (the
         // tiles' figures ticking, a hover in another region) reuses their last paint instead of
@@ -575,7 +659,7 @@ impl AppView {
             .when(hero, |d| {
                 // The tiles have a height of their own (compact or not): cached too.
                 let h = if m.hero_compact() {
-                    crate::views::hero::COMPACT_H
+                    crate::views::hero::folded_h()
                 } else {
                     theme::size::hero()
                 };
@@ -636,7 +720,7 @@ impl AppView {
                     } else {
                         (b.right() - x).as_f32() - 12. - 6.
                     };
-                    let room = window.viewport_size().width.as_f32() - LIST_MIN;
+                    let room = chrome::room(window).width.as_f32() - LIST_MIN;
                     let w = want.clamp(INSPECTOR_MIN, INSPECTOR_MAX.min(room).max(INSPECTOR_MIN));
                     model.update(cx, |m, cx| {
                         if m.prefs.layout.tablo.inspector_w != Some(w) {
@@ -697,7 +781,7 @@ impl Render for AppView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.stats.clone())
+                    .child(StatsView::page(&self.stats))
             });
             div()
                 .flex_1()
@@ -796,15 +880,16 @@ impl Render for AppView {
         };
 
         // Files dragged over the window cover everything under the title bar (in Classic, under
-        // the toolbar) with two halves. A dialog has the window to itself: there the drop is
-        // only caught, so that it is not lost on what lies over the window's own ground.
+        // the toolbar) with two halves, or with one area where a dialog takes them. Another dialog
+        // has the window to itself: there the drop is only caught, so that it is not lost on what
+        // lies over the window's own ground.
         if !cx.has_active_drag() {
             self.dropping.clear();
         }
-        let modal = self.model.read(cx).modal_open();
+        let over = Over::of(self.model.read(cx));
         let halves = self
             .dropping
-            .render(&self.model, modal, look, window, cx)
+            .render(&self.model, over, look, window, cx)
             .map(|d| {
                 let to = self.model.read(cx).remote_on_top().then(|| self.remote.read(cx).drop_card(&p));
                 d.children(to.flatten()).on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -812,6 +897,7 @@ impl Render for AppView {
                 }))
             });
         let left_window = cx.weak_entity();
+        chrome::sync(true, window, cx);
         div()
             .id("app")
             .key_context(WINDOW)
@@ -823,8 +909,9 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .bg(p.window_bg())
+            .window_corners(window)
             .text_color(p.text)
-            .font_family(theme::font_text())
+            .text_font()
             // No tabular figures here: they widen Inter's hyphen. Elements that show live numbers
             // set `theme::tnum()` themselves.
             .text_size(theme::fs(14.))
@@ -941,6 +1028,18 @@ impl Render for AppView {
                 this.model.update(cx, |m, cx| m.escape(cx));
             }))
             .on_action(cx.listener(|this, _: &PasteLink, _, cx| this.paste(cx)))
+            .on_action(cx.listener(|this, _: &ShowKeys, _, cx| {
+                this.model.update(cx, |m, cx| m.open_keys(true, cx));
+            }))
+            // «?» is another key in every layout: the sign counts, not where it is.
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                if e.keystroke.key_char.as_deref() == Some("?") && !typing(window) {
+                    this.model.update(cx, |m, cx| m.open_keys(true, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &BringBack, window, cx| this.bring_back(window, cx)))
+            // A Mac's menu «Правка → Отменить» takes ⌘Z first and says it so.
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.bring_back(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleAdapter, _, cx| {
                 this.model.read(cx).backend().toggle_adapter();
             }))
@@ -960,6 +1059,8 @@ impl Render for AppView {
                 this
             })
             .child(layout)
+            // Right over the page they stand on: a trophy that moves draws itself, not the page.
+            .children((stats_open && ready && !remote).then(|| self.stats.read(cx).trophies()))
             // The drawer, when Tablo has no column for the details (the inspector hidden).
             .when(
                 look == Look::Tablo && !remote && !self.model.read(cx).tablo_panel_column(),
@@ -972,8 +1073,9 @@ impl Render for AppView {
             .child(self.session_stats.clone())
             // Under the journal and the settings it opens: closing them comes back to it.
             .child(self.health.clone())
-            .child(self.links.clone())
             .child(self.edit.clone())
+            // Over the limits of a torrent, whose lists it edits.
+            .child(self.speeds.clone())
             .child(self.settings.clone())
             // Over the settings, where its buttons are.
             .child(self.settings_file.clone())
@@ -984,12 +1086,18 @@ impl Render for AppView {
             // Closed, it draws nothing; it is asked all the same, to see that it was closed.
             .when(!remote, |this| this.child(self.remote.clone()))
             .child(self.plugins.clone())
+            // Over the settings, where a row opens it.
+            .child(self.news.clone())
             // Over the dialogs it can open from (a .torrent opened in Explorer or a second
             // launch while one of them is open): never behind them. Awards stay over it: a
             // toast's «Open» shows them while it is open.
             .child(self.gate.clone())
+            // Over the add dialog too: that one may lack the room this one makes.
+            .child(self.space.clone())
+            .child(self.month.clone())
             .child(self.achievements.clone())
             .child(self.palette.clone())
+            .child(self.keys.clone())
             .child(self.confirm.clone())
             .child(self.toasts.clone())
             .child(self.picker.clone())
@@ -1033,11 +1141,9 @@ pub struct RunOptions {
     pub shot_delay: Duration,
     /// Frames while a script plays (`--film`), then quit.
     pub film: Option<crate::film::Film>,
-    #[cfg(not(target_family = "wasm"))]
     pub live: Option<LiveRun>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub struct LiveRun {
     pub services: bolttorrent_services::Services,
     pub rt: tokio::runtime::Handle,
@@ -1052,7 +1158,6 @@ pub struct LiveRun {
     pub at_exit: Option<Box<dyn FnOnce()>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl LiveRun {
     fn sync_tray(&self, offscreen: bool, cx: &mut App) {
         cx.global_mut::<tray::Tray>()
@@ -1060,10 +1165,231 @@ impl LiveRun {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// How the main window opens: at the start, and on Linux each time it comes back from the tray
+/// (`mini::put_away`: a window out of sight is one that is not there).
+#[derive(Clone)]
+struct MainWindow {
+    mica: bool,
+    offscreen: bool,
+    show: bool,
+    size: (f32, f32),
+    /// Not a picture, a film or the demo: it opens where it was.
+    keeps_place: bool,
+}
+
+impl gpui_kit::Global for MainWindow {}
+
+impl MainWindow {
+    fn options(&self, prefs: &Prefs, cx: &App) -> WindowOptions {
+        // Size and display are chosen together: with several monitors of different scale
+        // GPUI throws a size away that does not belong to the display the window opens on.
+        let (w, h) = chrome::with_frame(self.size);
+        let (min_w, min_h) = sz::window_min(prefs.appearance.text_scale());
+        // The real window opens where it was last time, as big, maximised if it was, on
+        // the display it was on (`AppView::placement_changed`). A display that is gone, or
+        // a place off it (GPUI checks), opens it in the middle of the main one. Pictures,
+        // films and the demo keep their own size.
+        let saved = self
+            .keeps_place
+            .then(|| prefs.main.clone())
+            .flatten()
+            .and_then(|p| {
+                let want = p.display.clone()?;
+                let d = cx
+                    .displays()
+                    .into_iter()
+                    .find(|d| d.uuid().ok().is_some_and(|u| u.to_string() == want))?;
+                Some((d.id(), p))
+            });
+        let (display_id, window_bounds) = match saved {
+            Some((id, p)) => {
+                let [x, y, bw, bh] = p.bounds;
+                let b = Bounds::new(
+                    gpui_kit::point(px(x), px(y)),
+                    size(px(bw.max(min_w)), px(bh.max(min_h))),
+                );
+                (
+                    Some(id),
+                    if p.maximized {
+                        WindowBounds::Maximized(b)
+                    } else {
+                        WindowBounds::Windowed(b)
+                    },
+                )
+            }
+            None => {
+                let display_id = cx.primary_display().map(|d| d.id());
+                let bounds = Bounds::centered(display_id, size(px(w), px(h)), cx);
+                (display_id, WindowBounds::Windowed(bounds))
+            }
+        };
+        let base = TitleBar::window_options();
+        WindowOptions {
+            // A window behind others is drawn half as often: one off screen is looked at in
+            // films and measured, as the one in front would be.
+            inactive_frame_interval: base.inactive_frame_interval.filter(|_| !self.offscreen),
+            display_id,
+            app_id: Some("bolttorrent".into()),
+            // `--offscreen`: created hidden and never activated; `sys` shows it parked
+            // and transparent, so automatic checks flash nothing on the user's screen.
+            show: self.show,
+            focus: self.show,
+            window_bounds: Some(window_bounds),
+            window_background: if self.mica && prefs.appearance.mica {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
+            titlebar: Some(TitlebarOptions {
+                title: Some("BoltTorrent".into()),
+                ..TitleBar::title_bar_options()
+            }),
+            window_min_size: Some(size(px(min_w), px(min_h))),
+            window_decorations: chrome::decorations(),
+            ..base
+        }
+    }
+
+    fn root(
+        &self,
+        model: Entity<AppModel>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<gpui_kit::base::Root> {
+        let view = cx.new(|cx| AppView::new(model, self.mica, self.offscreen, window, cx));
+        let focus = view.read(cx).focus_handle();
+        window.focus(&focus, cx);
+        cx.new(|cx| {
+            let root = gpui_kit::base::Root::new(view, window, cx);
+            // `AppView` paints the ground itself. On Linux its corners are round, and the
+            // root's own ground would fill them.
+            if self.mica || cfg!(target_os = "linux") {
+                root.bg(gpui_kit::transparent_black())
+            } else {
+                root
+            }
+        })
+    }
+}
+
+/// What the close button of the main window does.
+#[cfg(not(target_os = "linux"))]
+fn asks_to_close(model: Entity<AppModel>, window: &mut Window, cx: &mut App) {
+    chrome::on_close(window, cx, move |_, cx| {
+        let tray_active = cx.try_global::<tray::Tray>().is_some_and(tray::Tray::active);
+        if mini::keep_after_main_close(cx, tray_active) {
+            cx.spawn(async |cx: &mut AsyncApp| {
+                tray::hide_window();
+                // The panels' windows go into the tray with it.
+                cx.update(popout::sync);
+            })
+            .detach();
+            return false;
+        }
+        may_quit(&model, cx)
+    });
+}
+
+/// The same on Linux: the window goes, and BoltTorrent stays without it.
+#[cfg(target_os = "linux")]
+fn asks_to_close(model: Entity<AppModel>, window: &mut Window, cx: &mut App) {
+    chrome::on_close(window, cx, move |window, cx| {
+        let (wanted, shown) = cx
+            .try_global::<tray::Tray>()
+            .map_or((false, false), |t| (t.wanted(), t.active()));
+        // Where the desktop draws the frame it tiles its windows, and says it can minimise them
+        // whether or not anything comes of it.
+        let can = window.window_controls().minimize
+            && window.window_decorations() != gpui_kit::Decorations::Server;
+        match tray::on_close(wanted, shown, can) {
+            tray::OnClose::Minimize => {
+                window.minimize_window();
+                false
+            }
+            what => {
+                let tray = what == tray::OnClose::Hide;
+                if mini::keep_after_main_close(cx, tray) {
+                    mini::put_away(cx);
+                    return true;
+                }
+                may_quit(&model, cx)
+            }
+        }
+    });
+}
+
+/// Closing quits here: "Confirm on exit" asks first.
+fn may_quit(model: &Entity<AppModel>, cx: &mut App) -> bool {
+    let asks = crate::views::session_ctl::exit_needs_asking(model.read(cx));
+    if asks {
+        model.update(cx, crate::views::session_ctl::ask_exit);
+    }
+    !asks
+}
+
+/// The main window comes back: out of the tray, or for the first time after a start out of
+/// sight. `minimized`: nobody asked for it, but the icon it could be called by is gone.
+#[cfg(target_os = "linux")]
+pub fn open_main_again(minimized: bool, cx: &mut App) {
+    let Some(how) = cx.try_global::<MainWindow>().cloned() else { return };
+    let Some(model) = mini::model(cx) else { return };
+    let options = how.options(&model.read(cx).prefs, cx);
+    let m = model.clone();
+    let opening = cx.open_window(options, move |window, cx| how.root(m, window, cx));
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let opened = match opening.await {
+            Ok(window) => window,
+            Err(e) => {
+                tracing::error!("Could not open the window again: {e:#}");
+                return cx.update(mini::main_did_not_come);
+            }
+        };
+        cx.update(|cx| {
+            mini::main_is_back(opened.into(), cx);
+            let _ = opened.update(cx, |_, window, cx| {
+                asks_to_close(model, window, cx);
+                if minimized {
+                    window.minimize_window();
+                } else {
+                    sys::raise(window, mini::take_leave(cx));
+                }
+            });
+            popout::restore_with_main(cx);
+        });
+    })
+    .detach();
+}
+
+/// The tests' windows come back as the real one does.
+#[cfg(all(test, target_os = "linux"))]
+pub fn remember_main(cx: &mut App) {
+    let size = (1200., 820.);
+    let how = MainWindow { mica: false, offscreen: false, show: true, size, keeps_place: false };
+    cx.set_global(how);
+}
+
+/// How long a panel may take to appear after BoltTorrent, at sign-in or when it restarts.
+#[cfg(target_os = "linux")]
+const PANEL: Duration = Duration::from_secs(10);
+
+/// Nobody shows the icon of a window that is out of sight: if none comes, it stands minimised, or
+/// open where the desktop does not minimise.
+#[cfg(target_os = "linux")]
+fn keep_a_way_back(wait: Duration, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(wait).await;
+        cx.update(|cx| {
+            if mini::out_of_sight(cx) && !cx.global::<tray::Tray>().active() {
+                tracing::info!("Nothing here shows tray icons: the window is back");
+                mini::show_main_as(true, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
-#[cfg(not(target_family = "wasm"))]
 /// Opens the window and runs until it closes. Returns the exit code; on a Mac it does not return:
 /// the system ends the program once its quit callbacks have run.
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1114,7 +1440,7 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                 }
             }
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                if cx.windows().is_empty() && !mini::out_of_sight(cx) {
                     cx.quit();
                 }
             })
@@ -1148,66 +1474,22 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                 Some("details-window") => Some(crate::layout::Panel::Details),
                 _ => None,
             };
+            // The add dialog in a window of its own (issue #58), likewise.
+            let open_add = o.offscreen
+                && matches!(
+                    o.start.open.as_deref(),
+                    Some("gate-window" | "several-window" | "links-window")
+                );
 
-            // Size and display are chosen together: with several monitors of different scale
-            // GPUI throws a size away that does not belong to the display the window opens on.
-            let (w, h) = o.size;
-            let (min_w, min_h) = sz::window_min(o.prefs.appearance.text_scale());
-            // The real window opens where it was last time, as big, maximised if it was, on
-            // the display it was on (`AppView::placement_changed`). A display that is gone, or
-            // a place off it (GPUI checks), opens it in the middle of the main one. Pictures,
-            // films and the demo keep their own size.
-            let saved = (o.live.is_some() && !o.offscreen && o.shot.is_none() && o.film.is_none())
-                .then(|| o.prefs.main.clone())
-                .flatten()
-                .and_then(|p| {
-                    let want = p.display.clone()?;
-                    let d = cx
-                        .displays()
-                        .into_iter()
-                        .find(|d| d.uuid().ok().is_some_and(|u| u.to_string() == want))?;
-                    Some((d.id(), p))
-                });
-            let (display_id, window_bounds) = match saved {
-                Some((id, p)) => {
-                    let [x, y, bw, bh] = p.bounds;
-                    let b = Bounds::new(
-                        gpui_kit::point(px(x), px(y)),
-                        size(px(bw.max(min_w)), px(bh.max(min_h))),
-                    );
-                    (
-                        Some(id),
-                        if p.maximized {
-                            WindowBounds::Maximized(b)
-                        } else {
-                            WindowBounds::Windowed(b)
-                        },
-                    )
-                }
-                None => {
-                    let display_id = cx.primary_display().map(|d| d.id());
-                    let bounds = Bounds::centered(display_id, size(px(w), px(h)), cx);
-                    (display_id, WindowBounds::Windowed(bounds))
-                }
-            };
-            let options = WindowOptions {
-                display_id,
-                // `--offscreen`: created hidden and never activated; `sys` shows it parked
-                // and transparent, so automatic checks flash nothing on the user's screen.
+            let how = MainWindow {
+                mica,
+                offscreen: o.offscreen,
                 show,
-                focus: show,
-                window_bounds: Some(window_bounds),
-                window_background: if mica && o.prefs.appearance.mica {
-                    WindowBackgroundAppearance::MicaBackdrop
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
-                titlebar: Some(TitlebarOptions {
-                    title: Some("BoltTorrent".into()),
-                    ..TitleBar::title_bar_options()
-                }),
-                window_min_size: Some(size(px(min_w), px(min_h))),
-                ..TitleBar::window_options()
+                size: o.size,
+                keeps_place: o.live.is_some()
+                    && !o.offscreen
+                    && o.shot.is_none()
+                    && o.film.is_none(),
             };
             let (prefs, prefs_path, start) = (o.prefs, o.prefs_path, o.start.clone());
             #[cfg(target_os = "macos")]
@@ -1215,32 +1497,42 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                 let tx = o.live.as_ref().map(|l| l.win_tx.clone());
                 crate::views::classic::menu_bar::install(cx, tx);
             }
-            let offscreen = o.offscreen;
             // The model is made with the window, not before it: the engine's first answers must find
             // the window laid out, or a picked row and a setting asked for are not scrolled to.
             let made: Rc<OnceCell<Entity<AppModel>>> = Rc::default();
+            let options = how.options(&prefs, cx);
+            let make = move |cx: &mut App| {
+                cx.new(|cx| AppModel::new_with_prefs(backend, prefs, prefs_path, start, cx))
+            };
+            // On Linux GPUI shows every window it makes: one that starts out of sight is not made.
+            let without = cfg!(target_os = "linux") && starts_minimized;
+            #[cfg(target_os = "linux")]
+            {
+                cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+                cx.set_global(MainWindow { show: true, ..how.clone() });
+            }
             let model = made.clone();
-            let opening = cx.open_window(options, move |window, cx| {
-                let model = made.get_or_init(|| {
-                    cx.new(|cx| AppModel::new_with_prefs(backend, prefs, prefs_path, start, cx))
-                });
-                let view = cx.new(|cx| AppView::new(model.clone(), mica, offscreen, window, cx));
-                let focus = view.read(cx).focus_handle();
-                window.focus(&focus, cx);
-                cx.new(|cx| {
-                    let root = gpui_kit::base::Root::new(view, window, cx);
-                    if mica {
-                        root.bg(gpui_kit::transparent_black())
-                    } else {
-                        root
-                    }
-                })
-            });
+            let opening = if without {
+                let _ = made.set(make(cx));
+                None
+            } else {
+                Some(cx.open_window(options, move |window, cx| {
+                    let model = made.get_or_init(|| make(cx));
+                    how.root(model.clone(), window, cx)
+                }))
+            };
             // GPUI makes the window after this closure has returned: the rest waits for it.
             cx.spawn(async move |cx: &mut AsyncApp| {
-                let opened = match opening.await {
+                let opened = match opening {
+                    Some(opening) => opening.await.map(Some),
+                    None => Ok(None),
+                };
+                let opened = match opened {
                     Ok(window) => window,
                     Err(e) => {
+                        #[cfg(target_os = "linux")]
+                        let reason = sys::start::no_window(&format!("{e:#}"));
+                        #[cfg(not(target_os = "linux"))]
                         let reason = format!("Could not open the window: {e:#}");
                         if o.live.is_some() && !o.offscreen {
                             sys::fatal(&reason);
@@ -1252,45 +1544,29 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                         return;
                     }
                 };
+                #[cfg(target_os = "linux")]
+                sys::start::opened();
                 let model = model.get().expect("an open window has its model").clone();
                 let film_model = model.clone();
                 let main_target = cx.update(|cx| {
-                    mini::init(cx, opened.into(), model.clone(), o.offscreen);
-                    popout::init(cx, opened.into(), model.clone(), o.offscreen);
+                    mini::init(cx, opened.map(Into::into), model.clone(), o.offscreen);
+                    popout::init(cx, model.clone(), o.offscreen);
+                    add_window::init(cx, model.clone(), o.offscreen);
                     if model.read(cx).win.locked
                         && let Some(tray) = cx.try_global::<tray::Tray>()
                     {
                         tray.set_locked(true);
                     }
                     let close_model = model.clone();
-                    let main_target = opened
-                        .update(cx, |_, window, cx| {
+                    let main_target = opened.and_then(|opened| {
+                        let target = opened.update(cx, |_, window, cx| {
                             if !o.offscreen {
-                                window.on_window_should_close(cx, move |_, cx| {
-                                    let tray_active = cx
-                                        .try_global::<tray::Tray>()
-                                        .is_some_and(tray::Tray::active);
-                                    if mini::keep_after_main_close(cx, tray_active) {
-                                        cx.spawn(async |cx: &mut AsyncApp| {
-                                            tray::hide_window();
-                                            // The panels' windows go into the tray with it.
-                                            cx.update(popout::sync);
-                                        })
-                                        .detach();
-                                        return false;
-                                    }
-                                    // Closing quits here: "Confirm on exit" asks first.
-                                    if crate::views::session_ctl::exit_needs_asking(close_model.read(cx)) {
-                                        close_model.update(cx, crate::views::session_ctl::ask_exit);
-                                        return false;
-                                    }
-                                    true
-                                });
+                                asks_to_close(close_model, window, cx);
                             }
                             sys::window_target(window)
-                        })
-                        .ok()
-                        .flatten();
+                        });
+                        target.ok().flatten()
+                    });
                     if let Some(main) = main_target {
                         sys::set_main_window(main);
                     }
@@ -1328,6 +1604,18 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                             }
                         }
                     }
+                    None if open_add => {
+                        // The dialog's file is read first (`add_window::open`).
+                        let mut target = None;
+                        for _ in 0..100 {
+                            target = cx.update(|cx| add_window::target(cx));
+                            if target.is_some() {
+                                break;
+                            }
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                        }
+                        target
+                    }
                     None => {
                         if !o.offscreen {
                             // Started in the tray (or minimised), they come with the main window.
@@ -1339,21 +1627,33 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
 
                 if let Some(live) = o.live {
                     let offscreen = o.offscreen;
-                    if !offscreen {
+                    if let Some(opened) = opened.filter(|_| !offscreen) {
                         let _ = opened.update(cx, |_, window, cx| {
                             shell::install(window, cx, &model, live.win_tx.clone());
                         });
                     }
+                    // Started minimised, not into the tray.
+                    #[cfg(target_os = "linux")]
+                    if without && !cx.update(|cx| cx.global::<tray::Tray>().wanted()) {
+                        cx.update(|cx| keep_a_way_back(Duration::ZERO, cx));
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     let minimize_to_taskbar =
                         starts_minimized && !cx.update(|cx| cx.global::<tray::Tray>().active());
                     cx.spawn(async move |cx: &mut AsyncApp| {
+                        #[cfg(not(target_os = "linux"))]
                         if minimize_to_taskbar {
                             tray::minimize_window();
                         }
+                        cx.update(add_window::catch_up);
                         while let Ok(action) = live.win_rx.recv().await {
                             let show = match &action {
                                 WindowAction::Show => true,
-                                WindowAction::Do(task) => task.opens_window(),
+                                // The add dialog need not bring the whole window out of the tray.
+                                WindowAction::Do(task) => {
+                                    let apart = || cx.update(|cx| model.read(cx).main_away(cx));
+                                    task.opens_window() && !(task.adds() && apart())
+                                }
                                 _ => false,
                             };
                             if show && !offscreen {
@@ -1390,7 +1690,11 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                                     }
                                 },
                                 WindowAction::Update => {
-                                    model.update(cx, |m, cx| m.install_update(cx));
+                                    let at_once =
+                                        model.update(cx, |m, cx| m.update_from_the_tray(cx));
+                                    if !at_once && !offscreen {
+                                        cx.update(mini::show_main);
+                                    }
                                 }
                                 WindowAction::OpenFolder(hash) => {
                                     model.update(cx, |m, cx| {
@@ -1399,6 +1703,18 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                                             m.open_folder_of(&hash, cx);
                                         }
                                     });
+                                }
+                                #[cfg(target_os = "linux")]
+                                WindowAction::Leave(token) => {
+                                    cx.update(|cx| mini::take_note_of(token, cx));
+                                }
+                                #[cfg(target_os = "linux")]
+                                WindowAction::Panel(there) => {
+                                    // Settings say what the close button does now.
+                                    model.update(cx, |_, cx| cx.notify());
+                                    if !there {
+                                        cx.update(|cx| keep_a_way_back(PANEL, cx));
+                                    }
                                 }
                                 #[cfg(windows)]
                                 WindowAction::TaskbarCreated => cx.update(shell::taskbar_created),
@@ -1434,13 +1750,14 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
 
                 let target = if open_mini {
                     mini_target
-                } else if open_pop.is_some() {
+                } else if open_pop.is_some() || open_add {
                     pop_target
                 } else {
                     main_target
                 };
                 if o.offscreen {
-                    if let Some(target) = target {
+                    // The add dialog's window has parked itself, in the size it wants.
+                    if let Some(target) = target.filter(|_| !open_add) {
                         let size = if open_mini {
                             sys::frame_mini(target);
                             mini::SIZE
@@ -1453,7 +1770,7 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                     sys::round_window_corners(main);
                 }
                 if let Some(film) = o.film {
-                    let t0 = web_time::Instant::now();
+                    let t0 = std::time::Instant::now();
                     // The script plays on the main thread while the frames are taken
                     // on another; both count from t0.
                     let acts = film.acts.clone();
@@ -1461,12 +1778,13 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         for (at, act) in acts {
                             let due = t0 + Duration::from_millis(at);
-                            let now = web_time::Instant::now();
+                            let now = std::time::Instant::now();
                             if due > now {
                                 cx.background_executor().timer(due - now).await;
                             }
                             // Through the window, not the root view: a key's action reaches
                             // the root view, which must not be leased while it runs.
+                            let Some(opened) = opened else { return };
                             let _ = cx.update_window(opened.into(), |_, window, cx| {
                                 crate::film::perform(&act, &model, window, cx)
                             });
@@ -1480,11 +1798,11 @@ pub fn run(backend: Arc<dyn Backend>, mut o: RunOptions) -> i32 {
                             let mut frames = Vec::new();
                             let start = t0 + Duration::from_millis(from);
                             let end = t0 + Duration::from_millis(to);
-                            let now = web_time::Instant::now();
+                            let now = std::time::Instant::now();
                             if start > now {
                                 std::thread::sleep(start - now);
                             }
-                            while web_time::Instant::now() < end {
+                            while std::time::Instant::now() < end {
                                 let at = t0.elapsed().as_millis() as u64;
                                 match sys::grab_window(target) {
                                     Ok(f) => frames.push((at, f)),
@@ -1556,13 +1874,13 @@ async fn picture(
             })
         })
         .context("the window is gone")?;
-    let end = web_time::Instant::now() + delay;
+    let end = std::time::Instant::now() + delay;
     loop {
         window.update(cx, |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
-        if web_time::Instant::now() >= end {
+        if std::time::Instant::now() >= end {
             break;
         }
         cx.background_executor().timer(Duration::from_millis(40)).await;
@@ -1626,7 +1944,6 @@ fn show_notifications(cx: &mut App) {
     .detach();
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// What "Pause all" or "Resume all" of the tray and the taskbar could not do: in the window,
 /// or in a notification while there is no window to see it in.
 fn paused_from_the_tray(
@@ -1678,12 +1995,15 @@ pub(crate) fn apply_shell_task(task: Task, m: &mut AppModel, cx: &mut Context<Ap
                     }),
                     cx,
                 );
+            } else {
+                // It is open already: where it can be seen.
+                m.place_gate(false, cx);
+                cx.notify();
             }
         }
         Task::Create => m.open_create(true, cx),
         Task::Search => m.open_search(true, cx),
         Task::Rss => m.open_rss(true, cx),
-        #[cfg(any(windows, target_os = "macos"))]
         Task::Quiet => m.toggle_quiet(cx),
         Task::PauseAll | Task::ResumeAll | Task::Quit => {}
     }

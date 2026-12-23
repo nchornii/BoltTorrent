@@ -164,6 +164,7 @@ impl Shared {
             if self.moving.lock().contains_key(hash)
                 || self.held_moves.lock().contains_key(hash)
                 || leftovers.contains(hash)
+                || self.file_checks.is_on(hash)
             {
                 continue;
             }
@@ -500,7 +501,7 @@ impl Shared {
             && !waits
         {
             self.attach(session, seed, Vec::new(), false).await;
-            if let Err(e) = self.finish_action(Kind::Intake, Some(session)).await {
+            if let Err(e) = self.finish_action(Kind::Intake).await {
                 tracing::warn!("{e:#}");
             }
         } else {
@@ -816,7 +817,7 @@ impl Shared {
 
     /// Takes a download whose move cannot be settled out of its session, its saved pieces
     /// kept; its layout goes too. Call with `op_lock` held.
-    async fn leave_session(&self, hash: &str, live: bool) {
+    pub(in crate::engine) async fn leave_session(&self, hash: &str, live: bool) {
         let session = self.session(Kind::Intake);
         if live
             && let Some(session) = &session

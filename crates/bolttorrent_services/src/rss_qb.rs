@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     files,
     rss::{NO_FEEDS, RULE_SYNTAX, Rule, validate_rule},
-    rss_match,
+    rss_match::{self, NAME_APOSTROPHE, NAME_FROM, NAME_GAP, NAME_TAIL, NAME_TO, NAME_TO_YEAR},
 };
 
 fn layout_name(l: ContentLayout) -> &'static str {
@@ -39,14 +39,14 @@ fn date_text(unix: Option<u64>) -> String {
 }
 
 /// A rule's boxes as qBittorrent reads them: one regular expression each, or wildcards.
-/// BoltTorrent's `/regex/` in one box makes both boxes expressions; plain words in the other then
-/// become an expression that means the same.
+/// BoltTorrent's `/regex/` or name in quotation marks (`"Ted"`) in one box makes both boxes
+/// expressions; plain words in the other then become an expression that means the same.
 fn boxes_for_qb(r: &Rule) -> (bool, String, String) {
     if r.use_regex {
         return (true, r.must_contain.clone(), r.must_not_contain.clone());
     }
     let (c, n) = (r.must_contain.trim(), r.must_not_contain.trim());
-    if !rss_match::is_slashed(c) && !rss_match::is_slashed(n) {
+    if ![c, n].into_iter().any(|t| rss_match::is_slashed(t) || rss_match::has_name(t)) {
         return (false, c.to_owned(), n.to_owned());
     }
     let as_regex = |t: &str| -> String {
@@ -61,7 +61,7 @@ fn boxes_for_qb(r: &Rule) -> (bool, String, String) {
     (true, as_regex(c), as_regex(n))
 }
 
-const AHEAD: &str = "(?=.*";
+const AHEAD: &str = "(?=";
 
 /// Alternatives of words that must all be there, as one expression: lookaheads, which
 /// qBittorrent's PCRE knows and the expressions here do not.
@@ -69,9 +69,11 @@ fn lookaheads(words: &str) -> String {
     rss_match::split_alternatives(words)
         .into_iter()
         .map(|alt| {
-            alt.split_whitespace()
-                .map(|w| format!("{AHEAD}{})", rss_match::wildcard_to_regex(w)))
-                .collect::<String>()
+            let one = |w| match rss_match::name_of(w) {
+                Some((name, rest)) => format!("{AHEAD}{})", rss_match::name_regex(name, rest)),
+                None => format!("{AHEAD}.*{})", rss_match::wildcard_to_regex(w)),
+            };
+            rss_match::words_of(alt).into_iter().map(one).collect::<String>()
         })
         .collect::<Vec<_>>()
         .join("|")
@@ -89,7 +91,13 @@ fn words_of(expr: &str) -> Option<String> {
             rest = r;
             continue;
         }
-        let r = rest.strip_prefix(AHEAD)?;
+        let mut r = rest.strip_prefix(AHEAD)?;
+        let mut name = String::new();
+        if let Some(n) = r.strip_prefix(NAME_FROM) {
+            (name, r) = name_back(n)?;
+        } else {
+            r = r.strip_prefix(".*")?;
+        }
         // up to the bracket that closes it: not an escaped one, nor one inside a set
         let (mut in_set, mut escaped) = (false, false);
         let end = r.char_indices().find_map(|(at, c)| {
@@ -105,12 +113,35 @@ fn words_of(expr: &str) -> Option<String> {
             }
             None
         })?;
-        words.push(wildcard_of(&r[..end]));
+        words.push(name + &wildcard_of(&r[..end]));
         rest = &r[end + 1..];
     }
     alts.push(words.join(" "));
     let text = alts.join("|");
     (expr.starts_with(AHEAD) && lookaheads(&text) == expr).then_some(text)
+}
+
+/// The name in an expression of `rss_match::name_regex`, behind `NAME_FROM`: in quotation marks, and
+/// what is left of the expression, the wildcard held to it.
+fn name_back(expr: &str) -> Option<(String, &str)> {
+    let (mut name, mut rest) = (String::from('"'), expr);
+    loop {
+        if let Some(r) = [NAME_TO.as_str(), NAME_TO_YEAR, NAME_TAIL].iter().find_map(|end| rest.strip_prefix(end)) {
+            name.push('"');
+            return Some((name, r));
+        }
+        if let Some(r) = rest.strip_prefix(NAME_GAP) {
+            name.push(' ');
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix(NAME_APOSTROPHE) {
+            name.push('\'');
+            rest = r;
+        } else {
+            let c = rest.chars().next().filter(|c| c.is_alphanumeric())?;
+            name.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
 }
 
 /// `rss_match::wildcard_to_regex` backwards, as far as it goes: `words_of` checks the result.
@@ -266,6 +297,13 @@ pub fn import(json_text: &str, feeds: &[(String, String)]) -> anyhow::Result<Vec
                 must = m.unwrap_or_else(|| slashed(must));
                 not = n.unwrap_or_else(|| slashed(not));
                 use_regex = false;
+            }
+        } else {
+            // a quotation mark there is itself
+            for t in [&mut must, &mut not] {
+                if rss_match::has_name(t) {
+                    *t = t.replace('"', "[\"]");
+                }
             }
         }
         let last_match = o
@@ -562,6 +600,52 @@ mod tests {
         let r = &import(theirs, &feeds()).unwrap()[0];
         assert!(!r.enabled && r.use_regex);
         assert_eq!(r.must_contain, "show(?!.*cam)", "kept as it was written");
+    }
+
+    /// qBittorrent's wildcards cannot hold a name to the start of the title: such a rule goes out
+    /// as an expression, never as words that take more, and comes back as it was.
+    #[test]
+    fn a_name_in_quotation_marks_takes_no_more_there() {
+        let titles = [
+            "Ted.S01E05.1080p", "[Grp] Ted - S01E05 [1080p]", "Wanted.S01E05.1080p", "Ted.Lasso.S01E05.1080p",
+            "Mint 22 1080p", "Mint Old 22 1080p", "Harriets Web 1080p", "Her 2013 cam", "Mother 2013 1080p",
+        ];
+        for (must, not) in [
+            (r#""Ted" 1080p"#, ""),
+            (r#""Ted" 1080p|"Mint"[0-9] x"#, "720p|cam"),
+            (r#""Harriet's Web""#, r#""Her 2013" cam"#),
+            ("1080p", r#""Ted""#),
+        ] {
+            let rule = Rule {
+                name: "R".into(),
+                enabled: true,
+                must_contain: must.into(),
+                must_not_contain: not.into(),
+                ..Default::default()
+            };
+            let text = export(std::slice::from_ref(&rule), &feeds()).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["R"]["useRegex"], json!(true), "{must}");
+            // Each lookahead by itself is an expression that can be read here too.
+            let said = v["R"]["mustContain"].as_str().unwrap();
+            let one = said.split("(?=").nth(1).unwrap().strip_suffix(')').unwrap();
+            let (theirs, ours) = (regex::RegexBuilder::new(one).case_insensitive(true).size_limit(1 << 26).build(), rss_match::words_of(must)[0]);
+            let (theirs, ours) = (theirs.unwrap(), rss_match::Expr::new(ours, false, "").unwrap());
+            for t in titles {
+                assert_eq!(theirs.is_match(t), ours.any(t), "{must}: {t}");
+            }
+            let back = &import(&text, &feeds()).unwrap()[0];
+            assert_eq!((back.must_contain.as_str(), back.must_not_contain.as_str()), (must, not));
+            assert!(back.enabled && !back.use_regex);
+        }
+        // Files saved by older versions have to come back too: if this changes, `name_back` must know
+        // both.
+        assert_eq!(lookaheads(r#""Ted""#), r#"(?=^(?:.*(?:\s[/|]|[/|]\s))?(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】|[^\p{L}\p{N}])*(?:(?:s[0-9]{1,4}(?:[ ._-]{0,2}e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3}|[0-9]{1,4}[._-][0-9]{1,2}[._-][0-9]{1,4})[^\p{L}\p{N}]+)?Ted(?:[^\p{L}\p{N}]*(?:$|[/|(\[{【])|[^\p{L}\p{N}]+(?:(?:19|20)[0-9]{2}|s[0-9]{1,4}(?:[ ._-]{0,2}e[0-9]{1,4})*(?:v[0-9])?|ep?[ .]?[0-9]{1,4}|[0-9]{1,2}x[0-9]{2,3}|[0-9]{1,4}(?:\s?-\s?[0-9]{1,4})?(?:-?(?:ый|ой|ая|й|я|st|nd|rd|th))?\s(?:season|сезон|сери[яи]|эпизод|выпуск)|seasons?|сезоны?|episodes?|сери[яи]|эпизоды?|выпуски?|(?:4320|2160|1440|1080|720|576|540|480|360)[pi]|[48]k|uhd|web-?dl-?rip|web[ ._-]?dl|web-?rip|blu-?ray|bd-?remux|bd-?rip|br-?rip|hdtv-?rip|hdtv|hd-?rip|dvd-?rip|dvd-?[59]|sat-?rip|tv-?rip|cam-?rip|telesync|[xh][ .]?26[45]|hevc|xvid|divx|av1|vp9)(?:[^\p{L}\p{N}]|$)))"#);
+        // Another program wrote the marks: they are themselves.
+        let theirs = r#"{"R": {"affectedFeeds": ["https://x.example/"], "mustContain": "\"Ted\" 12\"", "enabled": true}}"#;
+        let r = &import(theirs, &feeds()).unwrap()[0];
+        let e = rss_match::Expr::new(&r.must_contain, false, "").unwrap();
+        assert!(e.any("The \"Ted\" on 12\"") && !e.any("Ted 12"));
     }
 
     #[test]

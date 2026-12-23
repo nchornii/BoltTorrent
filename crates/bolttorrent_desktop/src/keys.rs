@@ -43,6 +43,40 @@ pub fn chord(keys: &str) -> String {
     }
 }
 
+/// The keys of a binding as this program writes them everywhere: "Del", "Alt+↑", "Ctrl+P".
+pub fn written(b: &KeyBinding) -> Option<String> {
+    let k = b.keystrokes().first()?.inner();
+    if cfg!(target_os = "macos") {
+        return Some(gpui_kit::component::kbd::Kbd::format(k));
+    }
+    let m = &k.modifiers;
+    let mut out = String::new();
+    for (on, word) in [(m.control, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")] {
+        if on {
+            out.push_str(word);
+        }
+    }
+    out.push_str(match k.key.as_str() {
+        "delete" => "Del",
+        "escape" => "Esc",
+        "up" => "↑",
+        "down" => "↓",
+        "left" => "←",
+        "right" => "→",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "space" => crate::i18n::L("Space", "Пробел"),
+        key => {
+            // "p" is P, "f2" is F2, "enter" is Enter.
+            let mut c = key.chars();
+            out.extend(c.next().into_iter().flat_map(char::to_uppercase));
+            out.push_str(c.as_str());
+            return Some(out);
+        }
+    });
+    Some(out)
+}
+
 /// Keys one after another, for the tests: in the code's words, pressed as this computer's. The
 /// keys of a text box are the kit's own: there End and Home stay themselves.
 #[cfg(test)]
@@ -81,6 +115,7 @@ mod mac {
         match stroke {
             // The key that removes is the one over Return, ⌫.
             "delete" => "backspace".to_owned(),
+            "shift-delete" => "shift-backspace".to_owned(),
             s => s.replacen("ctrl-", "cmd-", 1),
         }
     }
@@ -89,7 +124,7 @@ mod mac {
     static CHORD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?P<mods>(?:(?:Ctrl|Alt|Shift)\+)+)",
-            r"(?P<key>Enter|Home|End|Space|Tab|F\d{1,2}|[A-Z]\b|\d|[↑↓←→,])",
+            r"(?P<key>Enter|Home|End|Space|Tab|Del|F\d{1,2}|[A-Z]\b|\d|[↑↓←→,])",
             r"|\bDel\b",
         ))
         .expect("the shortcuts' pattern")
@@ -114,6 +149,7 @@ mod mac {
                 }
                 out.push_str(match &c["key"] {
                     "Enter" => "↩",
+                    "Del" => "⌫",
                     k => k,
                 });
                 Cow::Owned(out)
@@ -140,6 +176,7 @@ mod tests {
             ("ctrl-shift-q", "cmd-shift-d"),
             ("alt-enter", "alt-enter"),
             ("delete", "backspace"),
+            ("shift-delete", "shift-backspace"),
             ("home", "cmd-up"),
             ("shift-home", "shift-home"),
             ("f2", "f2"),
@@ -160,14 +197,36 @@ mod tests {
             ("Alt+Home / Alt+End", "⌥⌘↑ / ⌥⌘↓"),
             ("Shift+↑ / Shift+↓", "⇧↑ / ⇧↓"),
             ("Тихо (Ctrl+Shift+Q)", "Тихо (⇧⌘D)"),
-            ("Ctrl+H ненадолго делает его компактным", "⇧⌘H ненадолго делает его компактным"),
+            ("Ctrl+H складывает их в одну строку", "⇧⌘H складывает их в одну строку"),
             ("Off: Del takes torrents off the list", "Off: ⌫ takes torrents off the list"),
+            ("Shift+Del", "⇧⌫"),
             ("The End of it", "The End of it"),
         ] {
             assert_eq!(mac::shown(text), want);
         }
         assert_eq!(mac::chord("Home / End"), "⌘↑ / ⌘↓");
         assert_eq!(mac::chord("Alt+Home / Alt+End"), "⌥⌘↑ / ⌥⌘↓");
+    }
+
+    /// Classic's menus write the keys as the card of shortcuts and the tooltips do.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_binding_is_written_as_in_the_card() {
+        for (stroke, want) in [
+            ("delete", "Del"),
+            ("alt-up", "Alt+↑"),
+            ("alt-down", "Alt+↓"),
+            ("ctrl-p", "Ctrl+P"),
+            ("ctrl-alt-p", "Ctrl+Alt+P"),
+            ("ctrl-shift-u", "Ctrl+Shift+U"),
+            ("alt-enter", "Alt+Enter"),
+            ("ctrl-,", "Ctrl+,"),
+            ("f2", "F2"),
+            ("alt-home", "Alt+Home"),
+        ] {
+            let b = bind(stroke, gpui_kit::NoAction, None);
+            assert_eq!(written(&b).as_deref(), Some(want), "{stroke}");
+        }
     }
 
     /// Every binding is one GPUI understands here.

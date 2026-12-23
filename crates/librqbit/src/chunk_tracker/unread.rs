@@ -155,8 +155,7 @@ impl ChunkTracker {
             self.mark_piece_downloaded(piece);
             let start = self.lengths.piece_offset(piece);
             for (i, fi) in files_in(file_infos, start, start + len) {
-                self.per_file_bytes[i] +=
-                    self.lengths.size_of_piece_in_file(piece.get(), fi.offset_in_torrent, fi.len);
+                self.count_part(piece, i, fi);
             }
         } else if self.selected[id] {
             self.mark_piece_broken_if_not_have(piece);

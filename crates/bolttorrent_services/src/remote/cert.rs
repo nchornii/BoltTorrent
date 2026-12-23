@@ -11,13 +11,11 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-#[cfg(not(target_family = "wasm"))]
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::CryptoProvider,
 };
-#[cfg(not(target_family = "wasm"))]
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 
@@ -77,7 +75,6 @@ impl RemoteCert {
 pub type Seen = Arc<Mutex<Option<RemoteCert>>>;
 
 /// The system's check, and beside it the one certificate the person agreed to.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Check {
     system: Arc<dyn ServerCertVerifier>,
@@ -89,7 +86,6 @@ pub fn fingerprint(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn trouble_of(e: &rustls::Error) -> CertTrouble {
     let rustls::Error::InvalidCertificate(c) = e else {
         return CertTrouble::Other(e.to_string());
@@ -124,7 +120,6 @@ fn trouble_of_number(said: &str) -> Option<CertTrouble> {
     .find_map(|(number, trouble)| said.contains(number).then_some(trouble))
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl ServerCertVerifier for Check {
     fn verify_server_cert(
         &self,
@@ -181,14 +176,12 @@ impl ServerCertVerifier for Check {
 
 /// TLS for one server: the system's check, or exactly the certificate `pinned` (its SHA-256).
 /// `seen` gets the certificate a handshake refused.
-#[cfg(not(target_family = "wasm"))]
 pub fn config(pinned: Option<String>, seen: Seen) -> Result<ClientConfig, rustls::Error> {
     let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let system = Arc::new(rustls_platform_verifier::Verifier::new(provider.clone())?);
     with_check(provider, Check { system, pinned, seen })
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn with_check(provider: Arc<CryptoProvider>, check: Check) -> Result<ClientConfig, rustls::Error> {
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

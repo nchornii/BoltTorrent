@@ -40,10 +40,18 @@
 // > same order (peers one first, then the global one).
 
 mod bad_senders;
+mod border_reads;
+#[cfg(test)]
+mod border_tests;
+mod border_writes;
+mod call_back;
 pub mod peer;
 pub mod peers;
 pub mod stats;
+mod file_check;
+mod hash_first;
 mod rest_check;
+pub(crate) mod speed;
 mod superseed;
 mod v2_hashes;
 mod webseed;
@@ -109,6 +117,7 @@ use crate::{
     },
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
+    spawn_utils::DiskJob,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
     type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
@@ -119,7 +128,7 @@ use self::{
         PeerRx, PeerState, PeerTx, RemoveInflightRequestResult,
         stats::{
             atomic::PeerCountersAtomic as AtomicPeerCounters,
-            snapshot::{PeerStats, PeerStatsFilter, PeerStatsSnapshot},
+            snapshot::{PeerStats, PeerStatsFilter, PeerStatsFilterState, PeerStatsSnapshot},
         },
     },
     peers::PeerStates,
@@ -201,7 +210,9 @@ pub struct TorrentStateLive {
 
     pub(crate) files: FileStorage,
 
-    per_piece_locks: Vec<RwLock<()>>,
+    /// BoltTorrent: made when the first piece is written (`Self::piece_lock`): a torrent that only
+    /// seeds has no use for them, and they are eight bytes for each of its pieces.
+    per_piece_locks: std::sync::OnceLock<Vec<RwLock<()>>>,
 
     stats: AtomicStats,
     lengths: Lengths,
@@ -240,8 +251,18 @@ pub struct TorrentStateLive {
     /// how many ([`Self::check_written_piece`]). `None` while the checks work.
     unreadable_since: Mutex<Option<(Instant, u32)>>,
 
+    /// BoltTorrent (issue #54): what came for border pieces and is not written yet.
+    held_back: border_writes::HeldBack,
+    /// BoltTorrent (issue #54): there may be a border piece to read now (`border_reads.rs`).
+    border_news: Notify,
+
     /// BoltTorrent: who sent pieces that do not match their hashes.
     bad_senders: bad_senders::BadSenders,
+
+    /// BoltTorrent (issue #51): the peers to call back, kept across the torrent's runs, and the
+    /// queue of those whose turn it is: they go before the addresses of `peer_queue_tx`.
+    useful: Arc<crate::peer_book::TorrentPeers>,
+    called_tx: UnboundedSender<SocketAddr>,
 
     /// BoltTorrent (issue #37): this run's blocks in the session's read cache.
     cached: cached_reads::CachedReads,
@@ -297,6 +318,7 @@ impl TorrentStateLive {
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
+        let (called_tx, called_rx) = unbounded_channel();
         let session = paused
             .shared
             .session
@@ -329,6 +351,7 @@ impl TorrentStateLive {
         )>();
 
         let rest = rest_check::RestCheck::new(paused.metadata.file_infos.len());
+        paused.shared.runs.fetch_add(1, Ordering::AcqRel);
         let state = Arc::new(TorrentStateLive {
             rest,
             shared: paused.shared.clone(),
@@ -336,7 +359,7 @@ impl TorrentStateLive {
             peers: PeerStates {
                 session_stats: session_stats.peers.clone(),
                 stats: Default::default(),
-                states: Default::default(),
+                states: peers::no_peers_yet(),
                 live_outgoing_peers: Default::default(),
                 no_room_since: Default::default(),
             },
@@ -362,55 +385,43 @@ impl TorrentStateLive {
             have_broadcast_tx,
             session_stats,
             streams: paused.streams,
-            per_piece_locks: (0..lengths.total_pieces())
-                .map(|_| RwLock::new(()))
-                .collect(),
+            per_piece_locks: Default::default(),
             ratelimit_upload_tx,
             held_back_outgoing: Default::default(),
             piece_trees: Default::default(),
             unreadable_since: Default::default(),
+            held_back: Default::default(),
+            border_news: Notify::new(),
             bad_senders: Default::default(),
+            useful: session.peer_book.of(paused.shared.info_hash),
+            called_tx,
             cached: cached_reads::CachedReads::new(
                 session.read_cache.clone(),
                 lengths.total_pieces(),
             ),
         });
 
-        state.spawn(
-            debug_span!(parent: state.shared.span.clone(), "speed_estimator_updater"),
-            format!("[{}]speed_estimator_updater", state.shared.id),
-            {
-                let state = Arc::downgrade(&state);
-                async move {
-                    loop {
-                        let state = match state.upgrade() {
-                            Some(state) => state,
-                            None => return Ok(()),
-                        };
-                        let now = Instant::now();
-                        let stats = state.stats_snapshot();
-                        let fetched = stats.fetched_bytes;
-                        let remaining = state
-                            .lock_read("get_remaining_bytes")
-                            .get_chunks()?
-                            .get_remaining_bytes();
-                        state
-                            .down_speed_estimator
-                            .add_snapshot(fetched, Some(remaining), now);
-                        state
-                            .up_speed_estimator
-                            .add_snapshot(stats.uploaded_bytes, None, now);
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-            },
-        );
+        session.stats.measured.lock().push(speed::Measured::new(&state));
 
         state.spawn(
             debug_span!(parent: state.shared.span.clone(), "peer_adder"),
             format!("[{}]peer_adder", state.shared.id),
-            state.clone().task_peer_adder(peer_queue_rx),
+            state.clone().task_peer_adder(peer_queue_rx, called_rx),
         );
+        state.spawn(
+            debug_span!(parent: state.shared.span.clone(), "call_back"),
+            format!("[{}]call_back", state.shared.id),
+            state.clone().task_call_back(),
+        );
+        if !session.seed_only && !state.shared.options.seed_only {
+            state.spawn(
+                debug_span!(parent: state.shared.span.clone(), "border_reads"),
+                format!("[{}]border_reads", state.shared.id),
+                state.clone().task_border_reads(),
+            );
+        }
+        // Before any tracker is asked.
+        state.call_remembered(&session);
 
         state.spawn(
             debug_span!(parent: state.shared.span.clone(), "upload_scheduler"),
@@ -744,13 +755,25 @@ impl TorrentStateLive {
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
+        mut called_rx: UnboundedReceiver<SocketAddr>,
     ) -> crate::Result<()> {
         let state = self;
+        // BoltTorrent (issue #51): an address whose place went to a peer we call back.
+        let mut put_off = None;
         loop {
-            let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
-            if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
-                debug!(?addr, "ignoring peer as we are finished");
-                state.peers.mark_peer_not_needed(addr);
+            let (mut addr, called) = if let Ok(addr) = called_rx.try_recv() {
+                (addr, true)
+            } else if let Some(addr) = put_off.take() {
+                (addr, false)
+            } else {
+                let next = tokio::select! {
+                    biased;
+                    a = called_rx.recv() => a.map(|a| (a, true)),
+                    a = peer_queue_rx.recv() => a.map(|a| (a, false)),
+                };
+                next.ok_or(Error::TorrentIsNotLive)?
+            };
+            if !state.may_dial(addr)? {
                 continue;
             }
 
@@ -759,73 +782,6 @@ impl TorrentStateLive {
                 .session
                 .upgrade()
                 .ok_or(Error::SessionDestroyed)?;
-
-            if session.ipv4_only && addr.is_ipv6() {
-                debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
-            // BoltTorrent: I2P peers only for torrents that take them, IP peers only for those
-            // that take those (`i2p::PeerNet`).
-            if !session
-                .peer_net_for(state.shared.trackers.read().iter())
-                .allows(&addr)
-            {
-                debug!(
-                    ?addr,
-                    "skipping a peer of a network this torrent does not use"
-                );
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
-            // BoltTorrent: "seeding outgoing connections" is off; such peers can still come in.
-            if !session.peer_rules.seeding_outgoing() && state.is_finished_and_no_active_streams()
-            {
-                debug!(?addr, "not connecting out: the torrent is finished");
-                state.peers.mark_peer_not_needed(addr);
-                let mut held = state.held_back_outgoing.lock();
-                if held.len() < peers::MAX_KNOWN_PEERS {
-                    held.insert(addr);
-                }
-                continue;
-            }
-
-            if addr.port() == 0 {
-                debug!(?addr, "skipping peer with port 0");
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
-            if session.is_blocked(addr.ip()) {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the blacklist)");
-                session.log_ban(addr.ip(), false, Some(state.shared.info_hash));
-                // Looked at again if it is named after the ban is lifted.
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
-            if session
-                .allowlist
-                .as_ref()
-                .is_some_and(|l| !l.has(addr.ip()))
-            {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the allowlist)");
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
             let session_semaphore = session.peer_semaphore.clone();
             drop(session);
             let torrent_permit = state.peer_semaphore.clone().acquire_owned().await?;
@@ -837,12 +793,106 @@ impl TorrentStateLive {
                 _torrent: torrent_permit,
                 _session: session_permit,
             };
+            // BoltTorrent: the wait for a place may have been long.
+            while !called && put_off.is_none()
+                && let Ok(first) = called_rx.try_recv()
+            {
+                if state.may_dial(first)? {
+                    put_off = Some(std::mem::replace(&mut addr, first));
+                }
+            }
+            // BoltTorrent: the last thing before the call; the wait for a place is over.
+            if !state.may_meet(addr, called || state.useful.knows(addr)) {
+                continue;
+            }
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
                 aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
             );
         }
+    }
+
+    /// Whether the rules let us connect to `addr` now. If not, the peer is set aside.
+    fn may_dial(&self, addr: SocketAddr) -> crate::Result<bool> {
+        if self.shared.options.disable_upload() && self.is_finished_and_no_active_streams() {
+            debug!(?addr, "ignoring peer as we are finished");
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+
+        let session = self
+            .shared
+            .session
+            .upgrade()
+            .ok_or(Error::SessionDestroyed)?;
+
+        if session.ipv4_only && addr.is_ipv6() {
+            debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+
+        // BoltTorrent: I2P peers only for torrents that take them, IP peers only for those
+        // that take those (`i2p::PeerNet`).
+        if !session
+            .peer_net_for(self.shared.trackers.read().iter())
+            .allows(&addr)
+        {
+            debug!(
+                ?addr,
+                "skipping a peer of a network this torrent does not use"
+            );
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+
+        // BoltTorrent: "seeding outgoing connections" is off; such peers can still come in.
+        if !session.peer_rules.seeding_outgoing() && self.is_finished_and_no_active_streams()
+        {
+            debug!(?addr, "not connecting out: the torrent is finished");
+            self.peers.mark_peer_not_needed(addr);
+            let mut held = self.held_back_outgoing.lock();
+            if held.len() < peers::MAX_KNOWN_PEERS {
+                held.insert(addr);
+            }
+            return Ok(false);
+        }
+
+        if addr.port() == 0 {
+            debug!(?addr, "skipping peer with port 0");
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+
+        if session.is_blocked(addr.ip()) {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(?addr, "blocked outgoing connection (by the blacklist)");
+            session.log_ban(addr.ip(), false, Some(self.shared.info_hash));
+            // Looked at again if it is named after the ban is lifted.
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+
+        if session
+            .allowlist
+            .as_ref()
+            .is_some_and(|l| !l.has(addr.ip()))
+        {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(?addr, "blocked outgoing connection (by the allowlist)");
+            self.peers.mark_peer_not_needed(addr);
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub fn torrent(&self) -> &ManagedTorrentShared {
@@ -919,10 +969,9 @@ impl TorrentStateLive {
             return Ok(false);
         }
 
-        self.peer_queue_tx
-            .send(addr)
-            .ok()
-            .ok_or(Error::TorrentIsNotLive)?;
+        // BoltTorrent (issue #51): a peer known to be useful goes first.
+        let queue = if self.useful.knows(addr) { &self.called_tx } else { &self.peer_queue_tx };
+        queue.send(addr).ok().ok_or(Error::TorrentIsNotLive)?;
         Ok(true)
     }
 
@@ -940,6 +989,9 @@ impl TorrentStateLive {
     }
 
     pub fn per_peer_stats_snapshot(&self, filter: PeerStatsFilter) -> PeerStatsSnapshot {
+        if matches!(filter.state, PeerStatsFilterState::Live) && self.nobody_is_connected() {
+            return PeerStatsSnapshot { peers: Default::default() };
+        }
         let total_pieces = self.lengths.total_pieces() as usize;
         // Our pieces, for each peer's relevance; the sources the session saw in its stream.
         let ours: Option<BF> = self
@@ -948,6 +1000,12 @@ impl TorrentStateLive {
             .ok()
             .map(|c| c.get_have_pieces().as_slice().to_bitvec().into_boxed_bitslice());
         let session = self.shared.session.upgrade();
+        // BoltTorrent (issue #51): who will be called back, and when.
+        let waiting = if filter.state.matches(&PeerState::Dead) {
+            self.waiting_for_a_call()
+        } else {
+            Default::default()
+        };
         let file_infos = &self.metadata.file_infos;
         let files_of = |pieces: &mut dyn Iterator<Item = u32>| -> Vec<usize> {
             crate::file_info::files_of_pieces(file_infos, pieces)
@@ -975,6 +1033,12 @@ impl TorrentStateLive {
                         if stats.files.is_empty() {
                             stats.files = files_of(&mut live.last_requested_piece.into_iter());
                         }
+                    } else if let Some(wait) = waiting.get(e.key())
+                        && e.value().is_idle()
+                    {
+                        let secs = wait.as_millis().div_ceil(1000).max(1);
+                        stats.reconnect_in = Some(u32::try_from(secs).unwrap_or(u32::MAX));
+                        stats.client_name = e.value().last_client.clone();
                     }
                     (e.key().to_string(), stats)
                 })
@@ -982,18 +1046,43 @@ impl TorrentStateLive {
         }
     }
 
+    /// BoltTorrent: a torrent that only waits has nobody to look at, and is looked at four times a second.
+    fn nobody_is_connected(&self) -> bool {
+        self.peers.stats().live == 0
+    }
+
+    /// Held while a block of the piece is written.
+    fn piece_lock(&self, piece: ValidPieceIndex) -> &RwLock<()> {
+        let locks = self.per_piece_locks.get_or_init(|| {
+            (0..self.lengths.total_pieces()).map(|_| RwLock::new(())).collect()
+        });
+        &locks[piece.get_usize()]
+    }
+
+    /// BoltTorrent (issue #63): of each connected peer its address, its part of the pieces and the bytes
+    /// sent to it. A row of the list says no more of them, and every row is made twice a second.
+    pub fn each_connected_peer(&self, mut f: impl FnMut(SocketAddr, Option<f32>, u64)) {
+        if self.nobody_is_connected() {
+            return;
+        }
+        let total = self.lengths.total_pieces() as usize;
+        for entry in self.peers.states.iter() {
+            if let Some(live) = entry.value().get_live() {
+                let sent = entry.value().stats.counters.uploaded_bytes.load(Ordering::Relaxed);
+                f(*entry.key(), live.progress(total), sent);
+            }
+        }
+    }
+
     /// How many connected peers have each piece (the pieces availability bar).
     pub fn piece_availability(&self) -> Vec<u32> {
-        let total = self.lengths.total_pieces() as usize;
-        let mut counts = vec![0u32; total];
+        let mut counts = vec![0u32; self.lengths.total_pieces() as usize];
+        if self.nobody_is_connected() {
+            return counts;
+        }
         for entry in self.peers.states.iter() {
-            let Some(live) = entry.value().get_live() else {
-                continue;
-            };
-            if let Some(bits) = live.bitfield.get(..total) {
-                for i in bits.iter_ones() {
-                    counts[i] += 1;
-                }
+            if let Some(live) = entry.value().get_live() {
+                live.count_pieces(&mut counts);
             }
         }
         counts
@@ -1027,6 +1116,7 @@ impl TorrentStateLive {
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
         self.cancellation_token.cancel();
+        self.note_useful_peers();
         // Issue #21: the files may change while it is paused (copied in by hand, moved).
         self.shared.upload_gate.withdraw();
         // Issue #37: after the trust is withdrawn, see `cached_reads`.
@@ -1087,6 +1177,8 @@ impl TorrentStateLive {
             .lock_write("update_only_files")
             .get_pieces_mut()?
             .update_only_files(&self.metadata.file_infos, only_files)?;
+        // Issue #54: other files share pieces now.
+        self.border_news.notify_one();
         // Issue #37: the files left out may be deleted now.
         self.forget_cached_reads();
         // With the state lock released. A dying peer holds its shard of the peer table
@@ -1175,11 +1267,13 @@ impl TorrentStateLive {
 
     // We might have the torrent "finished" i.e. no selected files. But if someone is streaming files despite
     // them being selected, we aren't fully "finished".
+    // BoltTorrent (issue #54): nor while a border piece is lacking that somebody may have.
     fn is_finished_and_no_active_streams(&self) -> bool {
-        self.is_finished()
-            && !self.has_active_streams_unfinished_files(
-                &self.lock_read("is_finished_and_dont_need_peers"),
-            )
+        self.is_finished() && {
+            let g = self.lock_read("is_finished_and_dont_need_peers");
+            !self.has_active_streams_unfinished_files(&g)
+                && !g.get_chunks().is_ok_and(|c| c.wants_borders())
+        }
     }
 
     fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
@@ -1220,7 +1314,9 @@ impl TorrentStateLive {
             }
             self.finished_notify.notify_waiters();
 
-            if !self.has_active_streams_unfinished_files(locked) {
+            if !self.has_active_streams_unfinished_files(locked)
+                && !locked.get_chunks()?.wants_borders()
+            {
                 // prevent deadlocks.
                 drop(g);
                 // There is not point being connected to peers that have all the torrent, when
@@ -1239,7 +1335,7 @@ impl TorrentStateLive {
         let e = match self.file_ops().check_piece(piece) {
             Ok(matches) => {
                 *self.unreadable_since.lock() = None;
-                return Ok(matches);
+                return self.with_held_back(piece, matches);
             }
             Err(e) => e.context(format!("error checking piece={piece}")),
         };
@@ -1428,6 +1524,7 @@ impl TorrentStateLive {
             .fetch_add(download_time.as_millis() as u64, Ordering::Relaxed);
 
         self.on_piece_completed(index)?;
+        self.border_news.notify_one();
         self.transmit_haves(index);
         Ok(())
     }
@@ -1485,11 +1582,13 @@ impl TorrentStateLive {
                 return;
             }
         }
+        self.useful.call_out_of_turn(true);
     }
 
     /// BoltTorrent: "seeding outgoing connections" was turned back on: the peers not connected to
     /// while it was off are queued again (those that are still not needed for that reason).
     pub(crate) fn reconnect_held_back_peers(&self) {
+        self.useful.changed.notify_one();
         let held: Vec<SocketAddr> = self.held_back_outgoing.lock().drain().collect();
         for addr in held {
             let again = self.peers.with_peer_mut(addr, "reconnect_held_back", |p| {
@@ -1755,6 +1854,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         encrypted: bool,
     ) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
+        self.state.useful.unplan(self.addr);
         self.state.shared.journal(
             Some(self.addr),
             JournalEvent::PeerConnected {
@@ -1847,6 +1947,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         self.read_from_cache(chunk, buf)
     }
 
+    async fn read_chunk_hashed(
+        &self,
+        chunk: &ChunkInfo,
+        buf: &mut [u8],
+        job: DiskJob,
+    ) -> anyhow::Result<Option<DiskJob>> {
+        self.hash_before_read(chunk, buf, job).await
+    }
+
     fn on_extended_handshake(&self, hs: &ExtendedHandshake<ByteBuf>) -> anyhow::Result<()> {
         self.on_first_message(false);
 
@@ -1933,6 +2042,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 .with_peer_mut(self.addr, "update outgoing addr", |peer| {
                     peer.outgoing_address = Some(outgoing_addr)
                 });
+            if outgoing_addr.ip() == self.addr.ip() && outgoing_addr != self.addr {
+                self.state.useful_peer_is_back(outgoing_addr);
+            }
         }
 
         Ok(())
@@ -2057,6 +2169,7 @@ impl PeerHandler {
             }
         };
         let prev = pe.value_mut().take_state(peers);
+        let since = call_back::since(&prev);
         // BoltTorrent (issue #37): the connection's end in the journal.
         if matches!(prev, PeerState::Live(_) | PeerState::Connecting(_)) {
             let refused = || {
@@ -2120,16 +2233,36 @@ impl PeerHandler {
             }
         };
 
-        let _error = match error {
-            Some(e) => e,
-            None => {
-                trace!("peer died without errors, not re-queueing");
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
+        if error.is_some() {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // BoltTorrent (issue #51): a useful peer is called back, whoever had connected to whom and
+        // also when the torrent is finished.
+        match self.state.useful_peer_lost(pe.value(), since, error.as_ref()) {
+            call_back::AfterLoss::CalledAt(addr) => {
+                pe.value_mut().set_state(PeerState::Dead, peers);
+                // Prevent deadlocks.
+                drop(pe);
+                if addr != handle {
+                    self.state.known_by_call_address(handle, addr);
+                }
                 return Ok(());
             }
-        };
+            call_back::AfterLoss::LetGo => {
+                // Prevent deadlocks.
+                drop(pe);
+                self.state.peers.drop_peer(handle);
+                return Ok(());
+            }
+            call_back::AfterLoss::AsOthers => {}
+        }
 
-        self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        if error.is_none() {
+            trace!("peer died without errors, not re-queueing");
+            pe.value_mut().set_state(PeerState::NotNeeded, peers);
+            return Ok(());
+        }
 
         if self.state.is_finished_and_no_active_streams() {
             debug!("torrent finished, not re-queueing");
@@ -2254,9 +2387,7 @@ impl PeerHandler {
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
                     can_steal: |p| {
-                        self.state.per_piece_locks[p.get_usize()]
-                            .try_write()
-                            .is_some()
+                        self.state.piece_lock(p).try_write().is_some()
                     },
                 });
 
@@ -2795,10 +2926,7 @@ impl PeerHandler {
             let ppl_guard = {
                 let g = state.lock_read("check_steal");
 
-                let ppl = state
-                    .per_piece_locks
-                    .get(piece.index as usize)
-                    .map(|l| l.read());
+                let ppl = state.piece_lock(chunk_info.piece_index).read();
 
                 match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
                     Some(inflight) if inflight.peer == addr => {}
@@ -2830,7 +2958,7 @@ impl PeerHandler {
 
             state.on_piece_write(chunk_info.piece_index);
             if !cfg!(feature = "_disable_disk_write_net_benchmark") {
-                match state.file_ops().write_chunk(addr, piece, chunk_info) {
+                match state.write_block(addr, piece, chunk_info) {
                     Ok(()) => {}
                     Err(e) => {
                         error!(
@@ -2924,6 +3052,7 @@ impl PeerHandler {
                         // from. Whoever sent it will send a whole bad piece some day.
                         return Ok(());
                     }
+                    state.useful.spoil(addr.ip());
                     let verified = state
                         .stats
                         .downloaded_and_checked_pieces
@@ -2946,9 +3075,8 @@ impl PeerHandler {
         self.state
             .shared
             .spawner
-            .block_in_place_with_semaphore_sized(piece.len() as u64, || {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
-            })
+            .job(piece.len() as u64)
+            .write(|| write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info))
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
 
@@ -3145,14 +3273,24 @@ mod tests {
             pex_taken_at: Mutex::new(None),
             read_ahead: state.cached.read_ahead(),
         };
-        let addr = addr.to_string();
-        let progress = || state.per_peer_stats_snapshot(Default::default()).peers[&addr].progress;
+        let text = addr.to_string();
+        // The rows of the list (issue #63) and the list of peers say the same.
+        let progress = || {
+            let mut rows = Vec::new();
+            state.each_connected_peer(|addr, progress, sent| rows.push((addr, progress, sent)));
+            let all = state.per_peer_stats_snapshot(Default::default()).peers;
+            assert_eq!(all.len(), 1);
+            assert_eq!(rows, [(addr, all[&text].progress, all[&text].counters.uploaded_bytes)]);
+            rows[0].1
+        };
 
+        assert_eq!(state.piece_availability(), [0]);
         assert_eq!(progress(), None);
         handler.on_received_message(Message::Choke).await.unwrap();
         assert_eq!(progress(), Some(0.0));
         handler.on_received_message(Message::Have(0)).await.unwrap();
         assert_eq!(progress(), Some(1.0));
+        assert_eq!(state.piece_availability(), [1]);
 
         session.stop().await;
     }

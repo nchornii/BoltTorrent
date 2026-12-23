@@ -1,0 +1,53 @@
+"""Writes r-NAME.js, the thirteen rows of the page: one small thing each, in a round of 24 s, every row at its own time.  py -3.12 tools/release-art/2.7.0/rows.py
+The row "Free up space" is the README's; the icon is the 48 px size of the program's own torrent.ico."""
+import base64, io; from pathlib import Path; from PIL import Image
+HERE = Path(__file__).resolve().parent; ROOT = HERE.parents[2]
+ico = Image.open(ROOT / "crates/bolttorrent_desktop/icons/torrent.ico"); ico.size = min((q for q in ico.ico.sizes() if q[0] >= 48), default=max(ico.ico.sizes())); b = io.BytesIO(); ico.convert("RGBA").save(b, "PNG", optimize=True); SHEET = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
+R = {
+"several": ("Several at once: files and links gather, five of them, and one button downloads them all", '''
+  const A = [3, 3.5, 4, 5.2, 5.7], GO = 8, B = 15.5, BACK = 19.5, f = t => t < GO + .3 || t > BACK + .5 ? 0 : seg(t, GO + .3, B) * .6 + smooth(seg(t, GO + .3, B)) * .4;
+  R({ n: "Several at once", sub: "Dropped files and pasted links in one window", subS: "Files and links, one window", sign: [[0, "list-plus", C.t2], [GO, DOWN, C.fill], [B, DONE, C.t2], [BACK, "list-plus", C.t2]], pc: [[""], [GO + .3, "0%"], ...[1.4, 2.8, 4.2, 5.6].map(d => [GO + d, Math.round(f(GO + d) * 100) + "%"]), [B, "100%"], [BACK, ""]], right: [["none yet"], ...A.map((T, i) => [T, i ? `${i + 1} torrents` : "1 torrent"]), [GO, "↓ 38.4 MB/s"], [GO + 1.6, "↓ 84.2 MB/s"], [B, "done"], [BACK, "none yet"]] }); rowBar(g, f(Math.min(t, BACK)) || (t > B ? 1 : 0), t > BACK && t < BACK + .5 ? into(t, BACK, BACK + .4) : 0);'''),
+"share": ("Share a folder by link: the link is ready, it is copied, and the folder goes out", '''
+  const L = 6, GO = 8.6, B = 17.5, BACK = 21, f = t => seg(t, GO + .3, B) * .6 + smooth(seg(t, GO + .3, B)) * .4;
+  R({ n: "Share a folder by link", sub: "Drop it on the window, press Enter, send the link", subS: "Drop it, Enter, send the link", sign: [[0, "folder", C.t2], [L, "link", C.acc], [GO, UPL, C.fill], [B, DONE, C.t2], [BACK, "folder", C.t2]], pc: [[""], [GO + .3, "0%"], ...[2, 4, 6, 7.6].map(d => [GO + d, Math.round(f(GO + d) * 100) + "%"]), [B, "100%"], [BACK, ""]], right: [["23.4 GB"], [L, "link copied"], [GO, "↑ 18.4 MB/s"], [B, "sent"], [BACK, "23.4 GB"]], rc: s => s[0] === "l" || s[0] === "↑" ? C.text : C.t2 }); rowBar(g, t < BACK + .5 ? f(t) : 0, into(t, BACK, BACK + .4));'''),
+"check": ("Check only the files you choose: three files are read and are whole", '''
+  const GO = 11.5, B = 16.5, BACK = 21.5, f = t => seg(t, GO + .5, B) * .5 + smooth(seg(t, GO + .5, B)) * .5;
+  R({ n: "Check only the files you choose", nS: "Check chosen files", sub: "One film out of a huge torrent, and it stays paused", subS: "One film, not all 148 files", sign: [[0, "circle-pause", C.t2], [GO, "scan-search", C.text], [B, DONE, C.t2], [BACK, "circle-pause", C.t2]], pc: [["148 files"], [GO, "3 files"], [BACK, "148 files"]], right: [["paused"], [GO + .1, "0%"], ...[1.2, 2.2, 3.2, 4.2].map(d => [GO + d, Math.round(f(GO + d) * 100) + "%"]), [B, "whole"], [BACK, "paused"]], rc: s => s === "paused" ? C.t2 : C.text }); rowBar(g, t < GO + .5 ? .61 : t < BACK + .5 ? f(t) : .61 * out(t, BACK + .5, BACK + 1), t < GO + .5 ? into(t, GO, GO + .4) : t < BACK + .5 ? into(t, BACK, BACK + .4) : 0, t < GO + .5 || t > BACK + .5 ? C.dim : C.fill);'''),
+"kept": ("A complete torrent stays complete: its files are not found, it stands and waits, they are found and it seeds on. The bar is full all the time", '''
+  const LOST = 6.5, OK = 12.5, w = PHONE ? "not found" : "files not found";
+  R({ n: "A complete torrent stays complete", nS: "Stays complete", sub: "It never downloads again by itself", subS: "Never downloaded again", sign: [[0, UPL, C.fill], [LOST, "fill/triangle-alert", C.red], [OK, UPL, C.fill]], pc: "100%", right: [["↑ 4.2 MB/s"], [LOST, w], [OK, "↑ 1.6 MB/s"], [OK + 1.6, "↑ 4.2 MB/s"]], rc: s => s === w ? C.red : C.text }); rowBar(g, 1, 0, mix(C.fill, C.t2, io(t, LOST, LOST + .3) * (1 - io(t, OK, OK + .3))));'''),
+"now": ("Answers at once: pausing, paused, starting, and it downloads again", '''
+  const P1 = 13, P2 = 14.6, S1 = 18, S2 = 19.4, run = t => Math.min(t, P1) + Math.max(0, t - S2), f = t => .12 + .7 * run(t) / (P1 + 24 - S2), back = into(t, 23.2, 23.6);
+  R({ n: "Answers at once", sub: "Pause, start and check, also while a big list loads", subS: "Pause, start and check", sign: [[0, DOWN, C.fill], [P1, "hourglass", C.t2], [P2, "circle-pause", C.t2], [S1, "hourglass", C.t2], [S2, DOWN, C.fill]], pc: [["12%"], ...[2.4, 5, 7.6, 10.2, 12.6, 21].map(T => [T, Math.round(f(T) * 100) + "%"]), [23.3, "12%"]], right: [["↓ 9.8 MB/s"], [P1, "pausing…"], [P2, "paused"], [S1, "starting…"], [S2, "↓ 9.8 MB/s"]] }); rowBar(g, back < 1 ? f(t) : .12 * out(t, 23.6, 23.98), back < 1 ? back : 0, mix(C.fill, C.dim, io(t, P1, P1 + .2) * (1 - io(t, S2, S2 + .2))));'''),
+"classic": ("A denser Classic: thirteen rows become twenty", '''
+  const GO = 9, BACK = 19, k = spring(t - GO, 1.7, .9) - spring(t - BACK, 1.9, .95);
+  R({ n: "A denser Classic", sub: "View, Rows, Compact: 20 where 13 stood", subS: "View, Rows, Compact", draw: (g, y) => { g.save(); g.translate(1, y - 9); rr(g, .7, .7, 16.6, 16.6, 3.5, null, { line: C.t2, lw: 1.5 }); clip(g, 1.4, 1.4, 15.2, 15.2, 2.6, () => { g.fillStyle = C.t2; for (let i = 1; i < 7; i++) g.fillRect(1, lerp(i * 5.4 + .2, i * 3.1 + .2, k), 16, 1.3); }); g.restore(); }, pc: [[""], [GO, "Compact"], [BACK, ""]], right: [["13 rows"], [GO + .05, "16 rows"], [GO + .28, "20 rows"], [BACK, "13 rows"]], rc: () => C.text }); rowBar(g, .65 + .35 * k);'''),
+"ask": ("Ask in your own words: at night leads to Speed, bigger text to Appearance, port closed to Network", '''
+  const Q = [["“at night”", "Speed"], ["“bigger text”", "Appearance"], ["“port closed”", "Network"]], T = [1, 9, 17], list = j => [[Q[2][j]], ...T.map((q, i) => [q + j * .7, Q[i][j]])];
+  R({ n: "Ask in your own words", nS: "Ask in your words", sub: list(0), sign: [[0, "search", C.t2]], right: list(1), rc: () => C.text });
+  if (!PHONE) T.forEach(q => { const k = io(t, q + .3, q + .75), e = io(t, q + .55, q + 1.05); if (k > 0 && e < 1) { const a = 33 + wd(g, "“port closed”", 12, 400) + 12, b = UR - 92; g.fillStyle = C.acc; g.fillRect(lerp(a, b, e), RC + 9.6, (b - a) * Math.max(0, k - e), 1.6); } });'''),
+"reach": ("Can others reach you? Nobody so far, the router is asked, and they come", '''
+  const GO = 10.5, OPEN = 12.4, BACK = 21.6;
+  R({ n: "Can others reach you?", sub: "Settings, Network says it, and asks the router for you", subS: "The router is asked for you", sign: [[0, "network", C.t2], [OPEN, "network", C.acc], [BACK, "network", C.t2]], right: [["nobody so far"], [GO, PHONE ? "asking…" : "asking the router…"], [OPEN, "1 connected"], [OPEN + 1.5, "4 connected"], [OPEN + 3, "12 connected"], [OPEN + 4.8, "37 connected"], [BACK, "nobody so far"]], rc: s => s[0] === "n" ? C.amber : s[0] === "a" ? C.t2 : C.text });'''),
+"awards": ("New trophies: the rocket lives, and 25 of 64 become 26", '''
+  const GO = 7.5, BACK = 22.6;
+  R({ n: "New trophies", sub: "They come alive, each in its own way", subS: "They come alive", draw: (g, y) => { const p = 1 + .16 * Math.exp(-5 * Math.max(0, t - GO)) * (t > GO ? Math.sin((t - GO) * 13) : 0); g.save(); g.translate(12, y); g.scale(.25 * p, .25 * p); g.drawImage({ href: "trophy:up_1t@0" }, -50, -50, 100, 100); g.restore(); }, right: [["25 of 64"], [GO, "26 of 64"], [BACK, "25 of 64"]], rc: () => C.text }); rowBar(g, lerp(25, 26, spring(t - GO, 1.6, .9) - io(t, BACK, BACK + .5)) / 64, 0, mix(C.fill, C.acc, io(t, GO, GO + .2) * (1 - io(t, GO + 1.4, GO + 2.2))));'''),
+"month": ("Your month as a picture: thirty days, one of them the busiest, and the picture is copied", '''
+  const DAYS = [3, 9, 17, 8, 9, 11, 3, 24, 13, 23, 25, 15, 21, 3, 29, 16, 16, 20, 27, 13, 34, 41, 3, 15, 22, 26, 100, 27, 3, 21], GO = 14.5, BACK = 21.5;
+  R({ n: "Your month as a picture", sub: "A torrent’s name is on it only if you tick it", subS: "The name only if you tick it", sign: [[0, "image", C.t2], [GO, "copy", C.acc], [GO + 1.1, "check", C.acc], [BACK, "image", C.t2]], pc: "198 GB", right: [["November"], [GO, "copied"], [BACK, "November"]], rc: s => s[0] === "c" ? C.text : C.t2 });
+  const y1 = PHONE ? RC + 13.4 : RC + 9, H_ = PHONE ? 13 : 20, st = RB / 30; DAYS.forEach((v, i) => { const q = 1 + .5 * Math.exp(-Math.pow((t - GO - .1 - i * .016) * 9, 2)), h = Math.max(1.4, H_ * v / 100) * (i === 26 ? 1 : q); g.fillStyle = v === 100 ? C.acc : v < 4 ? C.line2 : mix(C.card, C.fill, .5); g.fillRect(RBX + i * st, y1 - h, st - (PHONE ? .6 : 1.2), h); });'''),
+"update": ("Updates out of your way: the new version comes in the background and is there after a restart", '''
+  const A = 2, B = 9, Q = 13.5, N = 14.6, BACK = 22, f = t => seg(t, A, B) * .6 + smooth(seg(t, A, B)) * .4, turnK = io(t, Q, Q + 1);
+  R({ n: "Updates out of your way", nS: "Updates, unnoticed", sub: "As you quit, start, or hide the window", subS: "As you quit or start", draw: (g, y) => turned(g, 10, y, turnK * TAU, 1, 1, () => icon(g, "refresh-cw", 0, 0, 16.5, mix(C.t2, C.acc, io(t, B, B + .3) * (1 - io(t, N + 1.5, N + 2.2))))), pc: [["2.6"], [N, "2.7"], [BACK, "2.6"]], right: [["comes by itself"], [B, "2.7 is ready"], [Q, "restarting…"], [N, "up to date"], [BACK, "comes by itself"]], rc: s => s[0] === "2" ? C.text : C.t2 }); rowBar(g, f(t), t > N ? into(t, N, N + .4) : 0, mix(C.fill, C.acc, io(t, B, B + .3)));'''),
+"icon": ("An icon for .torrent files: the sign of the program turns round and is a dark sheet with a lightning", '''
+  const GO = 5, BACK = 20, a = io(t, GO, GO + .5) - io(t, BACK, BACK + .5), c = Math.cos(Math.PI * a), own = a > .5;
+  R({ n: "An icon for .torrent files", nS: "Files have an icon", sub: "They no longer look like the program itself", subS: "No longer the program’s own", draw: (g, y) => turned(g, 11, y, 0, Math.max(.06, Math.abs(c)), 1, () => own ? g.drawImage({ href: SHEET }, -12, -12, 24, 24) : mark(g, 0, 0, 20)), right: [["BoltTorrent"], [GO + .2, "ubuntu.torrent"], [BACK + .2, "BoltTorrent"]], rc: () => C.text });'''),
+}
+for n, (title, body) in R.items():
+    pre = f'const SHEET = "{SHEET}";\n' if "SHEET" in body else ""
+    (HERE / f"r-{n}.js").write_text(f'''// fold
+// A row of the page, written by rows.py: change it there.
+{pre}rowFilm({{ title: "{title}", dur: 24, from: 0, calm: 2, draw(g, t) {{ const R = o => prow(g, t, o);{body}
+}} }});
+''', "utf-8", newline="\n")
+f = (ROOT / "tools/films/readme/folds/r-space.js").read_text("utf-8"); (HERE / "r-space.js").write_text("// fold\n// As in the README (tools/films/readme/folds/r-space.js), copied by rows.py.\n" + f, "utf-8", newline="\n")

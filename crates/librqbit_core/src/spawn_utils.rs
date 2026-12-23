@@ -13,26 +13,11 @@ pub fn spawn<E: Display + Send + 'static>(
     let name = name.into();
     let fut = async move {
         trace!("started");
-        tokio::pin!(fut);
-        let mut trace_interval = tokio::time::interval(std::time::Duration::from_secs(5));
-
-        loop {
-            tokio::select! {
-                _ = trace_interval.tick() => {
-                    trace!("still running");
-                },
-                r = &mut fut => {
-                    match r {
-                        Ok(_) => {
-                            trace!("finished");
-                        }
-                        Err(e) => {
-                            error!("{name} finished with error: {:#}", e)
-                        }
-                    }
-                    return;
-                }
-            }
+        // BoltTorrent: a task that waits sleeps. Each used to wake every five seconds to trace that
+        // it was still running: with thousands of torrents, thousands of times a second.
+        match fut.await {
+            Ok(_) => trace!("finished"),
+            Err(e) => error!("{name} finished with error: {:#}", e),
         }
     }
     .instrument(span);

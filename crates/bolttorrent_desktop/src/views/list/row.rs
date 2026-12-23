@@ -1,6 +1,6 @@
 //! The rows view (`Row` of List.tsx, Tablo): one line per torrent in a single panel, with its
-//! state icon, name and tags, a story line, a solid strip (the pieces while it downloads, the
-//! copies given away in Air), the number, and the speed or the round buttons.
+//! state icon, name and tags, a story line, the bar (`bar.rs`), the number, and the speed or the
+//! round buttons.
 
 use std::collections::HashSet;
 
@@ -13,14 +13,13 @@ use gpui_kit::{
 use crate::{
     api::{Kind, StateName, Torrent},
     format::{bytes, percent, ratio, speed},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     present::{Tone, copies, line, share_unknown, tone},
     theme::{self, Palette, glyph},
     views::{
-        health_mark::{SIDE, sign},
+        health_mark::sign,
         tablo::{
             anim,
-            meters::{self, BarStyle},
             torrent_icon,
         },
     },
@@ -28,9 +27,13 @@ use crate::{
 
 use super::{
     Frame, ListView,
-    menu::pause_label,
-    sort::{share_of, starts},
-    ui::{icon_button, mix_over, state_pill, tag_pill, text_width, tip},
+    bar,
+    menu::{RowAct, pause_label, playable},
+    queue_drag::QueueList as _,
+    sort::{rests, share_of, starts},
+    ui::{
+        Variant, button, icon_button, mix_over, quiet_icon, state_pill, tag_pill, text_width, tip,
+    },
 };
 /// The look of a row or table line from its marks, in the order app.css settles them.
 pub(super) struct Marks {
@@ -38,8 +41,6 @@ pub(super) struct Marks {
     pub picked: bool,
     pub hl: bool,
     pub dim: bool,
-    /// The details of the selected torrent stand beside the list.
-    pub panel: bool,
 }
 
 impl ListView {
@@ -76,7 +77,7 @@ impl ListView {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rows(
-        &self,
+        &mut self,
         f: &Frame,
         picked: &HashSet<&str>,
         extra: Option<AnyElement>,
@@ -86,6 +87,7 @@ impl ListView {
     ) -> AnyElement {
         let mut list = div()
             .id("list-scroll")
+            .debug_selector(|| "list-scroll".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -97,7 +99,6 @@ impl ListView {
         let shown = super::viewport::Rows::new(&self.scroll, n, crate::theme::row_h(crate::theme::grow(crate::theme::fit().tablo_row)), window);
         let strip = self.strip_width(&f.rows[shown.range.clone()], window);
         list = list.children(shown.before());
-        let panel = self.model.read(cx).tablo_panel();
         for i in shown.range.clone() {
             let t = f.rows[i];
             let share = f.shares.as_ref().and_then(|s| s.get(&t.info_hash));
@@ -106,7 +107,6 @@ impl ListView {
                 picked: picked.contains(t.info_hash.as_str()),
                 hl: f.brush && share.is_some(),
                 dim: f.brush && share.is_none(),
-                panel,
             };
             let amount = share
                 .map(|s| if t.kind == Kind::Air { s.up } else { s.down })
@@ -130,6 +130,7 @@ impl ListView {
             .bg(p.bg_2)
             .overflow_hidden()
             .child(list.children(shown.after()).children(extra))
+            .children(self.landing(p.k))
             .children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2))
             // A row scrolled half under a corner keeps it round.
             .child(crate::views::dialogs::round_corners(
@@ -141,39 +142,35 @@ impl ListView {
             .into_any_element()
     }
 
-    /// The strip's width in every row of the list now (round 13, «Полоса уступает»): see
-    /// [`strip_for`], with the widest name of `rows` and its pills.
-    fn strip_width(&self, rows: &[&Torrent], window: &mut Window) -> Option<f32> {
+    /// The bar's width in every row of the list now (round 13, «Полоса уступает»): see
+    /// [`strip_for`], with the widest name seen so far and its pills. So far, and not in sight:
+    /// the bars of a long list grew and shrank as it was scrolled.
+    fn strip_width(&mut self, rows: &[&Torrent], window: &mut Window) -> Option<f32> {
+        use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
         let width = self.scroll.bounds().size.width.as_f32();
         if width <= 0. {
             // Not laid out yet: the first frame draws it whole.
             return Some(STRIP_W);
         }
-        let need = rows
-            .iter()
-            .map(|t| name_need(window, t))
-            .fold(0., f32::max);
-        strip_for(width - ROW_BASE, need)
-    }
-
-    /// The piece cells of a row's strip: the real map while it downloads, full once done;
-    /// without a map, `fill` (the share as it glides to the latest, see [`fill_of`]) lit from
-    /// the left.
-    fn strip_cells(&self, t: &Torrent, n: usize, fill: f32) -> Vec<f32> {
-        // Its files wait for a check: what is there is not known yet.
-        if share_unknown(t) {
-            return vec![0.; n];
+        let room = width - ROW_BASE;
+        let list = BuildHasherDefault::<DefaultHasher>::default().hash_one((
+            self.order_for.map(|x| (x.asked.0, x.set)),
+            width.to_bits(),
+            crate::theme::fs(1.).as_f32().to_bits(),
+        ));
+        if self.names_need.0 != list {
+            self.names_need = (list, 0., 0.);
         }
-        if t.share_is_of_files() {
-            return meters::cells_from_left(fill, n);
-        }
-        if t.finished || t.kind == Kind::Air {
-            return vec![1.; n];
-        }
-        match self.haves.get(&t.info_hash) {
-            Some(h) if h.pieces > 0 => meters::cells_of(h, n),
-            _ => meters::cells_from_left(fill, n),
-        }
+        let need = widest(rows.iter().map(|t| name_need(window, t)), room);
+        // The figures of a line change all the time: its room goes by whole steps.
+        let lines = rows.iter().filter(|t| t.state != StateName::Error).map(|t| {
+            let w = text_width(window, &story(t), crate::theme::fs(12.), FontWeight::NORMAL);
+            (w / LINE_STEP).ceil() * LINE_STEP
+        });
+        let line = widest(lines, room);
+        let (_, names, was) = self.names_need;
+        self.names_need = (list, names.max(need), was.max(line));
+        strip_for(room, self.names_need.1, self.names_need.2)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,17 +190,10 @@ impl ListView {
         let tn = tone(t);
         let downloading = t.kind == Kind::Intake && t.state == StateName::Downloading;
         let sp = if downloading { t.down_bps } else { t.up_bps };
-        // Issue #36: a running torrent no tracker answers says so in its line.
-        let story = crate::present::with_tracker_fact(line(t, queue_no), t);
+        let story = story(t);
         let h = t.info_hash.clone();
         let key = |what: &str| SharedString::from(format!("row-{what}-{h}"));
-        // The health mark stands before the strip and takes its room from it, so the names and
-        // the right edge stay where they are in every row.
         let health = crate::mark::mark(t);
-        let strip_w = match health {
-            Some(_) => strip_w.map(|w| w - SIDE - ROW_GAP),
-            None => strip_w,
-        };
         // A menu opens under the pointer, right on the row: a row's hint would cover it.
         let tips = self.popup.is_none();
 
@@ -254,7 +244,7 @@ impl ListView {
 
         // The pills beside the name, and the room they leave it: a name cut short shows in
         // full on hover.
-        let mut pills: Vec<gpui_kit::Div> = Vec::new();
+        let mut pills: Vec<AnyElement> = Vec::new();
         let mut pill_texts: Vec<String> = Vec::new();
         if marks.hl && amount > 0 {
             let what = if mode == Kind::Air {
@@ -274,33 +264,49 @@ impl ListView {
                     .line_height(crate::theme::fs(17.))
                     .text_color(p.k_ink)
                     .bg(p.k)
-                    .child(text),
+                    .child(text)
+                    .into_any_element(),
             );
         }
-        if t.forced {
-            let text = L("forced", "вне очереди");
-            pill_texts.push(text.to_owned());
-            pills.push(state_pill(text, Tone::Blue, p));
+        for (i, (text, what)) in labels(t).into_iter().enumerate() {
+            let cut = tips && matches!(&what, Pill::Rest(_))
+                || pill_text_w(window, &text) > PILL_MOST - PILL_PAD;
+            let pill = match &what {
+                Pill::Forced => state_pill(&text, Tone::Blue, p),
+                Pill::Category => tag_pill(&text, true, p),
+                Pill::Tag | Pill::Rest(_) => tag_pill(&text, false, p),
+            };
+            let full = match what {
+                Pill::Rest(all) => all,
+                _ => text.clone(),
+            };
+            pill_texts.push(text);
+            pills.push(match cut && tips {
+                true => pill
+                    .max_w(px(PILL_MOST))
+                    .id(key(&format!("pill-{i}")))
+                    .tooltip(tip(full))
+                    .into_any_element(),
+                false => pill.max_w(px(PILL_MOST)).into_any_element(),
+            });
         }
-        if let Some(cat) = &t.category {
-            pill_texts.push(cat.clone());
-            pills.push(tag_pill(cat, true, p));
-        }
-        for tag in &t.tags {
-            pill_texts.push(tag.clone());
-            pills.push(tag_pill(tag, false, p));
-        }
+        // The bar gives its place to the row's buttons while the pointer is on the row, so the
+        // percent and the speed stay in sight. A list too narrow for it has them where the speed
+        // is. An error needs no bar: its sentence takes that room, but for the buttons'.
+        let over = self.hovered.as_ref() == Some(&h);
+        let error = t.state == StateName::Error;
+        // Whoever walks with Tab sees the buttons of the selected row before coming to them.
+        let shows_tools = over || (marks.selected && crate::theme::walking());
+        let beside = strip_w.is_some_and(|w| w >= TOOLS_W);
+        let strip_w = strip_w.filter(|_| !error || (beside && shows_tools));
         let room = self.scroll.bounds().size.width.as_f32()
             - ROW_BASE
-            - strip_w.map_or(0., |w| w + ROW_GAP)
-            - health.map_or(0., |_| SIDE + ROW_GAP);
+            - strip_w.map_or(0., |w| w + ROW_GAP);
         let cut = if room > 0. {
-            let taken: f32 = pill_texts
+            let taken: f32 = bar::rank_w(t) + pill_texts
                 .iter()
-                .map(|s| {
-                    7. + PILL_PAD + text_width(window, s, crate::theme::fs(10.5), FontWeight::NORMAL)
-                })
-                .sum();
+                .map(|s| 7. + (PILL_PAD + pill_text_w(window, s)).min(PILL_MOST))
+                .sum::<f32>();
             let name_w = text_width(
                 window,
                 &t.name,
@@ -311,7 +317,10 @@ impl ListView {
         } else {
             false
         };
-        let story_shown = fit_story(window, &story, room);
+        let story_shown = match t.error.as_deref().filter(|_| error) {
+            Some(e) => fit_error(window, &story, e, room),
+            None => fit_story(window, &story, room),
+        };
         // A tooltip says what the row could not: never the words that stand under the pointer.
         // Why one stands, the hint says in full (issue #39).
         let story_cut = story_shown != story;
@@ -323,7 +332,7 @@ impl ListView {
         let name_line = div()
             .flex()
             .items_center()
-            .gap(px(7.))
+            .gap(px(bar::RANK_GAP))
             .min_w_0()
             .child(
                 div()
@@ -336,6 +345,7 @@ impl ListView {
                     .child(t.name.clone())
                     .when(cut && tips, |d| d.tooltip(tip(t.name.clone()))),
             )
+            .children(bar::rank_mark(key("rank"), t, tips, p))
             .children(pills);
 
         let text = div()
@@ -359,53 +369,34 @@ impl ListView {
                     .when_some(story_tip.filter(|_| tips), |d, s| d.tooltip(tip(s))),
             );
 
-        // The strip: pieces while it downloads, copies given away in Air.
-        let miss = p.piece_miss;
         // The strip sits in a box as high as the row's text, centred, so the tooltip has room.
         // The bars show the latest numbers as they come: data changes twice a second, and a
         // glide after each change kept the list moving all the time.
         // In a narrow list the strip gives way to the name: narrower, then gone (the number
-        // after it stays).
-        let meter: Option<AnyElement> = strip_w.map(|w| {
-            if gives(t) {
-                // «Вехи»: what it has grown into, the way from the last milestone to the next,
-                // and the next one.
-                div()
-                    .id(SharedString::from(format!("copies-{h}")))
-                    .py(px(6.))
-                    .flex_shrink_0()
-                    .when(
-                        matches!(t.state, StateName::Paused | StateName::Queued),
-                        |d| d.opacity(0.55),
-                    )
-                    .child(meters::copies_strip(copies(t), w, p))
-                    .when(tips, |d| {
-                        d.tooltip(tip(crate::miles::title(t, crate::model::unix_now())))
-                    })
-                    .into_any_element()
-            } else {
-                let fill = fill_of(t);
-                let cells = self.strip_cells(t, STRIP_CELLS, fill);
-                let strip =
-                    meters::piece_bar(cells, BarStyle::line(STRIP_H, p.text, miss)).w_full();
-                div()
-                    .id(SharedString::from(format!("prog-{h}")))
-                    .w(px(w))
-                    .py(px(10.))
-                    .flex_shrink_0()
-                    .when(
-                        matches!(t.state, StateName::Paused | StateName::Queued)
-                            || t.check_waits(),
-                        |d| d.opacity(0.55),
-                    )
-                    .child(strip)
-                    .when(tips, |d| d.tooltip(tip(progress_title(t))))
-                    .into_any_element()
-            }
+        // after it stays, and says the same in its hint).
+        let tools = anim::fade(window, cx, key("tools"), shows_tools, self.kbd);
+        let place = strip_w.map(|w| {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    bar::boxed(t, w, bar::ROW, p)
+                        .py(px(10.))
+                        .id(key("bar"))
+                        .debug_selector(|| format!("row-bar-{h}"))
+                        .opacity(if error { 0. } else if beside { 1. - tools } else { 1. })
+                        .when(tips && !shows_tools, |d| d.tooltip(tip(bar_words(t)))),
+                )
+                .when(beside && tools > 0.001, |d| {
+                    d.child(self.row_tools(t, true, tools, marks.selected, p, cx))
+                })
         });
 
         let pct = row_figure(t);
         let pct_el = div()
+            .id(key("figure"))
+            .debug_selector(|| format!("row-figure-{h}"))
+            .when(tips, |d| d.tooltip(tip(bar_words(t))))
             .w(px(48.))
             .flex_shrink_0()
             .flex()
@@ -419,26 +410,31 @@ impl ListView {
         // «пауза» only for a pause: a torrent that is done says so on its second line («готово
         // · раздача остановлена»), and a second state on the right contradicted it.
         let on_pause = t.state == StateName::Paused;
-        let speed_text = if sp > 0 {
+        // What stands has no speed, whatever its last second was.
+        let sp = if matches!(t.state, StateName::Paused | StateName::Done | StateName::Error) {
+            0
+        } else {
+            sp
+        };
+        let queued = (t.state == StateName::Queued)
+            .then(|| crate::present::place_in_line(queue_no.unwrap_or(0)));
+        let speed_text = if let Some((whole, short)) = queued {
+            // The place in the queue, right under the speeds of those that run.
+            let w = text_width(window, &whole, crate::theme::fs(12.5), FontWeight::MEDIUM);
+            if w <= SLOT_W { whole } else { short }
+        } else if sp > 0 {
             format!("{} {}", if downloading { "↓" } else { "↑" }, speed(sp))
         } else if on_pause {
             L("paused", "пауза").to_owned()
         } else {
             "—".to_owned()
         };
-        // The speed gives way to the round buttons on hover and on the selected row; they
-        // cross-fade with the row's shade.
-        let tools = anim::fade(
-            window,
-            cx,
-            key("tools"),
-            // The selected torrent has the same buttons in the panel beside it: its row keeps
-            // its speed until the pointer or Tab comes to it.
-            self.hovered.as_ref() == Some(&h)
-                || (marks.selected && (!marks.panel || crate::theme::walking())),
-            self.kbd,
-        );
+        // In a row without a bar the speed gives way to the buttons; they cross-fade with the
+        // row's shade.
+        // «Починить» stays under the pointer there: it is what one comes to an error for.
+        let covers = if beside || error { 0. } else { tools };
         let speed_el = div()
+            .debug_selector(|| format!("row-speed-{h}"))
             .absolute()
             .right_0()
             .top_0()
@@ -452,79 +448,43 @@ impl ListView {
                 p.text
             } else if on_pause {
                 p.text_3
+            } else if t.state == StateName::Queued {
+                p.text_2
             } else {
                 p.faint
             })
-            .opacity(1. - tools)
+            .opacity(1. - covers)
             .child(speed_text);
 
-        let (hp, hf, hm) = (h.clone(), h.clone(), h.clone());
+        // An error has no speed: the way to mend it stands there.
+        let fix = error.then(|| {
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .opacity(1. - covers)
+                .child(
+                    button(key("fix"), Variant::Ghost, true, None, L("Fix", "Починить"), p)
+                        .debug_selector(|| format!("row-fix-{h}"))
+                        .tab_stop(marks.selected)
+                        .when(tips, |d| {
+                            d.tooltip(tip(L(
+                                "What is wrong and what mends it",
+                                "Что не так и чем это починить",
+                            )))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.model.update(cx, |m, cx| m.open_fixes(true, cx));
+                        })),
+                )
+        });
         // Tab goes to the buttons of the selected row alone: the others are out of sight, and the
         // arrows bring the selection to any row.
         let stop = marks.selected;
-        let actions = div()
-            .absolute()
-            .right_0()
-            .top_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .opacity(tools)
-            .child(
-                icon_button(
-                    SharedString::from(format!("row-pause-{h}")),
-                    if starts(t) { glyph::PLAY } else { glyph::PAUSE },
-                    p,
-                )
-                .tab_stop(stop)
-                .when(tips, |d| d.tooltip(tip(pause_label(t))))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.select(Some(hp.clone()), cx);
-                    if let Some(t) = this.model.read(cx).torrent(&hp).cloned() {
-                        this.toggle_pause(&t, cx);
-                    }
-                })),
-            )
-            .child(
-                icon_button(
-                    SharedString::from(format!("row-folder-{h}")),
-                    glyph::FOLDER_OPEN,
-                    p,
-                )
-                .tab_stop(stop)
-                .when(tips, |d| d.tooltip(tip(L("Open folder", "Открыть папку"))))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.select(Some(hf.clone()), cx);
-                    if let Some(t) = this.model.read(cx).torrent(&hf).cloned() {
-                        this.reveal(&t, cx);
-                    }
-                })),
-            )
-            .child(
-                icon_button(SharedString::from(format!("row-more-{h}")), glyph::MORE, p)
-                    .tab_stop(stop)
-                    .when(tips, |d| d.tooltip(tip(L("More", "Ещё"))))
-                    .on_click(
-                        cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            // A second click on «⋯» closes the menu it opened.
-                            if this.just_closed(0, ev) {
-                                return;
-                            }
-                            this.select(Some(hm.clone()), cx);
-                            let at = ev.position();
-                            this.open_row_menu(
-                                hm.clone(),
-                                gpui_kit::point(at.x, at.y + px(8.)),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ),
-            );
         let hk = h.clone();
         let health = health.map(|m| {
             sign(key("health"), m, tips, stop, p).on_click(cx.listener(move |this, _, _, cx| {
@@ -536,11 +496,16 @@ impl ListView {
         });
         let slot = div()
             .relative()
-            .w(px(104.))
+            .w(px(SLOT_W))
             .h(theme::ctl(30.))
             .flex_shrink_0()
-            .child(speed_el)
-            .child(actions);
+            .child(match fix {
+                Some(fix) => fix.into_any_element(),
+                None => speed_el.into_any_element(),
+            })
+            .when(covers > 0.001, |d| {
+                d.child(self.row_tools(t, false, covers, marks.selected, p, cx))
+            });
 
         // The height follows the density (theme::row_h); the selection mark stays centred. It
         // comes with the row's shade: it fades in from two thirds of its height (never from
@@ -580,22 +545,108 @@ impl ListView {
                         .bg(p.k.opacity(mark_v)),
                 )
             })
-            .child(state_mark)
+            // What troubles it stands in the state icon's place, as in the table.
+            .child(match health {
+                Some(sign) => div()
+                    .w(px(18.))
+                    .flex()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(sign)
+                    .into_any_element(),
+                None => state_mark.into_any_element(),
+            })
             .child(text)
-            .children(health)
-            .children(meter)
+            .children(place)
             .child(pct_el)
             .child(slot);
-        self.row_events(el, &h, cx).into_any_element()
+        let el = el.children(self.grip(t, 2., p, cx));
+        self.row_events(self.queue_row(el, t, cx), &h, cx).into_any_element()
+    }
+
+    /// The buttons of a row under the pointer: pause or resume, play what can be played, the
+    /// folder, the menu. In the bar's place (`beside`) without grounds of their own, or where the
+    /// speed is in a list too narrow for a bar; there «play» stays in the menu.
+    fn row_tools(
+        &self,
+        t: &Torrent,
+        beside: bool,
+        seen: f32,
+        stop: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let tips = self.popup.is_none();
+        let h = &t.info_hash;
+        let one = |what: &str, g: char, title: &'static str| {
+            let id = SharedString::from(format!("row-{what}-{h}"));
+            let name = id.to_string();
+            let b = if beside { quiet_icon(id, g, p) } else { icon_button(id, g, p) };
+            b.debug_selector(move || name)
+                .tab_stop(stop)
+                .when(tips, |d| d.tooltip(tip(title)))
+        };
+        let (hp, hv, hf, hm) = (h.clone(), h.clone(), h.clone(), h.clone());
+        let go = if starts(t) { glyph::PLAY } else { glyph::PAUSE };
+        div()
+            .absolute()
+            .right_0()
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .gap(px(if beside { 6. } else { 4. }))
+            .opacity(seen)
+            .children((!rests(t)).then(|| {
+                one("pause", go, pause_label(t)).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select(Some(hp.clone()), cx);
+                    if let Some(t) = this.model.read(cx).torrent(&hp).cloned() {
+                        this.toggle_pause(&t, cx);
+                    }
+                }))
+            }))
+            .children((beside && playable(t)).then(|| {
+                one("play", glyph::PLAYER, L("Play in your player", "Смотреть в плеере")).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select(Some(hv.clone()), cx);
+                        this.run_row(RowAct::Play, &hv, cx);
+                    }),
+                )
+            }))
+            .child(
+                one("folder", glyph::FOLDER_OPEN, L("Open folder", "Открыть папку")).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select(Some(hf.clone()), cx);
+                        if let Some(t) = this.model.read(cx).torrent(&hf).cloned() {
+                            this.reveal(&t, cx);
+                        }
+                    }),
+                ),
+            )
+            .child(one("more", glyph::MORE, L("More", "Ещё")).on_click(cx.listener(
+                move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    // A second click on «⋯» closes the menu it opened.
+                    if this.just_closed(0, ev) {
+                        return;
+                    }
+                    this.select(Some(hm.clone()), cx);
+                    let at = ev.position();
+                    let at = gpui_kit::point(at.x, at.y + px(8.));
+                    this.open_row_menu(hm.clone(), at, window, cx);
+                },
+            )))
     }
 }
 
-/// The strip of a row: its width (at most and at least), height and how many piece cells it
-/// shows.
+/// The row's buttons in the bar's place: four of 28 px and three gaps.
+const TOOLS_W: f32 = 4. * 28. + 3. * 6.;
+/// The strip of a row: its width, at most and at least.
 const STRIP_W: f32 = 190.;
 const STRIP_MIN: f32 = 64.;
-const STRIP_H: f32 = 6.;
-const STRIP_CELLS: usize = 96;
 /// The mark on the selected row's left edge, at full height.
 const MARK_H: f32 = 28.;
 /// The gap between a row's parts.
@@ -603,22 +654,75 @@ const ROW_GAP: f32 = 13.;
 /// What a row without its strip gives everything but its text: the padding (14 + 12), the
 /// state icon (18), the number (48), the speed slot (104) and the three gaps between them; the
 /// strip takes its width and one more gap.
-const ROW_BASE: f32 = 14. + 18. + 48. + 104. + 12. + 3. * ROW_GAP;
+const ROW_BASE: f32 = 14. + 18. + 48. + SLOT_W + 12. + 3. * ROW_GAP;
+/// The room of the speed, and of what stands there instead.
+const SLOT_W: f32 = 104.;
 /// A pill's padding and hairline, beyond its text.
 const PILL_PAD: f32 = 14.;
 
-/// The strip's width when a row's text may have `room` px without it and the widest name (with
-/// its pills) needs `need`: the whole 190 px while the name fits beside it, else what the name
-/// leaves down to 64 px, else none (None). The name is cut only after the strip has gone.
-fn strip_for(room: f32, need: f32) -> Option<f32> {
-    let left = room - ROW_GAP - need;
-    if left >= STRIP_W {
-        Some(STRIP_W)
-    } else if left >= STRIP_MIN {
-        Some(left.floor())
-    } else {
-        None
+/// No pill is wider: a long category would leave its torrent no name.
+const PILL_MOST: f32 = 132.;
+/// So many tags are written out; the rest are counted.
+const TAGS: usize = 2;
+
+/// What stands in small frames after a name.
+enum Pill {
+    Forced,
+    Category,
+    Tag,
+    /// How many tags more, and which.
+    Rest(String),
+}
+
+fn labels(t: &Torrent) -> Vec<(String, Pill)> {
+    let mut v = Vec::new();
+    if t.forced {
+        v.push((L("forced", "вне очереди").to_owned(), Pill::Forced));
     }
+    v.extend(t.category.iter().map(|c| (c.clone(), Pill::Category)));
+    // One more than fits is written out rather than counted.
+    let n = if t.tags.len() == TAGS + 1 { TAGS + 1 } else { TAGS.min(t.tags.len()) };
+    v.extend(t.tags[..n].iter().map(|x| (x.clone(), Pill::Tag)));
+    let rest = &t.tags[n..];
+    if !rest.is_empty() {
+        v.push((format!("+{}", rest.len()), Pill::Rest(rest.join(", "))));
+    }
+    v
+}
+
+fn pill_text_w(window: &Window, s: &str) -> f32 {
+    text_width(window, s, crate::theme::fs(10.5), FontWeight::NORMAL)
+}
+
+/// The bar's width when a row's text may have `room` px without it, the widest name (with its
+/// pills) needs `name` and the longest second line `line`: the whole 190 px while both fit beside
+/// it, else what they leave down to 64 px. For a name it goes altogether (None), and only then is
+/// the name cut; a line has the bar at its shortest, which says the same as its percent.
+fn strip_for(room: f32, name: f32, line: f32) -> Option<f32> {
+    let left = room - ROW_GAP - name;
+    (left >= STRIP_MIN).then(|| {
+        let beside = (room - ROW_GAP - line).max(STRIP_MIN);
+        STRIP_W.min(left).min(beside).floor()
+    })
+}
+
+/// So the room of a line that grows by a figure does not move the bars.
+const LINE_STEP: f32 = 24.;
+
+/// A row's second line. The place in the queue stands at the right, with the speeds; a running
+/// torrent no tracker answers says so (issue #36).
+fn story(t: &Torrent) -> String {
+    let story = match t.state {
+        StateName::Queued => crate::present::what_is_here(t),
+        _ => line(t, None),
+    };
+    crate::present::with_tracker_fact(story, t)
+}
+
+/// The most any name needs, of those that `room` can hold: one that is cut without the bar too gets
+/// nothing from its going, and one such name took the bars of the whole list.
+fn widest(needs: impl Iterator<Item = f32>, room: f32) -> f32 {
+    needs.filter(|n| *n <= room).fold(0., f32::max)
 }
 
 /// How wide a row's name line is in full: the name and its pills (the state, the category,
@@ -630,14 +734,11 @@ fn name_need(window: &mut Window, t: &Torrent) -> f32 {
         crate::theme::fs(13.5),
         FontWeight::SEMIBOLD,
     );
-    let forced = t.forced.then(|| L("forced", "вне очереди").to_owned());
-    let pills: f32 = forced
+    let pills: f32 = labels(t)
         .iter()
-        .chain(t.category.iter())
-        .chain(t.tags.iter())
-        .map(|s| 7. + PILL_PAD + text_width(window, s, crate::theme::fs(10.5), FontWeight::NORMAL))
+        .map(|(s, _)| 7. + (PILL_PAD + pill_text_w(window, s)).min(PILL_MOST))
         .sum();
-    name + pills
+    name + bar::rank_w(t) + pills
 }
 
 /// A row's second line in `room`: whole facts from the start (they are split by «·», their
@@ -656,6 +757,20 @@ fn fit_story(window: &mut Window, story: &str, room: f32) -> String {
         .unwrap_or_else(|| story.to_owned())
 }
 
+/// An error in `room`: the whole of it, its first sentence, or what went wrong and no more. Never
+/// the beginning of a sentence whose end says what to do.
+fn fit_error(window: &mut Window, story: &str, error: &str, room: f32) -> String {
+    let fits = |window: &mut Window, s: &str| {
+        room <= 0. || text_width(window, s, crate::theme::fs(12.), FontWeight::NORMAL) <= room
+    };
+    let first = story.split_once(". ").map(|(first, _)| first);
+    [Some(story), first]
+        .into_iter()
+        .flatten()
+        .find(|s| fits(window, s))
+        .map_or_else(|| crate::present::error_brief(error), str::to_owned)
+}
+
 /// The ways to shorten a line for [`fit_story`], the longest first.
 fn story_cuts(story: &str) -> Vec<String> {
     let mut ends: Vec<usize> = [" · ", ", "]
@@ -666,25 +781,12 @@ fn story_cuts(story: &str) -> Vec<String> {
     ends.into_iter().map(|i| format!("{}…", &story[..i])).collect()
 }
 
-/// How full a row's strip is without a piece map: how far the check or the move of the files is,
-/// else the share of the wanted bytes here.
-fn fill_of(t: &Torrent) -> f32 {
-    if t.share_is_of_files() {
-        return t.check_fraction.unwrap_or(0.);
-    }
-    if t.selected_bytes > 0 {
-        t.progress_bytes as f32 / t.selected_bytes as f32
-    } else {
-        0.
-    }
-}
-
 /// The number of a row: the copies given away of what is whole, else how much is here (or how far
 /// its check is). A dash while its files wait for a check: the percent would be the one it had
 /// before, or 0 %.
 fn row_figure(t: &Torrent) -> String {
     let (share, seed) = share_of(t);
-    let shares_now = !t.state.on_files() && (t.kind == Kind::Air || t.finished || seed.is_some());
+    let shares_now = bar::whole(t) || !t.state.on_files() && seed.is_some();
     if shares_now {
         ratio(copies(t))
     } else if share_unknown(t) {
@@ -694,34 +796,23 @@ fn row_figure(t: &Torrent) -> String {
     }
 }
 
-/// Its strip is the road of copies: everything in Air, and a download that is here in full and
-/// gives itself away. One that its limit has stopped keeps the full bar of what is done.
-fn gives(t: &Torrent) -> bool {
-    let files = t.state.on_files();
-    if t.kind == Kind::Air {
-        t.state != StateName::Checking
+/// What the bar and the number beside it say in words.
+pub(super) fn bar_words(t: &Torrent) -> String {
+    if bar::whole(t) && t.state != StateName::Error {
+        crate::miles::title(t, crate::model::unix_now())
     } else {
-        t.finished && !files && !matches!(t.state, StateName::Done | StateName::Error)
+        progress_title(t)
     }
 }
 
-pub(super) fn progress_title(t: &Torrent) -> String {
+/// How much of a download is here, or what its check or its error says.
+fn progress_title(t: &Torrent) -> String {
     // A check is no share of the pieces here: its line says how far it is, or why it waits.
     if t.state.on_files() || share_unknown(t) {
-        return crate::present::line(t, None);
+        return line(t, None);
     }
-    let (share, seed) = share_of(t);
-    let limit = t.ratio_limit.unwrap_or(0.0) as f64;
-    match seed {
-        Some(_) => match lang() {
-            Lang::En => format!("Shared {} of {}", ratio(copies(t)), ratio(limit)),
-            Lang::Ru => format!("Роздано {} из {}", ratio(copies(t)), ratio(limit)),
-        },
-        None => match lang() {
-            Lang::En => format!("{} of the pieces are here", percent(share)),
-            Lang::Ru => format!("Есть {} кусков", percent(share)),
-        },
-    }
+    let share = percent(share_of(t).0);
+    Lf!("{share} of it is here", "Скачано {share}")
 }
 
 #[cfg(test)]
@@ -731,27 +822,45 @@ mod tests {
     #[test]
     fn a_line_is_shortened_by_whole_facts_and_at_commas() {
         assert_eq!(
-            story_cuts("скачано · раздаём до 2,0×, сейчас 0,08× · 2 пира"),
+            story_cuts("скачано · проверка файлов, 34 % · 2 пира"),
             [
-                "скачано · раздаём до 2,0×, сейчас 0,08× · …",
-                "скачано · раздаём до 2,0×, …",
+                "скачано · проверка файлов, 34 % · …",
+                "скачано · проверка файлов, …",
                 "скачано · …",
             ]
         );
         assert!(story_cuts("на паузе").is_empty());
     }
 
+    #[test]
+    fn a_dozen_tags_are_counted() {
+        let of = |tags: &[&str]| {
+            let mut t = crate::views::list::sort::tests::torrent("t", Kind::Intake, StateName::Paused);
+            t.category = Some("Films".into());
+            t.tags = tags.iter().map(|s| s.to_string()).collect();
+            labels(&t).into_iter().map(|(s, _)| s).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&["a", "b", "c"]), ["Films", "a", "b", "c"], "no «+1» in the room of a tag");
+        assert_eq!(of(&["a", "b", "c", "d", "e"]), ["Films", "a", "b", "+3"]);
+        assert_eq!(of(&[]), ["Films"]);
+    }
+
     /// Round 13, «Полоса уступает»: the strip shrinks to 64 px as the names need, then goes;
     /// only then is a name cut.
     #[test]
     fn the_strip_gives_way_before_a_name_is_cut() {
-        assert_eq!(strip_for(800., 300.), Some(STRIP_W), "room for both");
-        assert_eq!(strip_for(400., 250.), Some(137.), "what the name leaves");
-        assert_eq!(strip_for(327., 250.), Some(STRIP_MIN));
-        assert_eq!(strip_for(326., 250.), None, "narrower than 64 px: gone");
+        assert_eq!(strip_for(800., 300., 0.), Some(STRIP_W), "room for both");
+        assert_eq!(strip_for(400., 250., 0.), Some(137.), "what the name leaves");
+        assert_eq!(strip_for(327., 250., 0.), Some(STRIP_MIN));
+        assert_eq!(strip_for(326., 250., 0.), None, "narrower than 64 px: gone");
         // Tablo at 960×640 with the details open leaves the list about 560 px: names up to
         // ~240 px keep a short strip.
-        assert!(strip_for(560. - ROW_BASE, 240.).is_some());
-        assert_eq!(strip_for(0., 0.), None);
+        assert!(strip_for(560. - ROW_BASE, 240., 0.).is_some());
+        assert_eq!(strip_for(0., 0., 0.), None);
+        // The second line shortens it, and never takes it away.
+        assert_eq!(strip_for(420., 200., 264.), Some(143.));
+        assert_eq!(strip_for(420., 200., 600.), Some(STRIP_MIN));
+        // A name that is cut with the bar and without it does not take the others' bars.
+        assert_eq!(widest([240., 900.].into_iter(), 560. - ROW_BASE + 100.), 240.);
     }
 }

@@ -10,13 +10,16 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{RemoteAct, RemoteCategory, RemoteServerAct, RemoteTorrent},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     theme::{self, Palette},
     views::{
         classic::ui::quoted,
-        dialogs::{At, Btn, Frame, Size, btn, check, dialog, field, field_err, focus_later, hint, question},
+        dialogs::{
+            At, Btn, Frame, OnClose, Size, btn, check, dialog, field, field_err, focus_later, hint, question,
+        },
     },
 };
 
@@ -146,11 +149,15 @@ impl RemoteScreen {
             Ask::Add => return self.submit_add(cx),
             Ask::Remove { list, files } => {
                 let some = named(&list);
-                let done = match (lang(), files) {
-                    (Lang::En, false) => format!("Removed from the server: {some}. The files are still there"),
-                    (Lang::Ru, false) => format!("Убрано с сервера: {some}. Файлы остались там"),
-                    (Lang::En, true) => format!("Deleted from the server with the files: {some}"),
-                    (Lang::Ru, true) => format!("Удалено с сервера вместе с файлами: {some}"),
+                let done = match files {
+                    false => Lf!(
+                        "Removed from the server: {some}. The files are still there",
+                        "Убрано с сервера: {some}. Файлы остались там",
+                    ),
+                    true => Lf!(
+                        "Deleted from the server with the files: {some}",
+                        "Удалено с сервера вместе с файлами: {some}",
+                    ),
                 };
                 self.act(hashes(&list), RemoteAct::Remove { files }, Some(done), cx);
             }
@@ -201,20 +208,16 @@ impl RemoteScreen {
 
     fn render_remove(&self, list: &List, files: bool, at: At, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let server = self.server().map(|s| quoted(&s.name)).unwrap_or_default();
-        let mut names = div().flex().flex_col().gap(px(2.));
+        let mut names = div().col().gap(px(2.));
         for t in list.iter().take(5) {
             names = names.child(div().truncate().text_color(p.text).child(t.name.clone()));
         }
         if list.len() > 5 {
             let more = list.len() - 5;
-            names = names.child(div().text_color(p.text_3).child(match lang() {
-                Lang::En => format!("and {more} more"),
-                Lang::Ru => format!("и ещё {more}"),
-            }));
+            names = names.child(div().text_color(p.text_3).child(Lf!("and {more} more", "и ещё {more}")));
         }
         let body = div()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(14.))
             .pb(px(12.))
             .text_size(theme::fs(13.))
@@ -250,20 +253,19 @@ impl RemoteScreen {
         } else {
             (Btn::Caution, L("Remove", "Убрать"))
         };
-        let title = match lang() {
-            Lang::En => format!("Remove {} from {server}?", if list.len() == 1 { "this torrent".to_owned() } else { torrents(list.len()) }),
-            Lang::Ru => format!("Убрать {} с {server}?", if list.len() == 1 { "этот торрент".to_owned() } else { torrents(list.len()) }),
+        let title = match list.len() {
+            1 => Lf!("Remove this torrent from {server}?", "Убрать этот торрент с {server}?"),
+            n => Lf!("Remove {torrents} from {server}?", "Убрать {torrents} с {server}?", torrents = torrents(n)),
         };
         let footer = self.footer("rq-remove-ok", kind, label, true, p, cx);
-        question(
-            frame("rq-remove-ask", title, None, body.into_any_element(), footer, at),
-            &self.ask_focus.handle,
-            p,
-            window,
-            cx,
-            Rc::new(|this: &mut Self, _, cx| this.close_ask(cx)),
-            Rc::new(|this: &mut Self, _, cx| this.answer(cx)),
-        )
+        let frame = frame("rq-remove-ask", title, None, body.into_any_element(), footer, at);
+        let close: OnClose<Self> = Rc::new(|this, _, cx| this.close_ask(cx));
+        if files {
+            // The server deletes them for good: Enter does not press that button.
+            return dialog(frame, &self.ask_focus.handle, p, window, cx, close);
+        }
+        let ok: OnClose<Self> = Rc::new(|this, _, cx| this.answer(cx));
+        question(frame, &self.ask_focus.handle, p, window, cx, close, ok)
     }
 
     fn render_limits(&self, ask: &Ask, of: Option<&List>, at: At, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -288,8 +290,7 @@ impl RemoteScreen {
         let half = || div().flex_1().min_w(px(150.));
         let (bad_down, bad_up) = (bad(&b.down), bad(&b.up));
         let body = div()
-            .flex()
-            .flex_col()
+            .col()
             .pb(px(12.))
             .child(
                 div()
@@ -330,8 +331,7 @@ impl RemoteScreen {
         let name = b.fresh.read(cx).value().trim().to_owned();
         let bad = !name.is_empty() && !category_ok(&name);
         let body = div()
-            .flex()
-            .flex_col()
+            .col()
             .pb(px(12.))
             .child(field(L("Name", "Название"), text_box(&b.fresh, bad, false, window, cx, p), p))
             .when(bad, |d| {
@@ -365,7 +365,7 @@ impl RemoteScreen {
 
     fn render_tags(&self, ask: &Ask, list: &List, at: At, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(b) = &self.boxes else { return div().into_any_element() };
-        let body = div().flex().flex_col().pb(px(12.)).child(field(
+        let body = div().col().pb(px(12.)).child(field(
             L("Tags, separated by commas", "Метки через запятую"),
             text_box(&b.fresh, false, false, window, cx, p),
             p,
@@ -424,7 +424,7 @@ impl RemoteScreen {
 fn frame(id: &'static str, title: String, sub: Option<String>, body: AnyElement, footer: Vec<AnyElement>, at: At) -> Frame {
     Frame {
         id,
-        width: 460.,
+        width: crate::views::dialogs::QUESTION_W,
         title: title.into(),
         sub: sub.map(Into::into),
         body,

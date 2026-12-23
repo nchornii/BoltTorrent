@@ -32,7 +32,7 @@ pub const MANUAL_SEARCH_GAP: Duration = Duration::from_secs(20);
 pub const MANUAL_SEARCHES_AT_ONCE: usize = 16;
 
 /// What a search started by hand did (`DhtState::search_now`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum SearchNow {
     /// A round was started in this many lookups.
@@ -100,6 +100,8 @@ impl Drop for Place {
 #[derive(Clone)]
 pub(crate) struct ByHand {
     found: UnboundedSender<SocketAddr>,
+    /// A person asked for it, and not the program for a slow download (issue #53).
+    pub by_person: bool,
     _place: Arc<Place>,
 }
 
@@ -203,6 +205,7 @@ impl Searches {
         hash: Id20,
         families: [bool; 2],
         now: Instant,
+        by_person: bool,
     ) -> (SearchNow, Option<FoundByHand>) {
         let map = self.by_hash.lock();
         let Some(list) = map.get(&hash).filter(|l| !l.is_empty()) else {
@@ -231,6 +234,7 @@ impl Searches {
         let (tx, rx) = unbounded_channel();
         let hand = ByHand {
             found: tx,
+            by_person,
             _place: Arc::new(Place(self.by_hand.clone())),
         };
         for s in list {
@@ -302,7 +306,7 @@ mod tests {
         searches.add(hash(1), a.clone());
         searches.add(hash(2), b.clone());
         let now = Instant::now();
-        let ask = |h, families, at| searches.search_now(hash(h), families, at).0;
+        let ask = |h, families, at| searches.search_now(hash(h), families, at, true).0;
         assert_eq!(ask(1, [true, false], now), SearchNow::Started { lookups: 1 });
         // a's IPv4 loop holds a permit, nobody else does
         let permit = |f: &Family| {
@@ -339,7 +343,7 @@ mod tests {
             assert!(!running.set(true));
             assert_eq!(counters.running.load(Ordering::Relaxed), 1);
             assert_eq!(
-                searches.search_now(hash(1), [true, true], Instant::now()).0,
+                searches.search_now(hash(1), [true, true], Instant::now(), true).0,
                 SearchNow::Running
             );
             assert!(running.set(false), "the round is over");
@@ -362,14 +366,14 @@ mod tests {
         let now = Instant::now();
         let mut started = Vec::new();
         for (h, _) in &all {
-            match searches.search_now(*h, [true, true], now) {
+            match searches.search_now(*h, [true, true], now, true) {
                 (SearchNow::Started { lookups: 2 }, Some(found)) => started.push(found),
                 (SearchNow::TooMany, None) => {}
                 (other, _) => panic!("{other:?}"),
             }
         }
         assert_eq!(started.len(), MANUAL_SEARCHES_AT_ONCE);
-        let more = || searches.search_now(all[20].0, [true, true], now).0;
+        let more = || searches.search_now(all[20].0, [true, true], now, true).0;
 
         // The first one's two lookups ask, one after the other ends.
         let peer: SocketAddr = "10.0.0.1:1".parse().unwrap();

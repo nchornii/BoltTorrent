@@ -25,6 +25,10 @@ use crate::{
 
 /// Issue #40: names given to files in the add dialog.
 mod add_names;
+/// Issue #58: the add dialog alone, while BoltTorrent is in the tray.
+mod add_window;
+/// The polish of 22 December: every way a torrent gets into the app.
+mod polish_add;
 /// Round 21: big lists draw only what is in sight.
 mod awards;
 mod big;
@@ -34,6 +38,8 @@ mod chart;
 mod category_rules;
 /// Round 21: the details, their share limits, boxes, trackers and HTTP sources.
 mod classic;
+/// The polish of Classic: rows of each density, the filter line, qBittorrent's keys, the menus.
+mod polish_classic;
 mod details;
 /// Round 13: the chart's marks, Classic's empty pane and toasts, Settings' two groups.
 mod marks_and_hints;
@@ -42,6 +48,7 @@ mod vpn;
 /// Round 13, idea 10: the whole window by keyboard.
 mod keyboard;
 /// Selection, filtering and row commands on the demo engine.
+mod languages;
 mod list;
 /// Issue #37: a torrent's log and a peer's, "Search DHT now".
 mod log;
@@ -49,6 +56,8 @@ mod log;
 mod miles;
 /// Issue #16: the page of a qBittorrent on another computer.
 mod remote;
+/// Issue #60: the ready-made speeds of the menus.
+mod speeds;
 /// Issue #31: the thumb of every list taken with the mouse.
 mod scrollbar;
 /// Round 25: Tablo's table.
@@ -59,6 +68,8 @@ mod troubles;
 mod health;
 /// New versions of BoltTorrent: Settings, the toasts, restarting alone.
 mod updates;
+/// The pill of a newer version, the window of its news (22 December 2026).
+mod polish_update;
 /// Round 21: the add dialogs' queue, "Add links" closed while it adds.
 mod dialogs;
 /// Round 25: tabs dragged into another order, hidden troubles, no box round what is picked.
@@ -74,9 +85,39 @@ mod stats;
 /// Issues #36 and #28: the tracker column in both looks, «Заменить адрес трекера».
 mod trackers;
 /// Issue #34: files deleted from the disk, the torrent seeding the rest.
+mod check_files;
 mod delete_files;
+/// The window's frame, 2026-12-22: «Освободить место», the tiles, the mini window, the bars.
+mod polish_frame;
+/// What a review of that polish found where downloads could be lost or come unasked.
+mod polish_data;
+/// Search and RSS (polish of December 2026).
+mod polish_find;
+/// Polishing Tablo's list: its bar and buttons, the queue by hand, the calm order, its header.
+mod polish_list;
+/// The details polished: several picked, why a download is slow, Options that save by themselves.
+mod polish_details;
+/// The polish of 22 December 2026: what all windows share.
+mod polish_feel;
+/// Statistics, the journal, what to fix, the remote page (polish of December 2026).
+mod polish_rest;
+/// What a walk through the window as somebody who only wants a film stumbled over.
+mod polish_person;
+/// What a design review of the whole window found (December 2026).
+mod polish_look;
+/// The awards in Statistics (polish of December 2026).
+mod polish_awards;
 /// Issue #23: every text of the window seen whole, in every language.
 mod fit;
+/// Polish of 2026-12-22: Settings' search, moves, states with a way out.
+mod polish_settings;
+/// What the review of the window found: what lies over what, Classic's list under the hand.
+mod polish_fix_window;
+/// Issue #46: files from links.
+mod links;
+/// The window's frame on Linux, and its way into the tray.
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// The text boxes made so far, in the order they were made.
 #[derive(Clone, Default)]
@@ -137,9 +178,28 @@ fn open_with(
     let backend = DemoBackend::without_clock(DemoOptions {
         scenario,
         reach_none: false,
+        awards: None,
         theme: ThemePref::Dark,
+        ..Default::default()
     });
     open_on(cx, look, Arc::new(backend), prefs, start)
+}
+
+/// Runs `body` in a window with the sizes of Windows and in one with a Mac's (`theme::Fit`),
+/// whichever of the two runs the test: what it says must hold on both.
+fn on_both(mut body: impl FnMut()) {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            crate::theme::AS_MAC.set(self.0);
+        }
+    }
+    let _back = Back(crate::theme::AS_MAC.get());
+    for mac in [false, true] {
+        crate::theme::AS_MAC.set(mac);
+        println!("-- {}", if mac { "a Mac's sizes" } else { "the sizes of Windows" });
+        body();
+    }
 }
 
 /// Seeding through a VPN turned on before anything was seeded there (`AppModel::air_on`).
@@ -214,9 +274,9 @@ fn open_on(
 }
 
 impl Win {
-    /// Runs the window until `done` holds for the model (or a few seconds pass).
+    /// Runs the window until `done` holds for the model (or a busy computer has had twenty seconds).
     fn wait(&mut self, done: impl Fn(&AppModel) -> bool) {
-        for _ in 0..400 {
+        for _ in 0..2000 {
             self.cx.run_until_parked();
             if self.cx.update(|_, cx| done(self.model.read(cx))) {
                 return;
@@ -525,7 +585,8 @@ fn assert_clean(out: Vec<String>) {
 
 const MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
 /// The placeholder of «Add links» (`views::dialogs::links`).
-const LINKS_PLACEHOLDER: &str = "magnet:?xt=urn:btih:…\nhttps://example.org/release.torrent";
+const PEERS_PLACEHOLDER: &str = "203.0.113.7:51413\n[2001:db8::1]:6881";
+const LINK_PLACEHOLDERS: [&str; 2] = ["magnet:?… or any https:// link", "magnet:?… или ссылка https://"];
 
 #[gpui_kit::test]
 fn ctrl_v_pastes_into_the_list_search_tablo(cx: &mut TestAppContext) {
@@ -571,7 +632,7 @@ fn click_first_row(w: &mut Win, look: Look) {
     let at = below.center(&mut w.cx);
     let row = gpui_kit::point(
         px(300.),
-        at.y + px(if look == Look::Tablo { 70. } else { 90. }),
+        at.y + px(if look == Look::Tablo { 28. } else { 90. }),
     );
     w.cx.simulate_click(row, Modifiers::none());
     w.settle();
@@ -606,8 +667,9 @@ fn ctrl_v_on_the_focused_list_adds_the_link_in_both_looks(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn ctrl_v_pastes_into_a_dialog_text_area(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
-    w.update_model(|m, cx| m.open_links(Some(String::new()), cx));
-    let area = w.find(&[LINKS_PLACEHOLDER]);
+    let hash = first_hash(&mut w);
+    w.update_model(|m, cx| m.ask_add_peers(Some(hash), cx));
+    let area = w.find(&[PEERS_PLACEHOLDER]);
     w.click(&area);
     assert!(area.focused(&mut w.cx), "the click focuses the text area");
     w.clip(MAGNET);
@@ -621,7 +683,7 @@ fn ctrl_v_pastes_into_a_dialog_text_area(cx: &mut TestAppContext) {
     assert_eq!(area.value(&mut w.cx), "");
     w.keys("ctrl-z");
     assert_eq!(area.value(&mut w.cx), MAGNET);
-    assert!(w.read(|m| m.links.is_some()), "the dialog stays open");
+    assert!(w.read(|m| m.add_peers_for.is_some()), "the dialog stays open");
 }
 
 #[gpui_kit::test]
@@ -687,11 +749,11 @@ fn escape_closes_only_the_dialog_on_top(cx: &mut TestAppContext) {
 fn shortcuts_work_again_after_a_dialog_with_a_focused_box_closes(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
     w.update_model(|m, cx| m.open_links(Some(String::new()), cx));
-    let area = w.find(&[LINKS_PLACEHOLDER]);
-    w.click(&area);
+    let link = w.find(&LINK_PLACEHOLDERS);
+    w.click(&link);
     w.keys("escape");
     assert!(
-        w.read(|m| m.links.is_none()),
+        w.read(|m| m.gate.is_none()),
         "Esc in the box closes the dialog"
     );
     // The dialog has gone with the focused box: the window keeps the keys.
@@ -743,6 +805,7 @@ fn escape_closes_a_question_before_the_dialog_under_it(cx: &mut TestAppContext) 
     w.update_model(|m, cx| {
         m.win.confirm = Some(crate::views::session_ctl::Confirm {
             title: "Quit?".into(),
+            about: None,
             text: "".into(),
             ok: "Quit".into(),
             danger: false,
@@ -760,6 +823,7 @@ fn escape_closes_a_question_before_the_dialog_under_it(cx: &mut TestAppContext) 
     w.update_model(|m, cx| {
         m.win.confirm = Some(crate::views::session_ctl::Confirm {
             title: "Quit?".into(),
+            about: None,
             text: "".into(),
             ok: "Quit".into(),
             danger: false,
@@ -785,8 +849,8 @@ fn the_palette_runs_what_is_typed_and_pasted(cx: &mut TestAppContext) {
     w.clip("RSS");
     w.keys("ctrl-v");
     let pal = w.find(&[
-        "Type a command, setting, or torrent…",
-        "Введите команду, настройку или торрент…",
+        "A command, a setting or a torrent",
+        "Команда, настройка или раздача",
     ]);
     assert_eq!(pal.value(&mut w.cx), "RSS");
     w.keys("enter");
@@ -797,20 +861,21 @@ fn the_palette_runs_what_is_typed_and_pasted(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn enter_starts_a_line_and_ctrl_enter_adds_the_links(cx: &mut TestAppContext) {
+fn enter_starts_a_line_and_ctrl_enter_adds_the_peers(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
-    w.update_model(|m, cx| m.open_links(Some(String::new()), cx));
-    let area = w.find(&[LINKS_PLACEHOLDER]);
+    let hash = first_hash(&mut w);
+    w.update_model(|m, cx| m.ask_add_peers(Some(hash), cx));
+    let area = w.find(&[PEERS_PLACEHOLDER]);
     w.click(&area);
-    w.clip(MAGNET);
+    let (first, second) = ("203.0.113.7:1", "203.0.113.8:2");
+    w.clip(first);
     w.keys("ctrl-v enter");
-    let second = MAGNET.replace("0123", "4567");
-    w.clip(&second);
+    w.clip(second);
     w.keys("ctrl-v");
-    assert_eq!(area.value(&mut w.cx), format!("{MAGNET}\n{second}"));
-    assert!(w.read(|m| m.links.is_some()), "Enter only starts a new line");
+    assert_eq!(area.value(&mut w.cx), format!("{first}\n{second}"));
+    assert!(w.read(|m| m.add_peers_for.is_some()), "Enter only starts a new line");
     w.keys("ctrl-enter");
-    w.wait(|m| m.links.is_none());
+    w.wait(|m| m.add_peers_for.is_none());
 }
 
 #[gpui_kit::test]
@@ -901,11 +966,6 @@ fn every_box_of_the_dialogs_takes_text(cx: &mut TestAppContext) {
             "Add (a magnet)",
             gate(crate::model::source_of(MAGNET)),
             Box::new(|m, cx| m.open_gate(None, cx)),
-        ),
-        (
-            "Add links",
-            Box::new(|m, cx| m.open_links(Some(String::new()), cx)),
-            Box::new(|m, cx| m.open_links(None, cx)),
         ),
         (
             "Create",
@@ -1033,7 +1093,7 @@ fn settings_search_finds_rows_and_enter_opens_their_page(cx: &mut TestAppContext
     w.click(&find);
     let word = match crate::i18n::lang() {
         crate::i18n::Lang::En => "minimum",
-        crate::i18n::Lang::Ru => "минимум",
+        _ => "минимум",
     };
     w.type_text(word);
     // The rows that answer, from Downloads, live: the minimum's box (empty means 2); the queue
@@ -1096,7 +1156,7 @@ fn a_ratio_set_elsewhere_shows_as_its_own_segment(cx: &mut TestAppContext) {
     w.update_model(|m, cx| {
         m.open_settings(true, Some(crate::model::SettingsSection::Connections), cx)
     });
-    assert!(w.cx.debug_bounds("set-ratio-own").is_none(), "2.0× is one of the five");
+    assert!(w.cx.debug_bounds("set-ratio-own").is_none(), "2.0× is one of the choices");
     let call = w.read(|m| m.backend().set_default_ratio(Some(1.2)));
     w.update_model(|m, cx| m.act("ratio", call, cx).detach());
     w.settle();
@@ -1112,12 +1172,14 @@ fn intakes_port_is_set_with_its_own_box(cx: &mut TestAppContext) {
     });
     let before = w.read(|m| m.snap.as_ref().and_then(|s| s.settings.intake_port));
     let shown = before.map_or_else(|| "6881".to_owned(), |n| n.to_string());
-    let b = w.find(&[shown.as_str()]);
+    let b = w.find(&["6881"]);
     // Low on a long page (below the fold of the test window): focused as a Tab would.
     if let TextBox::Line(s) = &b {
         w.cx.update(|window, cx| s.update(cx, |s, cx| s.focus(window, cx)));
     }
     w.settle();
+    assert_eq!(b.value(&mut w.cx), shown, "the port in use stands in the box");
+    w.keys("ctrl-a");
     w.type_text("51001");
     assert_eq!(b.value(&mut w.cx), "51001", "typed into the box");
     w.keys("enter");
@@ -1143,8 +1205,9 @@ impl Win {
     /// Runs the test clock (timers: the bulk reset steps every 80 ms) and the demo engine's
     /// thread until `done` holds.
     fn tick_until(&mut self, what: &str, mut done: impl FnMut(&mut Win) -> bool) {
-        for _ in 0..300 {
-            self.cx.executor().advance_clock(Duration::from_millis(100));
+        for i in 0..2000 {
+            // Half a minute of the test clock is enough for any timer; after it only the engine's thread is waited for.
+            self.cx.executor().advance_clock(Duration::from_millis(if i < 300 { 100 } else { 1 }));
             self.cx.run_until_parked();
             if done(self) {
                 return;
@@ -1201,7 +1264,7 @@ impl Win {
 fn the_help_card_opens_and_closes_by_mouse_and_keys(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
     w.update_model(|m, cx| {
-        m.open_settings(true, Some(crate::model::SettingsSection::Connections), cx)
+        m.open_settings(true, Some(crate::model::SettingsSection::Network), cx)
     });
     let q = "set-num-PeersGlobal-help";
     assert!(!w.drawn("set-help-card"), "no card before a press");
@@ -1386,7 +1449,7 @@ fn a_switch_row_saves_dims_its_dependents_and_undo_takes_it_back(cx: &mut TestAp
 fn the_torrents_of_qbittorrent_come_over_from_settings(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Classic);
     w.update_model(|m, cx| {
-        m.open_settings(true, Some(crate::model::SettingsSection::Downloads), cx)
+        m.open_settings(true, Some(crate::model::SettingsSection::General), cx)
     });
     w.settle();
     assert!(w.drawn("set-qb-go-stopped"), "both ways are offered");
@@ -1465,7 +1528,7 @@ fn countdown_keeps_a_live_cancel_button_even_among_action_toasts(cx: &mut TestAp
         for _ in 0..6 {
             m.toast("Another action", ToastTone::Info, None, action.clone(), cx);
         }
-        assert_eq!(m.toasts.len(), 4);
+        assert_eq!(m.toasts.len(), crate::model_toasts::MOST);
         assert!(m.toasts.iter().any(|t| t.id == id && t.action.is_some()));
         m.on_event(BackendEvent::AfterDoneCancelled, cx);
         assert!(!m.toasts.iter().any(|t| t.id == id));
@@ -1631,8 +1694,8 @@ fn state_of(m: &AppModel, hash: &str) -> Option<crate::api::StateName> {
         .map(|t| t.state)
 }
 
-/// Audit 4: a torrent in error has its way out in the panel: the wide button and the plate's
-/// «Указать папку…» ask for the folder, «Проверить снова» checks the files again.
+/// Audit 4: a torrent in error has its way out in the panel: the wide button asks for the folder
+/// (once is enough: the plate has no second one), «Проверить снова» checks the files again.
 #[gpui_kit::test]
 fn a_torrent_in_error_offers_its_folder_and_a_new_check(cx: &mut TestAppContext) {
     use crate::api::StateName;
@@ -1653,10 +1716,7 @@ fn a_torrent_in_error_offers_its_folder_and_a_new_check(cx: &mut TestAppContext)
     );
     w.cx.simulate_path_prompt_response(|_| None);
     w.settle();
-    w.click_at("mend-folder");
-    assert!(w.cx.did_prompt_for_paths(), "so does the plate's button");
-    w.cx.simulate_path_prompt_response(|_| None);
-    w.settle();
+    assert!(!w.drawn("mend-folder"));
     w.click_at("mend-check");
     w.wait(|m| state_of(m, &hash) == Some(StateName::Checking));
 }
@@ -1731,11 +1791,11 @@ fn the_words_of_the_details_explain_themselves(cx: &mut TestAppContext) {
         m.open_details(Some(h), Some(crate::model::DetailsTab::Overview), cx)
     });
     assert!(!w.drawn("set-help-card"), "no card before a press");
-    w.click_at("pn-pieces-help");
+    w.click_at("pn-swarm-help");
     assert!(w.drawn("set-help-card"), "a click on «?» opens the card");
-    w.click_at("pn-pieces-help");
+    w.click_at("pn-swarm-help");
     assert!(!w.drawn("set-help-card"), "a second one closes it");
-    w.click_at("pn-pieces-help");
+    w.click_at("pn-swarm-help");
     w.keys("escape");
     assert!(!w.drawn("set-help-card"), "Esc closes the card");
     assert_eq!(
@@ -2205,13 +2265,16 @@ fn the_open_torrent_is_saved_when_the_clicks_rest(cx: &mut TestAppContext) {
     w.settle();
     assert_eq!(saved("last_tab").as_deref(), Some("intake"));
     assert_eq!(saved("last_torrent").as_ref(), intake.last());
-    // Other changes of the model write nothing.
+    // Other changes of the model write nothing (a search that hides the torrent lets go of it,
+    // which is a change of what is open).
     std::fs::remove_file(&file).unwrap();
-    w.update_model(|m, cx| m.set_search("x".into(), cx));
+    let name = w.read(|m| m.selected_torrent().unwrap().name.clone());
+    w.update_model(|m, cx| m.set_search(name, cx));
     w.cx.executor().advance_clock(Duration::from_secs(2));
     w.settle();
     assert!(!file.exists());
     // Quitting right after a click keeps it.
+    w.update_model(|m, cx| m.set_search(String::new(), cx));
     w.update_model(|m, cx| m.select(Some(intake[0].clone()), cx));
     assert!(!file.exists());
     w.cx.quit();
@@ -2344,7 +2407,7 @@ fn the_lock_keeps_the_torrents_waiting_to_be_added(cx: &mut TestAppContext) {
         .map(|c| crate::api::Source::Magnet(format!("magnet:?xt=urn:btih:{}", c.repeat(40))))
         .to_vec();
     let all = links.clone();
-    w.update_model(|m, cx| m.take_sources(Kind::Intake, all, cx));
+    w.update_model(|m, cx| m.receive_as(Kind::Intake, all, cx));
     lock(&mut w);
     assert!(w.read(|m| m.gate.is_none()));
     w.update_model(|m, cx| crate::views::session_ctl::set_locked(m, false, cx));
@@ -2376,8 +2439,8 @@ fn with_panels(w: &mut Win) {
     let model = w.model.clone();
     w.cx.update(|window, cx| {
         let main = window.window_handle();
-        crate::views::mini::init(cx, main, model.clone(), false);
-        crate::views::popout::init(cx, main, model, false);
+        crate::views::mini::init(cx, Some(main), model.clone(), false);
+        crate::views::popout::init(cx, model, false);
     });
 }
 
@@ -2402,28 +2465,60 @@ fn the_panels_windows_come_with_the_main_one(cx: &mut TestAppContext) {
     w.update_model(|m, cx| crate::views::session_ctl::set_locked(m, false, cx));
     assert!(up(&mut w));
     assert!(w.read(|m| m.win.panels_up));
-    // Locked with it open: it is out of sight, and nobody looks at it.
+    // Locked with it open: it is out of sight, and nobody looks at it. On Linux, where a window
+    // cannot be hidden, it is gone, and comes back after the lock.
     lock(&mut w);
-    assert!(up(&mut w) && w.read(|m| !m.win.panels_up));
+    assert_eq!(up(&mut w), !cfg!(target_os = "linux"));
+    assert!(w.read(|m| !m.win.panels_up));
+    w.update_model(|m, cx| crate::views::session_ctl::set_locked(m, false, cx));
+    assert!(up(&mut w) && w.read(|m| m.win.panels_up));
 }
 
 /// Ctrl+H folds Tablo's tiles, also for the next start; in Classic, which has none, it changes
 /// nothing unseen, and the palette does not offer what only Tablo has.
 #[gpui_kit::test]
 fn folding_the_tiles_is_tablos_and_is_kept(cx: &mut TestAppContext) {
-    let mut w = open(cx, Look::Tablo);
-    w.keys("ctrl-h");
-    assert!(w.read(|m| m.prefs.layout.tablo.compact && m.hero_compact()));
-    let mut w = open(cx, Look::Classic);
-    w.keys("ctrl-h");
-    assert!(w.read(|m| !m.prefs.layout.tablo.compact));
-    for (look, there) in [(Look::Tablo, true), (Look::Classic, false)] {
-        let mut w = open(cx, look);
-        w.keys("ctrl-p");
-        w.type_text("compact");
-        w.keys("enter");
-        assert_eq!(w.read(|m| !m.palette_open && m.hero_compact()), there, "{look:?}");
-    }
+    on_both(|| {
+        let mut w = open(cx, Look::Tablo);
+        w.keys("ctrl-h");
+        assert!(w.read(|m| m.prefs.layout.tablo.compact && m.hero_compact()));
+        let mut w = open(cx, Look::Classic);
+        w.keys("ctrl-h");
+        assert!(w.read(|m| !m.prefs.layout.tablo.compact));
+        // A low window folds them by itself; what is asked for by hand holds there, and a higher one
+        // shows them again.
+        let mut w = open(cx, Look::Tablo);
+        let high = |w: &mut Win, h: f32| {
+            w.cx.simulate_resize(gpui_kit::size(px(1200.), px(h)));
+            w.frames(2);
+            (w.read(|m| m.hero_compact()), w.drawn("hero-folded"))
+        };
+        // A Mac's window may be lower than Windows' before its rows run out.
+        let low = crate::theme::size::low_window() - 20.;
+        assert_eq!(high(&mut w, 820.), (false, false));
+        assert_eq!(high(&mut w, low), (true, true));
+        w.click_at("hero-expand");
+        assert_eq!(high(&mut w, low), (false, false), "unfolded by hand");
+        w.keys("ctrl-h");
+        assert_eq!(high(&mut w, low), (true, true));
+        assert_eq!(high(&mut w, 820.), (false, false));
+        assert!(w.read(|m| !m.prefs.layout.tablo.compact));
+        // Its queue has the same choice as the tile.
+        high(&mut w, low);
+        w.update_model(|m, cx| m.set_mode(Kind::Intake, cx));
+        w.click_at("hero-after");
+        assert!(w.drawn("hero-menu"));
+        w.keys("escape");
+        w.frames(2);
+        assert!(!w.drawn("hero-menu"));
+        for (look, there) in [(Look::Tablo, true), (Look::Classic, false)] {
+            let mut w = open(cx, look);
+            w.keys("ctrl-p");
+            w.type_text("collapse");
+            w.keys("enter");
+            assert_eq!(w.read(|m| !m.palette_open && m.hero_compact()), there, "{look:?}");
+        }
+    });
 }
 
 /// The palette's box was made when the window opened: it follows the language.
@@ -2434,58 +2529,30 @@ fn the_palettes_box_follows_the_language(cx: &mut TestAppContext) {
     w.keys("ctrl-p escape");
     w.update_model(|m, cx| m.set_lang(crate::i18n::Lang::Ru, cx));
     w.keys("ctrl-p");
-    w.find(&["Введите команду, настройку или торрент…"]);
+    w.find(&["Команда, настройка или раздача"]);
     w.update_model(|m, cx| m.set_lang(crate::i18n::Lang::En, cx));
-    w.find(&["Type a command, setting, or torrent…"]);
+    w.find(&["A command, a setting or a torrent"]);
 }
 
-/// Two torrents wait for the add dialog; several links pasted into it move to «Add links». The
-/// second torrent comes up when that closes, with its button or with Esc.
+/// The dialog closed takes its list of downloads with it; what waits for Air behind it comes up
+/// then, one after another.
 #[gpui_kit::test]
-fn a_torrent_waiting_behind_the_links_dialog_still_comes(cx: &mut TestAppContext) {
+fn a_torrent_for_air_waits_behind_the_downloads(cx: &mut TestAppContext) {
+    use crate::api::Source;
     for esc in [false, true] {
-        let mut w = open(cx, Look::Tablo);
+        let mut w = open_with(cx, Look::Tablo, Scenario::Normal, air_on(), StartOptions::default());
+        let file = |n: u8| Source::File(format!("D:\\{n}.torrent"));
         w.update_model(|m, cx| {
-            m.gate = None;
-            m.inbox = vec![(Kind::Intake, crate::api::Source::Magnet(MAGNET.to_owned()))];
-            m.open_links(Some(String::new()), cx);
+            m.receive_as(Kind::Intake, vec![file(1), file(2)], cx);
+            m.receive_as(Kind::Air, vec![file(3), file(4)], cx);
         });
-        assert!(w.read(|m| m.gate.is_none()));
         if esc {
-            w.update_model(|m, cx| m.escape(cx));
+            w.keys("escape");
         } else {
-            w.update_model(|m, cx| m.open_links(None, cx));
+            w.click_at("g-cancel");
         }
-        assert!(w.read(|m| m.links.is_none() && m.gate.is_some() && m.inbox.is_empty()));
+        let gate = |w: &mut Win| w.read(|m| m.gate.clone().map(|g| (g.kind, g.source.unwrap())));
+        assert_eq!(gate(&mut w), Some((Kind::Air, file(3))), "{esc}");
+        assert_eq!(w.read(|m| m.inbox.len()), 1);
     }
-}
-
-/// Several files at once: the note says «after the current window» only when there is one, and
-/// nothing at all when they are added without the dialog.
-#[gpui_kit::test]
-fn the_note_about_several_torrents_is_true(cx: &mut TestAppContext) {
-    let _lang = crate::i18n::TEST_LOCK.lock();
-    let links = || {
-        let second = MAGNET.replace("0123", "4567");
-        vec![
-            crate::api::Source::Magnet(MAGNET.to_owned()),
-            crate::api::Source::Magnet(second),
-        ]
-    };
-    let said = |w: &mut Win, part: &str| w.read(|m| m.toasts.iter().any(|t| t.text.contains(part)));
-    let mut w = open(cx, Look::Tablo);
-    w.update_model(|m, cx| m.set_lang(crate::i18n::Lang::En, cx));
-    w.update_model(|m, cx| m.take_sources(Kind::Intake, links(), cx));
-    assert!(said(&mut w, "Adding 2 one by one"));
-    assert!(!said(&mut w, "after the current window"));
-    w.update_model(|m, cx| m.take_sources(Kind::Intake, links(), cx));
-    assert!(said(&mut w, "after the current window"));
-    let mut w = open(cx, Look::Tablo);
-    w.update_model(|m, cx| {
-        let mut s = m.snap.as_deref().unwrap().clone();
-        s.settings.adding.show_dialog = false;
-        m.snap = Some(Arc::new(s));
-        m.take_sources(Kind::Intake, links(), cx);
-    });
-    assert!(!said(&mut w, "one by one"));
 }

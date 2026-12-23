@@ -52,6 +52,8 @@
 			<string>org.bittorrent.torrent</string>
 			<key>UTTypeDescription</key>
 			<string>BitTorrent file</string>
+			<key>UTTypeIconFile</key>
+			<string>TorrentFile</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
@@ -74,6 +76,8 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>BitTorrent file</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>TorrentFile</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>LSHandlerRank</key>

@@ -10,7 +10,7 @@ use bolttorrent_core::{
     AdapterRow, AddRequest, Batch, Category, ChartSpan, CreateRequest, Created, DailyArchive,
     DayTotals, DeletedFiles, EncryptionMode, EngineOptions, Event, FileDeletion, FilePriority,
     FileRow, History, Kind, PeerDetail, Preview, SessionStats, Snapshot, Source, SpeedMode,
-    TorrentInfo, TorrentMeta, TrackerListRow, UploadDays, WindowShare,
+    Received, TorrentInfo, TorrentMeta, TrackerListRow, UploadDays, WindowShare,
 };
 
 use crate::{AppSettings, LogLine, Services, automation, sys};
@@ -44,6 +44,24 @@ impl Services {
 
     pub fn upload_days(&self, hash: &str) -> UploadDays {
         self.state.engine.upload_days(hash)
+    }
+
+    pub fn last_uploads(&self) -> bolttorrent_core::LastUploads {
+        self.state.engine.last_uploads()
+    }
+
+    pub fn received(&self, hash: &str) -> Received {
+        self.state.engine.received(hash)
+    }
+
+    /// What the torrents gave by the calendar month, oldest first.
+    pub fn months(&self) -> Vec<bolttorrent_core::MonthGiven> {
+        self.state.engine.months()
+    }
+
+    /// What each torrent gave in the last `days` days, today among them (30 at most).
+    pub fn given(&self, days: u64) -> bolttorrent_core::GivenDays {
+        self.state.engine.given(days)
     }
 
     pub fn minutes(&self, hash: &str) -> Vec<u64> {
@@ -95,12 +113,35 @@ impl Services {
             .await
     }
 
+    /// `preview` for the window: a link may give a file that is no torrent (issue #46).
+    pub async fn preview_any(
+        &self,
+        source: Source,
+        air_folder: Option<PathBuf>,
+        kind: Kind,
+    ) -> Result<Preview> {
+        self.state.engine.preview_any(kind, source, air_folder).await
+    }
+
+    /// `add` for the window: what the link gives is downloaded, a torrent or a file.
+    pub async fn add_any(&self, req: AddRequest) -> Result<String> {
+        self.told_rss(&req.source.clone(), self.state.engine.add_any(req)).await
+    }
+
     pub async fn add(&self, req: AddRequest) -> Result<String> {
-        let link = match &req.source {
+        self.told_rss(&req.source.clone(), self.state.engine.add_request(req)).await
+    }
+
+    async fn told_rss(
+        &self,
+        source: &Source,
+        add: impl Future<Output = Result<String>>,
+    ) -> Result<String> {
+        let link = match source {
             Source::Magnet(l) | Source::Url(l) => Some(l.clone()),
             _ => None,
         };
-        let added = self.state.engine.add_request(req).await;
+        let added = add.await;
         // As a rule does it: an article whose torrent was in the list already is done too.
         let done = match &added {
             Ok(_) => true,
@@ -170,8 +211,36 @@ impl Services {
         self.state.engine.mark_complete(hashes, true).await
     }
 
+    /// Issue #42: checks these files of a torrent and no others. Ready when they are read, or the
+    /// check was stopped.
+    pub async fn check_files(
+        &self,
+        hash: &str,
+        files: Vec<usize>,
+    ) -> Result<bolttorrent_core::FilesChecked> {
+        self.state.engine.check_files(hash, files).await
+    }
+
+    pub fn stop_file_check(&self, hash: &str) {
+        self.state.engine.stop_file_check(hash);
+    }
+
+    /// Cuts off the bytes after the end of these files, once the user confirmed it.
+    pub async fn cut_extra(
+        &self,
+        hash: &str,
+        files: Vec<usize>,
+    ) -> Result<bolttorrent_core::CutFiles> {
+        self.state.engine.cut_extra(hash, files).await
+    }
+
     pub async fn remove_many(&self, hashes: Vec<String>, delete_files: bool) -> Result<Batch> {
         self.state.engine.remove_many(hashes, delete_files, true).await
+    }
+
+    /// Torrents this window removed a moment ago, back in the list as they were.
+    pub async fn bring_back(&self, hashes: Vec<String>) -> Result<Batch> {
+        self.state.engine.bring_back(hashes).await
     }
 
     pub async fn set_torrents_meta(&self, edits: Vec<TorrentMeta>) -> Result<Batch> {
@@ -272,6 +341,10 @@ impl Services {
 
     pub async fn set_air_adapter(&self, name: Option<String>) -> Result<()> {
         self.state.engine.set_air_adapter(name).await
+    }
+
+    pub async fn allow_air_vpn(&self, vpn: bolttorrent_core::KnownVpn) -> Result<()> {
+        self.state.engine.allow_air_vpn(vpn).await
     }
 
     pub async fn set_intake_adapter(&self, name: Option<String>) -> Result<()> {
@@ -430,6 +503,11 @@ impl Services {
         self.state.engine.download_rest(hash).await
     }
 
+    /// "Download again": the files of a complete download that are not found any more.
+    pub async fn download_again(&self, hash: &str) -> Result<()> {
+        self.state.engine.download_again(hash).await
+    }
+
     pub async fn set_seed_limits(
         &self,
         hash: &str,
@@ -461,6 +539,11 @@ impl Services {
 
     pub fn torrent_info(&self, hash: &str) -> Result<TorrentInfo> {
         self.state.engine.torrent_info(hash)
+    }
+
+    /// The same without a tracker, for another person.
+    pub fn bare_link(&self, hash: &str) -> Result<String> {
+        self.state.engine.bare_link(hash)
     }
 
     pub fn magnet_link(&self, hash: &str) -> Result<String> {
@@ -568,6 +651,15 @@ impl Services {
         result
     }
 
+    /// Whether the program of a command line is where it says (`notify::program_there`).
+    pub async fn program_there(&self, command: String) -> bool {
+        self.state
+            .rt
+            .spawn_blocking(move || crate::notify::program_there(&command))
+            .await
+            .unwrap_or(true)
+    }
+
     pub async fn free_space(&self, path: PathBuf) -> Option<u64> {
         self.state
             .rt
@@ -575,6 +667,22 @@ impl Services {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Which of these downloads share a file with another torrent (`Engine::files_in_use`).
+    pub async fn files_in_use(&self, hashes: Vec<String>) -> Result<Vec<bolttorrent_core::InUse>> {
+        self.state.engine.files_in_use(hashes).await
+    }
+
+    /// The drive `path` is on; None when it does not answer.
+    pub async fn disk_room(&self, path: PathBuf) -> Option<bolttorrent_core::disk::DiskRoom> {
+        let rt = &self.state.rt;
+        rt.spawn_blocking(move || sys::disk_room(&path)).await.ok().flatten()
+    }
+
+    pub async fn open_bin(&self) -> Result<()> {
+        self.state.rt.spawn_blocking(sys::open_bin).await??;
+        Ok(())
     }
 
     pub async fn reveal(&self, path: PathBuf) -> Result<()> {
@@ -625,6 +733,10 @@ impl Services {
 
     /// Writes a playlist to the temporary files and opens it in the default player.
     pub async fn open_in_player(&self, hash: &str, file_index: Option<usize>) -> Result<()> {
+        // A file from a link (issue #46) is whole when this is offered: it is opened as it is.
+        if let Some(file) = self.state.engine.direct_file(hash) {
+            return Ok(sys::shell_open(&file)?);
+        }
         let streams = self
             .state
             .streams
@@ -647,6 +759,9 @@ impl Services {
                 anyhow!(
                     "macOS could not find an app for .m3u8 files ({e}). Install a player such as VLC or IINA"
                 )
+            } else if cfg!(target_os = "linux") {
+                tracing::info!("No player for {}: {e}", file.display());
+                anyhow!("No program is set to open .m3u8 files. Install a player such as VLC or mpv")
             } else {
                 anyhow!(
                     "Windows could not find an app for .m3u8 files ({e}). Install a player such as VLC"

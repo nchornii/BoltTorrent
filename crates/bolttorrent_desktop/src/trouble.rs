@@ -8,7 +8,7 @@ use gpui_kit::{AsyncApp, Context, WeakEntity};
 
 use crate::{
     api::{Kind, Link, IntakeLink, Snapshot, Torrent},
-    i18n::{L, Lang, count, lang},
+    i18n::{L, Lf, count},
     model::{AppModel, ToastTone},
 };
 
@@ -140,10 +140,7 @@ pub fn restore_port(m: &mut AppModel, kind: Kind, cx: &mut Context<AppModel>) {
     let (Some(air), Some(intake), Some(back)) = (air, intake, back) else {
         return;
     };
-    let what = match lang() {
-        Lang::En => format!("Couldn't go back to port {back}"),
-        Lang::Ru => format!("Не удалось вернуть порт {back}"),
-    };
+    let what = Lf!("Couldn't go back to port {back}", "Не удалось вернуть порт {back}");
     let call = m.backend().set_ports(Some(air), Some(intake));
     m.act(what, call, cx).detach();
 }
@@ -198,11 +195,8 @@ pub fn remove_tracker(
                     ["torrent", "torrents"],
                     ["раздачи", "раздач", "раздач"],
                 );
-                let text = match lang() {
-                    Lang::En => format!("{host} removed from {n}"),
-                    Lang::Ru => format!("{host} убран у {n}"),
-                };
-                m.toast(text, ToastTone::Ok, None, None, cx);
+                let text = Lf!("{host} removed from {n}", "{host} убран у {n}");
+                m.say(text, ToastTone::Ok, cx);
             }
             if !errors.is_empty() {
                 let what = L("Couldn't remove the tracker", "Не удалось убрать трекер");
@@ -235,6 +229,7 @@ mod tests {
             contacted: true,
             updating: false,
             warning: None,
+            sent_peers: None,
         }
     }
 

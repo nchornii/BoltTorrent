@@ -1,0 +1,7 @@
+// fold
+// A line of the page, written by rows.py: change it there.
+rowFilm({ title: "A graph with two halves: download and upload lie over each other, then upload turns down under the middle line", dur: 24, from: 0, calm: 2, draw(g, t) { const R = o => prow(g, t, o);
+  const GO = 9, BACK = 20.5, N = PHONE ? 18 : 38, st = RB / N, y = PHONE ? RC + 8.6 : RC, H = PHONE ? 8 : 15, w1 = i => .5 + .32 * Math.sin(i * .52 + 1) + .18 * Math.sin(i * 1.7), w2 = i => .42 + .3 * Math.sin(i * .37 + 3.4) + .16 * Math.sin(i * 1.3 + 1), K = i => spring(t - GO - i * .012, 1.5, .78) - spring(t - BACK - i * .012, 1.7, .95);
+  R({ n: "A graph with two halves", nS: "Two halves of a graph", sub: "Download goes up, upload goes down", subS: "Download up, upload down", sign: [[0, "chart-line", C.t2], [GO, "chart-line", C.acc], [BACK, "chart-line", C.t2]], right: [["one scale"], [GO + .2, "its own scale"], [BACK, "one scale"]], rc: s => s[0] === "i" ? C.text : C.t2 });
+  for (let i = 0; i < N; i++) { const k = K(i), x = RBX + i * st, b = lerp(y + H * .62, y - .8, k), a = Math.max(1, H * w1(i) * lerp(1.12, .98, k)), c = Math.max(1, H * w2(i) * lerp(.62, 1, k)), W = st - (PHONE ? .7 : 1.1); g.fillStyle = C.fill; g.fillRect(x, b - a, W, a); g.fillStyle = NIGHT ? C.acc : mix(C.t2, C.track, .35); const q = lerp(-1, 1, Math.max(0, Math.min(1, k))), top = lerp(y + H * .62, y + .8, k); q < 0 ? g.fillRect(x, top - c * -q, W, c * -q) : g.fillRect(x, top, W, c * q); }
+} });

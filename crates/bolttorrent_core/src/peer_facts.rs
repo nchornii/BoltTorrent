@@ -2,7 +2,7 @@
 //! the flags of a connection, a peer's contribution, a torrent's availability (distributed
 //! copies) and the all-time totals.
 
-use crate::rq::{PEER_SOURCE_DHT, PEER_SOURCE_LSD, PEER_SOURCE_PEX};
+use librqbit::{PEER_SOURCE_DHT, PEER_SOURCE_LSD, PEER_SOURCE_PEX};
 
 /// The state of one connection, as the flags read it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

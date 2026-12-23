@@ -232,6 +232,7 @@ fn request(sys: &System, cli: &cli::Cli, action: Action) -> Request {
     if cli.update {
         req.close_wait = plan::CLOSE_WAIT_UPDATE;
         req.leave_wait = plan::LEAVE_WAIT_UPDATE;
+        req.unpack_first = true;
     }
     if cli.quiet {
         req.turn_wait = plan::TURN_WAIT_QUIET;
@@ -265,8 +266,17 @@ fn quiet(
     let req = request(sys, cli, action);
     let mut last_pct = u64::MAX;
     let perform = if cli.update { perform_update } else { perform };
+    // The app that started an update quits once this file is there: everything is unpacked.
+    let staged = finish.result.as_ref().filter(|_| cli.update).map(|r| r.with_extension("staged"));
     let result = perform(sys, payload.as_ref(), &req, &mut |e| match e {
-        Event::Step { step, .. } => println!("{}", step.label()),
+        Event::Step { step, .. } => {
+            println!("{}", step.label());
+            if step == plan::Step::CloseApp
+                && let Some(f) = &staged
+            {
+                let _ = std::fs::write(f, "");
+            }
+        }
         Event::Bytes { done, total } if total > 0 => {
             let pct = done * 100 / total;
             if pct / 10 != last_pct / 10 {

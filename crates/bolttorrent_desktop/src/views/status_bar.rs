@@ -1,29 +1,30 @@
-//! The status bar (components/StatusBar.tsx): the session at a glance, like rqbit's footer:
-//! speeds, peers, session totals, the speed limits, the room left on the downloads' disk and the
-//! Log button, 30 px high. What only an engineer reads (TCP attempts, DHT nodes, the uptime)
-//! stands in the tooltips (round 25). The session numbers come from `session_stats()` every 2 s;
-//! the view asks for them itself, as the React footer does.
+//! The status bar, 28 px high: what stands nowhere else in the window. The peers, what this run of
+//! BoltTorrent moved, the room left on the downloads' disk (a click frees some, `dialogs::space`;
+//! amber when the queue needs more than there is) and the journal's button. The speeds are here only
+//! while no tile tells them; the limits are the title bar's. What only an engineer reads (TCP
+//! attempts, DHT nodes, the uptime) stands in the tooltips (round 25). The session numbers come from
+//! `session_stats()` every 2 s; the view asks for them itself.
 
 use crate::theme::KeyStop as _;
 use std::time::Duration;
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    App, AsyncApp, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    AsyncApp, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
-    api::{ConnStat, Link, SessionStats, SpeedMode},
-    app::CloseTop,
+    api::{ConnStat, Link, SessionStats},
     format::{bytes, duration, speed},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::AppModel,
     theme::{self, glyph, size},
     views::{
         classic::drive_of,
-        speed_menu::{SpeedMenu, kib},
+        dialogs::space,
+        fixes::disk_of,
+        hero,
         tablo::{anim::pressed, text_width},
     },
 };
@@ -40,9 +41,7 @@ const BUTTON: f32 = 12.;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Keep {
     peers: bool,
-    connecting: bool,
     session: bool,
-    limits: bool,
     free: bool,
 }
 
@@ -53,59 +52,29 @@ struct Widths {
     speeds: f32,
     log: f32,
     peers: f32,
-    connecting: f32,
     session: f32,
-    limits: f32,
     free: f32,
 }
 
-/// The bar's width with the parts of `k`, laid out as `render` lays them out.
+/// The bar's width with the parts of `k`, laid out as `render` lays them out: the parts there are,
+/// the empty stretch before the free space, a gap between each two.
 fn total(w: &Widths, k: &Keep) -> f32 {
-    let on = |keep: bool, width: f32| keep && width > 0.;
-    // Down and up (`speeds`), the rule after them, the empty stretch and the Log button: five
-    // parts, four gaps.
-    let mut parts = vec![w.speeds, 4., 0., w.log];
-    let mut gaps = 4.;
-    if on(k.peers, w.peers) {
-        parts.push(
-            w.peers
-                + if on(k.connecting, w.connecting) {
-                    w.connecting
-                } else {
-                    0.
-                },
-        );
-        gaps += 1.;
-    }
-    if on(k.session, w.session) {
-        parts.extend([4., w.session]);
-        gaps += 2.;
-    }
-    for (shown, width) in [(k.limits, w.limits), (k.free, w.free)] {
-        if on(shown, width) {
-            parts.push(width);
-            gaps += 1.;
-        }
-    }
-    PAD + parts.iter().sum::<f32>() + GAP * gaps
+    let parts = [
+        w.speeds,
+        if k.peers { w.peers } else { 0. },
+        if k.session { w.session } else { 0. },
+        if k.free { w.free } else { 0. },
+        w.log,
+    ];
+    let there = parts.iter().filter(|w| **w > 0.).count() as f32;
+    PAD + parts.iter().sum::<f32>() + GAP * there
 }
 
 /// What fits in `room`: the parts go in this order, the least needed first.
 fn keep(w: &Widths, room: f32) -> Keep {
-    let mut k = Keep {
-        peers: true,
-        connecting: true,
-        session: true,
-        limits: true,
-        free: true,
-    };
-    let steps: [fn(&mut Keep); 5] = [
-        |k| k.connecting = false,
-        |k| k.session = false,
-        |k| k.free = false,
-        |k| k.limits = false,
-        |k| k.peers = false,
-    ];
+    let mut k = Keep { peers: true, session: true, free: true };
+    let steps: [fn(&mut Keep); 3] =
+        [|k| k.session = false, |k| k.peers = false, |k| k.free = false];
     for drop in steps {
         if total(w, &k) <= room {
             break;
@@ -126,15 +95,22 @@ fn steady(s: &str) -> String {
 pub struct StatusBarView {
     model: Entity<AppModel>,
     stats: Option<SessionStats>,
-    /// The disk of the downloads' folder and the room left on it, asked every 30 s.
+    /// The downloads' folder and the room left on its disk, asked every 30 s and when «Освободить
+    /// место» closes.
     free: Option<(String, u64)>,
-    /// The speed menu over the limits.
-    speed: SpeedMenu,
+    freeing: bool,
 }
 
 impl StatusBarView {
     pub fn new(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&model, |this: &mut Self, model, cx| {
+            let open = model.read(cx).space_open;
+            if std::mem::replace(&mut this.freeing, open) && !open {
+                this.ask_free(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         let backend = model.read(cx).backend();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
@@ -154,43 +130,44 @@ impl StatusBarView {
             }
         })
         .detach();
-        let (backend, m) = (model.read(cx).backend(), model.clone());
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
-                let dir = cx.update(|cx| {
-                    m.read(cx).app.as_ref().map(|a| a.download_dir.clone())
-                });
-                let mut wait = Duration::from_secs(2);
-                if let Some(dir) = dir {
-                    wait = Duration::from_secs(30);
-                    if let Ok(Some(free)) = backend.free_space(&dir).await {
-                        let now = Some((drive_of(&dir), free));
-                        let alive = this.update(cx, |v, cx| {
-                            if v.free != now {
-                                v.free = now;
-                                cx.notify();
-                            }
-                        });
-                        if alive.is_err() {
-                            break;
-                        }
-                    }
-                }
-                if this.upgrade().is_none() {
+                let Ok(known) = this.update(cx, |v, cx| v.ask_free(cx)) else {
                     break;
-                }
+                };
+                // The folder is not known yet: again soon.
+                let wait = Duration::from_secs(if known { 30 } else { 2 });
                 cx.background_executor().timer(wait).await;
             }
         })
         .detach();
-        Self { model, stats: None, free: None, speed: SpeedMenu::default() }
+        Self { model, stats: None, free: None, freeing: false }
+    }
+
+    /// Asks for the room on the disk new downloads go to; false while their folder is not known.
+    fn ask_free(&self, cx: &mut Context<Self>) -> bool {
+        let m = self.model.read(cx);
+        let Some(dir) = m.app.as_ref().map(|a| a.download_dir.clone()) else {
+            return false;
+        };
+        let call = m.backend().free_space(&dir);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Some(free)) = call.await {
+                let now = Some((dir, free));
+                let _ = this.update(cx, |v, cx| {
+                    if v.free != now {
+                        v.free = now;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        true
     }
 }
 
-fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView {
-    let text: SharedString = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-}
+use crate::views::tip::tip;
 
 /// One part of the bar with its tooltip.
 fn part(id: &'static str, hint: String) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -203,20 +180,16 @@ fn part(id: &'static str, hint: String) -> gpui_kit::Stateful<gpui_kit::Div> {
         .tooltip(tip(hint))
 }
 
-/// Tablo has no rules between the parts, only air.
-fn sep(_: &theme::Palette) -> gpui_kit::Div {
-    div().w(px(4.)).flex_shrink_0()
-}
-
-
 fn conn(c: &ConnStat) -> String {
     if c.attempts == 0 {
         return "—".to_owned();
     }
-    match lang() {
-        Lang::En => format!("{} of {}", c.successes, c.attempts),
-        Lang::Ru => format!("{} из {}", c.successes, c.attempts),
-    }
+    Lf!(
+        "{successes} of {attempts}",
+        "{successes} из {attempts}",
+        successes = c.successes,
+        attempts = c.attempts,
+    )
 }
 
 impl Render for StatusBarView {
@@ -230,18 +203,10 @@ impl Render for StatusBarView {
             snap.is_some_and(|s| matches!(s.link, Link::Up { .. }) || s.intake_link.is_up());
         // With a change that is still on its way: the limits answer their menu at once.
         let settings = m.engine_now();
-        let ru = lang() == Lang::Ru;
 
         // The texts of the parts first, then which of them fit (`keep`).
         let st = self.stats.as_ref();
-        let peers = st.map(|st| format!("{} {}", L("peers", "пиры"), st.peers_live));
-        let connecting = st.filter(|st| st.peers_connecting > 0).map(|st| {
-            if ru {
-                format!(" · подключаются {}", st.peers_connecting)
-            } else {
-                format!(" · connecting {}", st.peers_connecting)
-            }
-        });
+        let peers = st.map(|st| Lf!("peers {n}", "пиры {n}", n = st.peers_live));
         let tcp = st.map(|st| {
             let mut tcp = format!("TCP {}", conn(&st.tcp));
             if settings.as_ref().is_some_and(|s| s.utp) {
@@ -249,8 +214,8 @@ impl Render for StatusBarView {
             }
             tcp
         });
-        let dht = st.map(|st| match (&st.dht, ru) {
-            (Some(d), _) => format!(
+        let dht = st.map(|st| match &st.dht {
+            Some(d) => format!(
                 "DHT {} {}",
                 d.nodes,
                 crate::i18n::plural(
@@ -259,48 +224,33 @@ impl Render for StatusBarView {
                     ["узел", "узла", "узлов"],
                 )
             ),
-            (None, _) => L("DHT off", "DHT выкл").to_owned(),
+            None => L("DHT off", "DHT выкл").to_owned(),
         });
         let session = st.map(|st| {
-            format!(
-                "{} ↓ {} ↑ {}",
-                L("session", "за сессию"),
-                bytes(st.downloaded_bytes),
-                bytes(st.uploaded_bytes)
+            Lf!(
+                "session ↓ {down} ↑ {up}",
+                "за сессию ↓ {down} ↑ {up}",
+                down = bytes(st.downloaded_bytes),
+                up = bytes(st.uploaded_bytes),
             )
         });
         let uptime = st
             .filter(|_| up_link)
-            .map(|st| format!("{} {}", L("Running for", "Работает"), duration(st.uptime_secs)));
-        let limits = settings
-            .as_ref()
-            .filter(|s| {
-                let (up, down) = s.limits_now();
-                up.is_some() || down.is_some()
-            })
-            .map(|s| {
-                let (up, down) = s.limits_now();
-                let show = |k: Option<u32>| k.map_or_else(|| L("none", "нет").to_owned(), kib);
-                let (mut up, down) = (show(up), show(down));
-                if s.speed_mode == SpeedMode::Quiet {
-                    up = if ru {
-                        format!("тихо, {up}")
-                    } else {
-                        format!("quiet, {up}")
-                    };
-                }
-                format!("{}: ↓ {down} · ↑ {up}", L("limits", "пределы"))
-            });
-
-        let free = self.free.as_ref().map(|(disk, n)| {
-            let n = bytes(*n);
-            match (disk.is_empty(), ru) {
-                (true, true) => format!("свободно {n}"),
-                (true, false) => format!("{n} free"),
-                (false, true) => format!("свободно на {disk} {n}"),
-                (false, false) => format!("{n} free on {disk}"),
+            .map(|st| Lf!("Running for {time}", "Работает {time}", time = duration(st.uptime_secs)));
+        // More is still to come than there is room for: said while something can be done about it.
+        let short = self.free.as_ref().map_or(0, |(dir, n)| space::lacking(m, &disk_of(dir), *n));
+        let free = self.free.as_ref().map(|(dir, n)| {
+            let disk = drive_of(dir);
+            let n = bytes(if short > 0 { short } else { *n });
+            match (short > 0, disk.is_empty()) {
+                (false, true) => Lf!("{n} free", "свободно {n}"),
+                (false, false) => Lf!("{n} free on {disk}", "свободно на {disk} {n}"),
+                (true, true) => Lf!("{n} short", "не хватит места: {n}"),
+                (true, false) => Lf!("{n} short on {disk}", "на {disk} не хватит {n}"),
             }
         });
+        let room = crate::chrome::room(window).width.as_f32();
+        let told = hero::speeds_in_sight(m, m.list_width(room));
 
         let keep = {
             let tw = |s: Option<&str>| {
@@ -311,18 +261,16 @@ impl Render for StatusBarView {
             // A speed is measured at its widest, so the bar does not change as it ticks.
             let widest = tw(Some(&speed(999 * 1024 * 1024)));
             let w = Widths {
-                speeds: 2. * (ICON + widest),
+                speeds: if told { 0. } else { 2. * (ICON + widest) + GAP },
                 log: 16. + 11. + 6. + tw(Some(L("Log", "Журнал"))),
                 peers: peers.as_deref().map_or(0., |s| ICON + tw(Some(s))),
-                connecting: tw(connecting.as_deref()),
                 session: session.as_deref().map_or(0., |s| BUTTON + tw(Some(s))),
-                free: free.as_deref().map_or(0., |s| BUTTON + tw(Some(s))),
-                limits: limits
+                free: free
                     .as_deref()
-                    .map_or(0., |s| BUTTON + ICON + tw(Some(s))),
+                    .map_or(0., |s| BUTTON + if short > 0 { ICON } else { 0. } + tw(Some(s))),
             };
             // A few pixels of slack for the rounding of the layout.
-            keep(&w, window.viewport_size().width.as_f32() - 4.)
+            keep(&w, room - 4.)
         };
 
         // Cached by the window, laid out on its own: the whole width of the box it was given.
@@ -342,51 +290,40 @@ impl Render for StatusBarView {
             .text_color(p.text_3)
             .whitespace_nowrap()
             .overflow_hidden()
-            .child(
-                part("sb-down", L("Download now", "Приём сейчас").to_owned())
-                    .when(down > 0, |this| this.text_color(p.text_2))
-                    .child(theme::icon_inherit(glyph::DOWN, 12.))
-                    .child(speed(down)),
-            )
-            .child(
-                part("sb-up", L("Upload now", "Отдача сейчас").to_owned())
-                    .when(up > 0, |this| this.text_color(p.text_2))
-                    .child(theme::icon_inherit(glyph::UP, 12.))
-                    .child(speed(up)),
-            )
-            .child(sep(&p));
+            .when(!told, |bar| {
+                bar.child(
+                    part("sb-down", L("Download now", "Приём сейчас").to_owned())
+                        .debug_selector(|| "sb-down".into())
+                        .when(down > 0, |this| this.text_color(p.text_2))
+                        .child(theme::icon_inherit(glyph::DOWN, 12.))
+                        .child(speed(down)),
+                )
+                .child(
+                    part("sb-up", L("Upload now", "Отдача сейчас").to_owned())
+                        .when(up > 0, |this| this.text_color(p.text_2))
+                        .child(theme::icon_inherit(glyph::UP, 12.))
+                        .child(speed(up)),
+                )
+            });
 
         if let Some(st) = st {
             // The bar keeps qBittorrent's short words; its tooltips say them plainly.
-            let peers_tip = if ru {
-                format!(
-                    "Пиры — другие компьютеры с теми же раздачами.\nПодключены {}, подключаются {} (ещё не ответили), ждут очереди {}, отвалились {}, известны {}",
-                    st.peers_live,
-                    st.peers_connecting,
-                    st.peers_queued,
-                    st.peers_dead,
-                    st.peers_seen
-                )
-            } else {
-                format!(
-                    "Peers are other computers with the same torrents.\nConnected {}, connecting {} (no answer yet), waiting their turn {}, dropped {}, known {}",
-                    st.peers_live,
-                    st.peers_connecting,
-                    st.peers_queued,
-                    st.peers_dead,
-                    st.peers_seen
-                )
-            };
+            let peers_tip = Lf!(
+                "Peers are other computers with the same torrents.\nConnected {peers_live}, connecting {peers_connecting} (no answer yet), waiting their turn {peers_queued}, dropped {peers_dead}, known {peers_seen}",
+                "Пиры — другие компьютеры с теми же раздачами.\nПодключены {peers_live}, подключаются {peers_connecting} (ещё не ответили), ждут очереди {peers_queued}, отвалились {peers_dead}, известны {peers_seen}",
+                peers_live = st.peers_live,
+                peers_connecting = st.peers_connecting,
+                peers_queued = st.peers_queued,
+                peers_dead = st.peers_dead,
+                peers_seen = st.peers_seen,
+            );
             // How they are reached and found: numbers to look at when something is wrong.
             let peers_tip = [Some(peers_tip), tcp, dht]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let Some(mut peers) = peers.filter(|_| keep.peers) {
-                if let Some(c) = connecting.filter(|_| keep.connecting) {
-                    peers.push_str(&c);
-                }
+            if let Some(peers) = peers.filter(|_| keep.peers) {
                 bar = bar.child(
                     part("sb-peers", peers_tip)
                         .child(theme::icon_inherit(glyph::PEOPLE, 12.))
@@ -397,7 +334,7 @@ impl Render for StatusBarView {
             let hover_fg = p.text;
             let press = pressed(hover_bg, hover_fg);
             if let Some(session) = session.filter(|_| keep.session) {
-                bar = bar.child(sep(&p)).child(
+                bar = bar.child(
                     part(
                         "sb-session",
                         {
@@ -429,68 +366,14 @@ impl Render for StatusBarView {
 
         bar = bar.child(div().flex_1());
 
-        if let Some(limits) = limits.filter(|_| keep.limits) {
-            let amber_hover = p.amber.opacity(0.14);
-            let amber_press = pressed(amber_hover, p.amber);
-            let open = self.speed.is_open();
-            bar = bar.child(
-                div()
-                    .id("sb-limits")
-                    .debug_selector(|| "sb-limits".into())
-                    .relative()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .px(px(6.))
-                    .h(px(22.))
-                    .rounded(theme::r(4.))
-                    .text_color(p.amber)
-                    .cursor_pointer()
-                    .key_stop()
-                    .when(open, |s| s.bg(amber_press))
-                    .when(!open, |s| {
-                        s.hover(move |s| s.bg(amber_hover)).tooltip(tip(L(
-                            "Speed limits: click to change them",
-                            "Пределы скорости: щёлкните, чтобы сменить",
-                        )))
-                    })
-                    .active(move |s| s.bg(amber_press))
-                    // On the press, so that a second one puts the menu away.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            let model = this.model.clone();
-                            SpeedMenu::press(this, |v| &mut v.speed, &model, true, window, cx);
-                        }),
-                    )
-                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                        if matches!(e, ClickEvent::Keyboard(_)) {
-                            let model = this.model.clone();
-                            SpeedMenu::press(this, |v| &mut v.speed, &model, true, window, cx);
-                        }
-                    }))
-                    .child(self.speed.probe())
-                    .child(theme::svg_icon("gauge", 12., p.amber))
-                    .child(limits),
-            );
-        }
-        let menu = self.speed.draw("sb-speed-menu", true, window, cx);
-
         let (hover_bg, hover_fg) = (p.raise_2, p.text);
         let press = pressed(hover_bg, hover_fg);
         if let Some(free) = free.filter(|_| keep.free) {
             bar = bar.child(
-                part(
-                    "sb-free",
-                    L(
-                        "Room on the disk new downloads go to. Click to open the folder",
-                        "Место на диске, куда идут новые загрузки. Щёлкните, чтобы открыть папку",
-                    )
-                    .to_owned(),
-                )
+                part("sb-free", space::room_hint(short > 0).to_owned())
+                .when(short > 0, |d| {
+                    d.text_color(p.amber).child(theme::svg_icon_inherit_as("triangle-alert", 12., true))
+                })
                 .px(px(6.))
                 .h(px(22.))
                 .rounded(theme::r(4.))
@@ -498,19 +381,9 @@ impl Render for StatusBarView {
                 .key_stop()
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                 .active(move |s| s.bg(press).text_color(hover_fg))
+                .debug_selector(|| "sb-free".into())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.model.update(cx, |m, cx| {
-                        let Some(dir) = m.app.as_ref().map(|a| a.download_dir.clone()) else {
-                            return;
-                        };
-                        let call = m.backend().reveal(&dir);
-                        m.act(
-                            L("Couldn't open the folder", "Не удалось открыть папку"),
-                            call,
-                            cx,
-                        )
-                        .detach();
-                    });
+                    this.model.update(cx, |m, cx| m.open_space(None, cx));
                 }))
                 .child(free),
             );
@@ -541,18 +414,7 @@ impl Render for StatusBarView {
                     this.model.update(cx, |m, cx| m.open_events(cx));
                 })),
         );
-        // The bar cuts what runs past its edge; the menu stands over the window.
-        div()
-            .id("status-bar")
-            .w_full()
-            .flex_shrink_0()
-            .on_action(cx.listener(|this, _: &CloseTop, _, cx| {
-                if !this.speed.close(cx) {
-                    cx.propagate();
-                }
-            }))
-            .child(bar)
-            .children(menu)
+        div().id("status-bar").w_full().flex_shrink_0().child(bar)
     }
 }
 
@@ -561,36 +423,29 @@ mod tests {
     use super::*;
 
     fn widths() -> Widths {
-        Widths {
-            speeds: 150.,
-            log: 70.,
-            peers: 60.,
-            connecting: 90.,
-            session: 160.,
-            limits: 0.,
-            free: 120.,
-        }
+        Widths { speeds: 150., log: 70., peers: 60., session: 160., free: 120. }
     }
 
     #[test]
     fn the_parts_step_aside_in_their_order() {
         let w = widths();
         let all = keep(&w, 2000.);
-        assert!(all.session && all.free && all.connecting && all.peers);
-        // Everything: the padding, the speeds, two rules, the Log button, the peers, the totals
-        // and the free space, with eight gaps between the nine parts.
+        assert!(all.session && all.free && all.peers);
+        // Everything: the padding, the five parts and the empty stretch with a gap between each.
         let full = total(&w, &all);
-        let parts = 150. + 4. + 70. + 150. + 4. + 160. + 120.;
-        assert_eq!(full, PAD + parts + 8. * GAP);
+        assert_eq!(full, PAD + 150. + 60. + 160. + 120. + 70. + 5. * GAP);
         assert_eq!(keep(&w, full), all);
         let k = keep(&w, full - 1.);
-        assert!(!k.connecting && k.session && k.free);
-        let k = keep(&w, full - 100.);
-        assert!(!k.connecting && !k.session && k.free);
+        assert!(!k.session && k.peers && k.free);
+        // The free space has something to press: it goes last.
+        let k = keep(&w, full - 180.);
+        assert!(!k.session && !k.peers && k.free);
         // At the least the speeds and the Log button stay.
         let k = keep(&w, 100.);
-        assert!(!k.peers && !k.free && !k.session);
-        assert_eq!(total(&w, &k), PAD + 150. + 4. + 70. + 4. * GAP);
+        assert_eq!(k, Keep::default());
+        assert_eq!(total(&w, &k), PAD + 150. + 70. + 2. * GAP);
+        // Told by the tiles they take no room.
+        assert_eq!(total(&Widths { speeds: 0., ..w }, &k), PAD + 70. + GAP);
     }
 
     #[test]

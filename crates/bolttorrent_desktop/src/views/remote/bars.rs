@@ -10,12 +10,12 @@ use gpui_kit::{
 };
 
 use crate::{
-    chrome,
+    chrome::{self, Corners as _},
     format::{bytes, speed},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     motion,
     prefs::Look,
-    theme::{self, KeyStop as _, Palette, mix},
+    theme::{self, KeyStop as _, Words as _, Palette, mix},
     views::{
         classic::{self, ui as cl},
         dialogs::{Btn, Size, btn, svg_btn, tip},
@@ -56,9 +56,7 @@ impl RemoteScreen {
                 .h(theme::ctl(30.))
                 .px(px(10.))
                 .rounded(theme::r(8.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
+                .row(7.)
                 .whitespace_nowrap()
                 .text_size(theme::fs(13.))
                 .font_weight(FontWeight::MEDIUM)
@@ -112,12 +110,11 @@ impl RemoteScreen {
             });
         let bar = div()
             .id("remote-strip")
+            .window_top(window)
             .flex_shrink_0()
             .w_full()
             .h(px(h))
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .pl(px(chrome::lead(6., window)))
             .pr(px(chrome::tail()))
             .bg(ground)
@@ -129,8 +126,7 @@ impl RemoteScreen {
             .children(server)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .rest()
                     .truncate()
                     .text_size(theme::fs(12.))
                     .text_color(p.text_2)
@@ -138,7 +134,7 @@ impl RemoteScreen {
             );
         let maximized = window.is_maximized();
         chrome::drag(bar, window, cx)
-            .child(classic::title::caption_buttons(p, maximized))
+            .child(chrome::buttons(p, maximized))
             .into_any_element()
     }
 
@@ -151,14 +147,10 @@ impl RemoteScreen {
                 .absolute()
                 .inset_0()
                 .bg(p.smoke)
-                .flex()
-                .items_center()
-                .justify_center()
+                .middle()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
+                        .row(12.)
                         .px(px(24.))
                         .py(px(18.))
                         .rounded(theme::r(14.))
@@ -169,10 +161,11 @@ impl RemoteScreen {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child(theme::svg_icon("satellite-dish", 20., k))
-                        .child(match lang() {
-                            Lang::En => format!("Add to {}", cl::quoted(&v.server.name)),
-                            Lang::Ru => format!("Добавить на {}", cl::quoted(&v.server.name)),
-                        }),
+                        .child(Lf!(
+                            "Add to {server}",
+                            "Добавить на {server}",
+                            server = cl::quoted(&v.server.name),
+                        )),
                 ),
         )
     }
@@ -182,14 +175,12 @@ impl RemoteScreen {
     pub(super) fn render_torrents(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let look = self.look;
         let gap = gutter(look);
-        let vw = window.viewport_size().width.as_f32();
-        let vh = window.viewport_size().height.as_f32();
+        let vw = crate::chrome::room(window).width.as_f32();
+        let vh = crate::chrome::room(window).height.as_f32();
         if self.view.is_none() {
-            return div().flex_1().min_h_0().flex().items_center().justify_center().child(
+            return div().flex_1().min_h_0().middle().child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .row(10.)
                     .text_size(theme::fs(14.))
                     .text_color(p.text_2)
                     .child(motion::spinner_in("rq-list-spin", 20., p.k, cx.reduce_motion()))
@@ -221,11 +212,9 @@ impl RemoteScreen {
         });
         let (aside, under) = if beside { (pane, None) } else { (None, pane) };
         let column = div()
-            .flex_1()
-            .min_w_0()
+            .rest()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(gap))
             .child(table)
             .children(under);
@@ -240,14 +229,12 @@ impl RemoteScreen {
         div()
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .col()
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .gap(px(gap))
                     .when(look == Look::Tablo, |d| d.p(px(gap)).pt(px(10.)))
                     .child(tools)
@@ -279,9 +266,7 @@ impl RemoteScreen {
         };
         let mut row = div()
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
+            .row(6.)
             .child(
                 tool("rq-add", "plus", L("Add torrent", "Добавить торрент"), true, true)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -320,7 +305,7 @@ impl RemoteScreen {
                 .border_color(p.line);
             return row;
         }
-        div().flex_shrink_0().flex().flex_col().gap(px(10.)).child(row).child(self.render_chips(p, cx))
+        div().flex_shrink_0().col().gap(px(10.)).child(row).child(self.render_chips(p, cx))
     }
 
     fn render_search(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -340,9 +325,7 @@ impl RemoteScreen {
             .bg(if self.look == Look::Classic { p.card } else { p.raise })
             .border_1()
             .border_color(theme::field_edge(focused, p))
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .child(theme::svg_icon("search", 16., p.text_3))
             .child(
                 Input::new(&q)
@@ -430,9 +413,7 @@ impl RemoteScreen {
             div()
                 .debug_selector(|| "rq-offline".into())
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(10.))
+                .row(10.)
                 .px(px(14.))
                 .py(px(8.))
                 .bg(p.amber.opacity(0.12))
@@ -440,13 +421,11 @@ impl RemoteScreen {
                     Look::Tablo => d.rounded(theme::r(10.)).border_1().border_color(p.amber.opacity(0.35)),
                     Look::Classic => d.border_b_1().border_color(p.amber.opacity(0.35)),
                 })
-                .text_size(theme::fs(13.))
-                .line_height(theme::fs(18.))
+                .text(13., 18.)
                 .child(theme::svg_icon("wifi-off", 16., p.amber))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .rest()
                         .flex()
                         .flex_wrap()
                         .gap_x(px(6.))
@@ -475,9 +454,7 @@ impl RemoteScreen {
             .h(px(h))
             .w_full()
             .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
+            .row(12.)
             .border_t_1()
             .border_color(p.line)
             .overflow_hidden()
@@ -490,9 +467,7 @@ impl RemoteScreen {
         let room = vw / cl::text_scale();
         let rate = |icon: &'static str, now: u64, limit: u64, color: Hsla| {
             div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
+                .row(4.)
                 .child(theme::svg_icon(icon, 12., if now > 0 { color } else { p.text_3 }))
                 .child(
                     div()
@@ -501,23 +476,21 @@ impl RemoteScreen {
                         .child(speed(now)),
                 )
                 .when(limit > 0, |d| {
-                    d.child(div().text_color(p.text_3).child(match lang() {
-                        Lang::En => format!("of {}", speed(limit)),
-                        Lang::Ru => format!("из {}", speed(limit)),
-                    }))
+                    d.child(div().text_color(p.text_3).child(Lf!(
+                        "of {speed}",
+                        "из {speed}",
+                        speed = speed(limit),
+                    )))
                 })
         };
         let hover = p.raise_2;
         let limits = div()
-            .id("rq-limits")
-            .debug_selector(|| "rq-limits".into())
+            .named("rq-limits")
             .flex_shrink_0()
             .h_full()
             .px(px(8.))
             .mx(px(-8.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
+            .row(12.)
             .cursor_pointer()
             .key_stop()
             .hover(move |s| s.bg(hover))
@@ -534,9 +507,7 @@ impl RemoteScreen {
             .when(t.alt_limits, |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
+                        .row(4.)
                         .text_color(p.amber)
                         .child(theme::svg_icon("gauge", 12., p.amber))
                         .child(L("Alternative limits", "Альтернативные пределы")),
@@ -550,15 +521,19 @@ impl RemoteScreen {
         };
         let sent = words(
             "rq-sent",
-            match lang() {
-                Lang::En => format!("Sent {} · received {}", bytes(t.uploaded), bytes(t.downloaded)),
-                Lang::Ru => format!("Отдано {} · принято {}", bytes(t.uploaded), bytes(t.downloaded)),
-            },
+            Lf!(
+                "Sent {size} · received {size2}",
+                "Отдано {size} · скачано {size2}",
+                size = bytes(t.uploaded),
+                size2 = bytes(t.downloaded),
+            ),
             match (t.all_time_up, t.all_time_down) {
-                (Some(up), Some(down)) => match lang() {
-                    Lang::En => format!("Since qBittorrent was started there. All time: sent {}, received {}", bytes(up), bytes(down)),
-                    Lang::Ru => format!("С запуска qBittorrent на сервере. За всё время: отдано {}, принято {}", bytes(up), bytes(down)),
-                },
+                (Some(up), Some(down)) => Lf!(
+                    "Since qBittorrent was started there. All time: sent {size}, received {size2}",
+                    "С запуска qBittorrent на сервере. За всё время: отдано {size}, скачано {size2}",
+                    size = bytes(up),
+                    size2 = bytes(down),
+                ),
                 _ => L("Since qBittorrent was started there", "С запуска qBittorrent на сервере").to_owned(),
             },
         );
@@ -576,10 +551,7 @@ impl RemoteScreen {
             .when_some(t.free_space.filter(|_| room >= 700.), |d, free| {
                 d.child(words(
                     "rq-free",
-                    match lang() {
-                        Lang::En => format!("{} free there", bytes(free)),
-                        Lang::Ru => format!("Там свободно {}", bytes(free)),
-                    },
+                    Lf!("{size} free there", "Там свободно {size}", size = bytes(free)),
                     L(
                         "On the disk of the server's download folder",
                         "На диске папки загрузок сервера",
@@ -596,9 +568,7 @@ impl RemoteScreen {
                 d.child(sep()).child(
                     div()
                         .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
+                        .row(8.)
                         .child(motion::status_dot(7., c, true))
                         .child(text),
                 )

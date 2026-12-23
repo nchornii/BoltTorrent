@@ -9,18 +9,24 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use bolttorrent_core::{Kind, PauseReason, SeedState, Snapshot, TorrentRow};
-#[cfg(not(target_family = "wasm"))]
-use bolttorrent_core::Engine;
+use bolttorrent_core::{Engine, Kind, PauseReason, SeedState, Snapshot, TorrentRow};
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_family = "wasm"))]
 use tokio::sync::{OnceCell, broadcast};
 
-use crate::schedule::Schedule;
-#[cfg(not(target_family = "wasm"))]
-use crate::content::ContentCache;
-#[cfg(not(target_family = "wasm"))]
-use crate::{ServiceEvent, sys};
+use crate::{ServiceEvent, content::ContentCache, schedule::Schedule, sys};
+
+/// What the services run for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunMode {
+    /// The window: notifications, the user's programs, Windows integration, updates.
+    Window,
+    /// `--server`: nobody is at the screen. Nothing is shown, the computer is not put to sleep or
+    /// switched off after the downloads, Windows integration and the app's own updates are left
+    /// alone. The user's programs, e-mail, keep awake and the disk guard work as in the window.
+    Server,
+    /// Checks off screen (`--offscreen`, tests): nothing is shown, sent or started.
+    Check,
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -216,7 +222,6 @@ static WINDOW_JSON_LOCK: Mutex<()> = Mutex::new(());
 
 /// Atomically updates `window.json` while keeping every unknown key intact. Fails instead of
 /// dropping keys if an existing file cannot be read or parsed.
-#[cfg(not(target_family = "wasm"))]
 pub fn update_window_json(
     path: &Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
@@ -239,56 +244,6 @@ pub fn update_window_json(
     bolttorrent_core::store::save_json(path, &map)
 }
 
-/// What `update_window_json` works on in a browser, and who hears what changed.
-#[cfg(target_family = "wasm")]
-type Kept = (serde_json::Map<String, serde_json::Value>, Box<dyn Fn(WindowKeys) + Send>);
-#[cfg(target_family = "wasm")]
-static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
-
-/// Keys of `window.json` with their new values; None for one that goes.
-pub type WindowKeys = std::collections::BTreeMap<String, Option<serde_json::Value>>;
-
-/// In a browser `window.json` is on the server: `saved` is what it holds, `send` takes what
-/// the window changes in it.
-#[cfg(target_family = "wasm")]
-pub fn keep_window_json(
-    saved: serde_json::Map<String, serde_json::Value>,
-    send: impl Fn(WindowKeys) + Send + 'static,
-) {
-    *KEPT.lock() = Some((saved, Box::new(send)));
-}
-
-/// `window.json` as the server has it now, after something else changed it.
-#[cfg(target_family = "wasm")]
-pub fn renew_window_json(saved: serde_json::Map<String, serde_json::Value>) {
-    if let Some((map, _)) = KEPT.lock().as_mut() {
-        *map = saved;
-    }
-}
-
-#[cfg(target_family = "wasm")]
-pub fn update_window_json(
-    _: &Path,
-    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
-) -> anyhow::Result<()> {
-    let mut kept = KEPT.lock();
-    let Some((map, send)) = kept.as_mut() else {
-        return Ok(());
-    };
-    let before = map.clone();
-    edit(map);
-    let mut changed: WindowKeys = map
-        .iter()
-        .filter(|(k, v)| before.get(*k) != Some(*v))
-        .map(|(k, v)| (k.clone(), Some(v.clone())))
-        .collect();
-    changed.extend(before.keys().filter(|k| !map.contains_key(*k)).map(|k| (k.clone(), None)));
-    if !changed.is_empty() {
-        send(changed);
-    }
-    Ok(())
-}
-
 /// `window.json` before the services start, whatever can be read of it.
 fn peek(data_dir: &Path) -> Saved {
     std::fs::read(data_dir.join("window.json"))
@@ -306,20 +261,26 @@ pub fn saved_update_mode(data_dir: &Path) -> crate::update::UpdateMode {
     peek(data_dir).behaviour.unwrap_or_default().updates
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// The language chosen in the window (`lang` in window.json); None while nobody chose one.
+pub fn saved_lang(data_dir: &Path) -> Option<String> {
+    let text = std::fs::read(data_dir.join("window.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    Some(json.get("lang")?.as_str()?.to_owned())
+}
+
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub rt: tokio::runtime::Handle,
     pub settings: Mutex<AppSettings>,
     pub content: ContentCache,
     pub quiet_upload_bps: u64,
+    pub mode: RunMode,
+    /// No window: `mode` is `Server` or `Check`. Nothing is shown.
     pub background: bool,
     pub events: broadcast::Sender<ServiceEvent>,
     pub started: OnceCell<()>,
     pub settings_lock: tokio::sync::Mutex<()>,
-    #[cfg(any(windows, target_os = "macos"))]
     pub power: Mutex<Option<crate::power::Monitor>>,
-    #[cfg(any(windows, target_os = "macos"))]
     pub power_wake: tokio::sync::Notify,
     completion: Mutex<Completion>,
     pub logging: crate::logs::Logging,
@@ -361,16 +322,17 @@ fn default_download_dir() -> String {
         .to_string()
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl AppState {
     pub fn new(
         engine: Arc<Engine>,
         rt: tokio::runtime::Handle,
         config_path: &Path,
-        background: bool,
+        mode: RunMode,
         logging: crate::logs::Logging,
     ) -> Self {
         let data_dir = engine.data_dir().to_path_buf();
+        #[cfg(target_os = "linux")]
+        crate::linux::secret::keep_in(&data_dir);
         let settings_file = data_dir.join("window.json");
         let (saved, damaged): (Saved, _) = {
             let _guard = WINDOW_JSON_LOCK.lock();
@@ -450,13 +412,12 @@ impl AppState {
             settings: Mutex::new(settings),
             content: ContentCache::default(),
             quiet_upload_bps,
-            background,
+            mode,
+            background: mode != RunMode::Window,
             events,
             started: OnceCell::new(),
             settings_lock: tokio::sync::Mutex::new(()),
-            #[cfg(any(windows, target_os = "macos"))]
             power: Mutex::new(None),
-            #[cfg(any(windows, target_os = "macos"))]
             power_wake: tokio::sync::Notify::new(),
             completion: Mutex::default(),
             logging,
@@ -734,7 +695,6 @@ impl Completion {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Starts the countdown when Intake is up and the last download has finished.
 pub fn watch_after_done(state: &Arc<AppState>, snap: &Snapshot) {
     // Settings before completion, as in store_settings. Never hold either across the wait.
@@ -772,14 +732,17 @@ pub fn watch_after_done(state: &Arc<AppState>, snap: &Snapshot) {
     });
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// What the countdown ends with, once: the choice is "nothing" again first.
 async fn carry_out(state: &Arc<AppState>, action: AfterDone) {
     state.after_done_used();
     match action {
+        // A server is not switched off or put to sleep from afar.
+        AfterDone::Sleep | AfterDone::Shutdown if state.mode == RunMode::Server => {
+            tracing::info!("Server mode leaves the computer as it is after the downloads");
+        }
         AfterDone::Sleep => {
             if !sys::sleep() {
-                tracing::warn!("sleep was refused by Windows");
+                tracing::warn!("The system refused to sleep");
             }
         }
         AfterDone::Shutdown => {
@@ -806,7 +769,11 @@ mod tests {
 
     fn row(hash: &str, state: SeedState, finished: bool) -> TorrentRow {
         TorrentRow {
-            info_hash: hash.to_owned(),
+            record: bolttorrent_core::TorrentRecord {
+                info_hash: hash.to_owned(),
+                ..Default::default()
+            }
+            .into(),
             kind: Kind::Intake,
             state,
             finished,

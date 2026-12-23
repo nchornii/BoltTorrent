@@ -4,16 +4,14 @@
 //! API, the window's own wording in the language of the window. So a kind of event without words
 //! in both languages does not compile.
 
-#[cfg(not(target_family = "wasm"))]
 use std::io;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[cfg(not(target_family = "wasm"))]
 use crate::Error;
 
 /// How bad an entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalLevel {
     Error,
@@ -37,7 +35,7 @@ impl JournalLevel {
 }
 
 /// What an entry is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalTopic {
     Tracker,
@@ -61,7 +59,7 @@ impl JournalTopic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalEvent {
     /// Trackers by their host: the path and the query of an address may hold a personal key.
     TrackerAsked {
@@ -86,6 +84,12 @@ pub enum JournalEvent {
     /// A round of the DHT search every public torrent runs by itself.
     DhtAsked {
         found: u32,
+    },
+    /// Issue #53: a download gets less than its share of the channel (bytes a second), so it
+    /// looks for more peers.
+    LooksForPeers {
+        bps: u64,
+        share: u64,
     },
     /// The search started by hand, and what it brought: `new` were not known to the torrent.
     DhtSearchStarted,
@@ -143,7 +147,7 @@ pub enum JournalEvent {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalWire {
     Tcp,
     Utp,
@@ -161,7 +165,7 @@ impl JournalWire {
 }
 
 /// Why a connection ended, or did not come to be.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEnd {
     /// The peer closed it.
     Closed,
@@ -185,7 +189,6 @@ pub enum PeerEnd {
     Other(Box<str>),
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl PeerEnd {
     /// What an error of a peer's connection means for the person who reads about it. `refused`:
     /// whether the session refuses the address now; asked only when it matters.
@@ -236,7 +239,6 @@ impl PeerEnd {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn of_utp(e: &librqbit_utp::Error) -> Option<PeerEnd> {
     if utp_timed_out(e) {
         return Some(PeerEnd::TimedOut);
@@ -247,7 +249,6 @@ fn of_utp(e: &librqbit_utp::Error) -> Option<PeerEnd> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn utp_timed_out(e: &librqbit_utp::Error) -> bool {
     matches!(
         e,
@@ -258,7 +259,6 @@ fn utp_timed_out(e: &librqbit_utp::Error) -> bool {
 }
 
 /// The first error of the system in the chain of causes.
-#[cfg(not(target_family = "wasm"))]
 fn of_io(error: &(dyn std::error::Error + 'static)) -> Option<PeerEnd> {
     use librqbit_dualstack_sockets::Error as Dual;
 
@@ -325,6 +325,7 @@ impl JournalEvent {
             Self::TrackerAnswered { .. }
             | Self::DhtSearchStarted
             | Self::DhtSearchEnded { .. }
+            | Self::LooksForPeers { .. }
             | Self::PeerConnected { .. }
             | Self::PeerLeft { .. }
             | Self::Started
@@ -352,6 +353,7 @@ impl JournalEvent {
             Self::PieceBad { .. } => JournalTopic::Piece,
             Self::Started
             | Self::Stopped { .. }
+            | Self::LooksForPeers { .. }
             | Self::FilesChecked { .. }
             | Self::FilesMoved { .. } => JournalTopic::Torrent,
             Self::App { topic, .. } => *topic,
@@ -378,6 +380,11 @@ impl JournalEvent {
             Self::DhtAsked { found: 0 } => "DHT: no peers this time".to_owned(),
             Self::DhtAsked { found } => format!("DHT: {} found", peers(*found)),
             Self::DhtSearchStarted => "DHT search started by hand".to_owned(),
+            Self::LooksForPeers { bps, share } => format!(
+                "Slower than its share ({}/s of {}/s): looking for more peers",
+                bytes(*bps),
+                bytes(*share)
+            ),
             Self::DhtSearchEnded { found: 0, .. } => {
                 "DHT search finished: no peers found".to_owned()
             }
@@ -453,6 +460,7 @@ impl JournalEvent {
             | Self::PieceBad { .. }
             | Self::Started
             | Self::Stopped { .. }
+            | Self::LooksForPeers { .. }
             | Self::FilesChecked { .. } => None,
         }
     }

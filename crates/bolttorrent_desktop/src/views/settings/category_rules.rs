@@ -10,10 +10,11 @@
 
 use gpui_kit::{Context, Focusable as _, ParentElement as _, SharedString, Styled as _, Window, div, px};
 
-use super::{Key, SettingsView, tr, ui};
+use super::{Key, SettingsView, ui};
 use crate::{
+    format::decimal,
     api::{Category, CategoryRules, DownloadPath, EngineSettings, LimitChoice, ShareAction},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     theme::Palette,
 };
 
@@ -67,11 +68,7 @@ pub(super) fn ratio_typed(s: &str) -> Option<f32> {
 /// A ratio as the box shows it: with its decimals, a comma in Russian.
 fn ratio_shown(r: f32) -> String {
     let s = r.to_string();
-    let s = if s.contains('.') { s } else { format!("{r:.1}") };
-    match lang() {
-        Lang::En => s,
-        Lang::Ru => s.replace('.', ","),
-    }
+    decimal(if s.contains('.') { s } else { format!("{r:.1}") })
 }
 
 /// What the box of `b` holds when its text is `t`: Err says what is wrong.
@@ -80,9 +77,9 @@ pub(super) fn check(b: CatBox, t: &str) -> Result<(), String> {
     let whole = |max: u32| -> Result<(), String> {
         match t.parse::<u32>() {
             Ok(n) if (1..=max).contains(&n) => Ok(()),
-            _ => Err(tr(
-                format!("Enter a whole number from 1 to {max}."),
-                format!("Введите целое число от\u{a0}1 до\u{a0}{max}."),
+            _ => Err(Lf!(
+                "Enter a whole number from 1 to {max}.",
+                "Введите целое число от\u{a0}1 до\u{a0}{max}.",
             )),
         }
     };
@@ -166,7 +163,7 @@ fn general_text(which: CatBox, s: &EngineSettings) -> String {
     let mins = |m: Option<u32>| {
         m.map_or_else(
             || L("none", "нет").to_owned(),
-            |m| tr(format!("{m} min"), format!("{m} мин")),
+            |m| Lf!("{m} min", "{m} мин"),
         )
     };
     match which {
@@ -315,9 +312,10 @@ impl SettingsView {
             )
         };
         let part_hint = match &r.download_path {
-            DownloadPath::Folder(f) => tr(
-                format!("Its downloads stay in {} until they are finished.", f.display()),
-                format!("Её загрузки лежат в\u{a0}{}, пока не\u{a0}докачаются.", f.display()),
+            DownloadPath::Folder(f) => Lf!(
+                "Its downloads stay in {f} until they are finished.",
+                "Её загрузки лежат в\u{a0}{f}, пока не\u{a0}докачаются.",
+                f = f.display(),
             ),
             DownloadPath::Off => L(
                 "Its downloads go straight to their folder.",
@@ -325,10 +323,7 @@ impl SettingsView {
             )
             .to_owned(),
             DownloadPath::Global => match &s.incomplete_folder {
-                Some(f) => tr(
-                    format!("As in Settings: {f}."),
-                    format!("Как в\u{a0}настройках: {f}."),
-                ),
+                Some(f) => Lf!("As in Settings: {f}.", "Как в\u{a0}настройках: {f}."),
                 None => L(
                     "As in Settings: none, downloads go straight to their folder.",
                     "Как в\u{a0}настройках: нет, загрузки сразу пишутся в\u{a0}свою папку.",
@@ -366,9 +361,10 @@ impl SettingsView {
             ),
         ];
         for (b, title, now, unit) in limits {
-            let general = tr(
-                format!("As in Settings: {}", general_text(b, s)),
-                format!("Как в\u{a0}настройках: {}", general_text(b, s)),
+            let general = Lf!(
+                "As in Settings: {value}",
+                "Как в\u{a0}настройках: {value}",
+                value = general_text(b, s),
             );
             let id = format!("set-catrule-{b:?}").to_lowercase();
             let choice = {
@@ -446,9 +442,9 @@ impl SettingsView {
         let general = action_word(s.share.action).to_lowercase();
         rows.push(
             ui::Row::new("set-catrule-action-row", L("When a limit is reached", "Когда предел достигнут"))
-                .hint(tr(
-                    format!("For its downloads without an action of their own. In Settings: {general}."),
-                    format!("Для её загрузок без своего действия. В\u{a0}настройках: {general}."),
+                .hint(Lf!(
+                    "For its downloads without an action of their own. In Settings: {general}.",
+                    "Для её загрузок без своего действия. В\u{a0}настройках: {general}.",
                 ))
                 .keywords(words)
                 .wide()
@@ -487,7 +483,7 @@ impl SettingsView {
 
         // ---- speed limits, tags, the names and files it takes ----
         let up_title = L("Upload limit of each download", "Предел отдачи каждой загрузки");
-        let down_title = L("Download limit of each download", "Предел загрузки каждой загрузки");
+        let down_title = L("Download limit of each download", "Предел приёма каждой загрузки");
         for (b, title) in [(CatBox::Up, up_title), (CatBox::Down, down_title)] {
             let key = Key::Cat(b);
             let empty = L("no limit", "без предела");
@@ -565,24 +561,22 @@ pub(super) fn rules_line(c: &Category, folder: SharedString) -> SharedString {
     let r = &c.rules;
     let mut parts = vec![folder.to_string()];
     match r.share.ratio {
-        LimitChoice::Own(x) => parts.push(tr(
-            format!("ratio {}×", ratio_shown(x)),
-            format!("рейтинг {}×", ratio_shown(x)),
-        )),
+        LimitChoice::Own(x) => parts.push(Lf!("ratio {ratio}×", "рейтинг {ratio}×", ratio = ratio_shown(x))),
         LimitChoice::Unlimited => parts.push(L("no ratio limit", "без предела рейтинга").to_owned()),
         LimitChoice::Global => {}
     }
     if let LimitChoice::Own(m) = r.share.seed_time_mins {
-        parts.push(tr(format!("{m} min of seeding"), format!("{m} мин раздачи")));
+        parts.push(Lf!("{m} min of seeding", "{m} мин раздачи"));
     }
     if let Some(a) = r.share.action {
         parts.push(action_word(a).to_lowercase());
     }
     if !r.auto.is_empty() {
         let n = r.auto.names.len() + r.auto.files.len();
-        parts.push(tr(
-            format!("takes new torrents by {n} mask{}", if n == 1 { "" } else { "s" }),
-            format!("забирает новые торренты по\u{a0}маскам: {n}"),
+        parts.push(Lf!(
+            "takes new torrents by {masks}",
+            "забирает новые торренты по\u{a0}маскам: {n}",
+            masks = crate::i18n::count(n as u64, ["mask", "masks"], ["", "", ""]),
         ));
     }
     parts.join(" · ").into()

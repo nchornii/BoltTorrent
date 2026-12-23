@@ -92,7 +92,7 @@ fn an_ordinary_client_says_nothing_of_air(cx: &mut TestAppContext) {
         let model = w.model.clone();
         let words = w.cx.update(|_, cx| {
             let v = cx.new(|cx| PaletteView::new(model, cx));
-            v.read(cx).words(cx)
+            v.read(cx).every(cx)
         });
         let said: Vec<_> = words.iter().filter(|x| of_air(x)).collect();
         assert_eq!(said.len(), 1, "{said:?}");

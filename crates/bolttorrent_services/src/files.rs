@@ -5,9 +5,8 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};

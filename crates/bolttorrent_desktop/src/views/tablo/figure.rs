@@ -7,6 +7,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::theme;
 
 /// Where the baseline sits above the bottom of a line box as tall as the type: Inter's
@@ -29,8 +30,7 @@ pub fn figure(
         .flex_shrink_0()
         .font_family(theme::font_display())
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(theme::fs(size))
-        .line_height(theme::fs(size))
+        .text(size, size)
         .text_color(color)
         .whitespace_nowrap();
     for c in text.chars() {
@@ -69,8 +69,7 @@ pub fn with_unit(
                 div()
                     .ml(px(gap))
                     .mb(px((BASE * (size - us)).round()))
-                    .text_size(theme::fs(us))
-                    .line_height(theme::fs(us))
+                    .text(us, us)
                     .font_weight(if sign {
                         FontWeight::SEMIBOLD
                     } else {

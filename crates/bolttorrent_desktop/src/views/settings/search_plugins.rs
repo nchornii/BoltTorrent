@@ -6,14 +6,15 @@
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, AsyncApp, Context, Entity, Focusable as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
+    AppContext as _, Context, Entity, Focusable as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use super::{SettingsView, carry, help::Term, tr, ui};
+use super::{SettingsView, carry, help::Term, ui};
+use crate::views::after::After as _;
 use crate::{
     api::{PluginSettings, PluginsView},
-    i18n::L,
+    i18n::{L, Lf},
     model::SettingsSection,
     theme::Palette,
     views::{search::PYTHON_DOWNLOAD, search_plugins::python_line},
@@ -31,6 +32,11 @@ pub(super) struct Page {
 }
 
 impl Page {
+    /// The engine answered, one way or the other: the page has the rows it will have.
+    pub(super) fn settled(&self) -> bool {
+        self.view.is_some()
+    }
+
     /// The section opens again: the box shows the saved value again, without an error.
     pub(super) fn forget(&mut self) {
         self.synced = None;
@@ -42,10 +48,7 @@ impl Page {
 fn history_len(t: &str) -> Result<u32, String> {
     match t.trim().parse::<u32>() {
         Ok(n) if n <= 500 => Ok(n),
-        _ => Err(tr(
-            "A whole number from 0 to 500".into(),
-            "Нужно целое число от 0 до 500".into(),
-        )),
+        _ => Err(L("A whole number from 0 to 500", "Нужно целое число от 0 до 500").to_owned()),
     }
 }
 
@@ -65,16 +68,12 @@ impl SettingsView {
         self.plug.gen_ += 1;
         let gen_ = self.plug.gen_;
         let call = self.model.read(cx).backend().search_plugins(again);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Ok(v) = call.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                if this.plug.gen_ == gen_ {
-                    this.plug.view = Some(v);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        cx.after_ok(call, move |this, v, cx| {
+            if this.plug.gen_ == gen_ {
+                this.plug.view = Some(v);
+                cx.notify();
+            }
+        });
     }
 
     fn save_plugin_settings(
@@ -154,13 +153,7 @@ impl SettingsView {
                                     this.plug.history_err = None;
                                     // Named after its row; the row pressed to leave the box
                                     // keeps its name for its own change.
-                                    let pressed = ui::take_touched();
-                                    ui::touch(history_title().into());
-                                    this.save_plugin_settings(cx, |s| s.history_len = n);
-                                    ui::untouch();
-                                    if let Some(t) = pressed {
-                                        ui::touch(t);
-                                    }
+                                    ui::box_left(Some(history_title().into()), || this.save_plugin_settings(cx, |s| s.history_len = n));
                                 }
                                 Err(e) => {
                                     this.plug.history_err = Some(e);
@@ -210,25 +203,14 @@ impl SettingsView {
         let default = *flag(&mut PluginSettings::default());
         let row = ui::switch_row(id, on, title.to_owned(), p, window, cx)
             .hint(hint.to_owned())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.save_plugin_settings(cx, |s| {
-                    let f = flag(s);
-                    *f = !*f;
-                })
-            }))
-            .changed(
-                on != default,
-                cx.listener(move |this, _, _, cx| {
-                    this.save_plugin_settings(cx, move |s| *flag(s) = default)
-                }),
-            );
+            .flips(on, default, cx, move |this, cx, to| this.save_plugin_settings(cx, |s| to(flag(s))));
         match parent {
             Some(on) => row.sub(on),
             None => row,
         }
     }
 
-    /// «Поисковые плагины» (the dialog, Python) and «Вкладки поиска»; None while they are read.
+    /// «Где искать» (its window, Python) and «Вкладки поиска»; None while they are read.
     pub(super) fn plugin_groups(
         &mut self,
         p: &Palette,
@@ -242,20 +224,20 @@ impl SettingsView {
         // ---- the plugins and their Python ---------------------------------------------------
         let n = v.plugins.len();
         let on = v.plugins.iter().filter(|x| x.enabled).count();
-        let installed = ui::Row::new("set-plug-row", L("Installed plugins", "Установленные плагины"))
+        let installed = ui::Row::new("set-plug-row", L("Sites and programs", "Сайты и программы"))
             .help(Term::Plugins)
             .hint(if n == 0 {
                 L(
-                    "None yet. qBittorrent's search plugins work here unchanged.",
-                    "Пока нет. Поисковые плагины qBittorrent работают здесь без изменений",
+                    "None of your own yet. qBittorrent's search plugins work here unchanged.",
+                    "Своих пока нет. Поисковые плагины qBittorrent работают здесь без изменений",
                 )
                 .to_owned()
             } else {
-                tr(format!("{on} of {n} on."), format!("Включено {on} из {n}."))
+                Lf!("Sites of your own: {on} of {n} on.", "Своих сайтов включено: {on} из {n}")
             })
-            .keywords("nova qbittorrent")
+            .keywords("nova qbittorrent installed search plugins indexers установленные поисковые плагины индексаторы")
             .control(
-                ui::button("set-plug-open", Some("puzzle"), L("Open…", "Открыть…"), p).on_click(
+                ui::button("set-plug-open", Some("puzzle"), L("Where to search…", "Где искать…"), p).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.model.update(cx, |m, cx| {
                             m.open_settings(false, Some(SettingsSection::Search), cx);
@@ -274,13 +256,10 @@ impl SettingsView {
                 found = sm;
                 match path {
                     Some(_) => py_line,
-                    None => tr(
-                        format!("{py_line}, found by itself"),
-                        format!("{py_line}, нашёлся сам"),
-                    ),
+                    None => Lf!("{py_line}, found by itself", "{py_line}, нашёлся сам"),
                 }
             }
-            Some(sm) => format!("{py_line}. {sm}"),
+            Some(sm) => format!("{py_line}{stop}{sm}", stop = crate::i18n::stop()),
             None => py_line,
         };
         let browse: ui::OnClick = Box::new(cx.listener(|this, _, _, cx| {
@@ -340,7 +319,7 @@ impl SettingsView {
                     ),
             )
         };
-        let plugins = ui::Group::new(L("Search plugins", "Поисковые плагины"))
+        let plugins = ui::Group::new(L("Where to search", "Где искать"))
             .row(installed)
             .row(python);
 
@@ -352,7 +331,7 @@ impl SettingsView {
         let history = ui::Row::new("set-plug-history", history_title())
             .hint(L(
                 "Recent queries under the search box; 0 keeps none.",
-                "Недавние запросы под строкой поиска; 0\u{a0}— не запоминать",
+                "Недавние запросы под строкой поиска. 0: не запоминать",
             ))
             .keywords("history история")
             .error(h_err.clone())

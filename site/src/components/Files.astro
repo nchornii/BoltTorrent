@@ -1,0 +1,9 @@
+---
+// The files of a release, two columns each. Used on the cover and on the download sheet.
+import { builds } from '../data/site';
+---
+<ul class="files cols">
+  {Object.values(builds).map((b) => (
+    <li><a href={b.href} data-build={b.id}><b>{b.label}</b><span>{b.kind}</span><strong>{b.mb}</strong><small>{b.note}</small></a></li>
+  ))}
+</ul>

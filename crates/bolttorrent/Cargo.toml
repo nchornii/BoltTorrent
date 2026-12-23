@@ -1,6 +1,6 @@
 [package]
 name = "bolttorrent"
-version = "2.6.0"
+version = "2.8.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,11 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 bolttorrent-core = { path = "../bolttorrent_core" }
+bolttorrent-lang = { path = "../bolttorrent_lang" }
 gpui-kit = "1.0.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "signal", "macros"] }
 anyhow.workspace = true
 serde_json.workspace = true
-serde = { workspace = true, features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"

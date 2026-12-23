@@ -173,6 +173,56 @@ pub fn show_mini(target: WindowTarget, (w, h): (f32, f32), position: Option<[i32
     window.orderFrontRegardless();
 }
 
+/// `fit_window` finds it itself, among AppKit's own screens.
+pub fn pointer_display() -> Option<u64> {
+    None
+}
+
+/// Gives the add dialog's own window (`views::add_window`) this room, all of which is ours to draw
+/// in. Coming up, it takes the keys: a link was pressed in another program.
+pub fn fit_window(target: WindowTarget, (w, h): (f32, f32), how: super::Grow) {
+    use super::Grow;
+    let (Some(app), Some(window), Some(mtm)) = (app(), target.get(), MainThreadMarker::new())
+    else {
+        return;
+    };
+    let was = window.frame();
+    let screens = NSScreen::screens(mtm).to_vec();
+    let at: NSPoint = if how == Grow::Open {
+        // SAFETY: a class method of NSEvent without arguments.
+        unsafe { msg_send![objc2::class!(NSEvent), mouseLocation] }
+    } else {
+        NSPoint::new(was.origin.x + was.size.width / 2., was.origin.y + was.size.height / 2.)
+    };
+    let screen = screens.into_iter().find(|s| holds(s.frame(), at));
+    let Some(screen) = screen.or_else(|| NSScreen::mainScreen(mtm)) else { return };
+    let room = screen.visibleFrame();
+    let (w, h) = (f64::from(w), f64::from(h).min(room.size.height));
+    let (x, y) = match how {
+        Grow::Parked => return,
+        Grow::Open => (
+            room.origin.x + (room.size.width - w) / 2.,
+            room.origin.y + (room.size.height - h) / 2.,
+        ),
+        Grow::Middle => (
+            was.origin.x + (was.size.width - w) / 2.,
+            was.origin.y + (was.size.height - h) / 2.,
+        ),
+        // AppKit counts from the foot up.
+        Grow::Foot => (was.origin.x + (was.size.width - w) / 2., was.origin.y),
+    };
+    let origin = NSPoint::new(
+        x.min(room.origin.x + room.size.width - w).max(room.origin.x),
+        y.min(room.origin.y + room.size.height - h).max(room.origin.y),
+    );
+    window.setFrame_display(NSRect::new(origin, NSSize::new(w, h)), true);
+    if how == Grow::Open {
+        window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)] // the new `activate` waits for the other program to give way
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
 fn holds(r: NSRect, p: NSPoint) -> bool {
     p.x >= r.origin.x
         && p.x < r.origin.x + r.size.width
@@ -290,15 +340,10 @@ pub fn startup_disk() -> String {
     .clone()
 }
 
-/// Russian comes before English among the user's languages.
+/// The user's languages, the most wanted first ("pt-BR", "en-US").
 #[cfg_attr(test, allow(dead_code))]
-pub fn speaks_russian() -> bool {
-    NSLocale::preferredLanguages()
-        .to_vec()
-        .iter()
-        .map(|l| l.to_string())
-        .find(|l| l.starts_with("ru") || l.starts_with("en"))
-        .is_some_and(|l| l.starts_with("ru"))
+pub fn languages() -> Vec<String> {
+    NSLocale::preferredLanguages().to_vec().iter().map(|l| l.to_string()).collect()
 }
 
 /// macOS opened the app at login, not the user: it starts with its window closed.

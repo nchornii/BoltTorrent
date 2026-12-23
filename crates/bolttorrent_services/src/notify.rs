@@ -8,13 +8,17 @@ use std::{
 
 use bolttorrent_core::{Event, Kind};
 
-use crate::{alerts::Alerts, state::AfterDone, state::AppSettings, update::UpdateMode};
-#[cfg(not(target_family = "wasm"))]
-use crate::{ServiceEvent, state::AppState};
+use crate::{
+    ServiceEvent,
+    alerts::Alerts,
+    state::{AfterDone, AppSettings, AppState},
+    update::UpdateMode,
+};
 
-#[cfg(not(target_family = "wasm"))]
 #[cfg(target_os = "macos")]
 use crate::mac::toast as tauri_winrt_notification;
+#[cfg(target_os = "linux")]
+use crate::linux::toast as tauri_winrt_notification;
 
 /// The id Windows files our notifications under.
 pub const APP_ID: &str = bolttorrent_winint::APP_ID;
@@ -122,6 +126,15 @@ const SCRIPT_HOSTS: &[&str] = &[
     "wish", "java", "javaw", "jshell", "osascript", "git-bash", "mintty", "rscript", "julia",
 ];
 
+/// Linux programs that start the command their arguments name, or hand them to a shell here or on
+/// another computer.
+const STARTERS: &[&str] = &[
+    "ssh", "su", "sudo", "doas", "pkexec", "nohup", "setsid", "nice", "ionice", "timeout", "time",
+    "stdbuf", "watch", "parallel", "script", "expect", "screen", "tmux", "gdb", "vim", "emacs",
+    "xterm", "konsole", "gnome-terminal", "kitty", "alacritty", "systemd-run", "flatpak-spawn",
+    "make", "nix-shell",
+];
+
 /// A WSL distribution's launcher: one of `WSL_LAUNCHERS`, alone or followed by a version or
 /// an edition (`ubuntu22.04`, `opensuse-leap-15.6`, `oraclelinux_9_1`).
 fn is_wsl_launcher(stem: &str) -> bool {
@@ -182,7 +195,7 @@ pub fn check_program(template: &str) -> Result<(), String> {
         .next()
         .unwrap_or_default();
     if is_listed(&stem, SHELLS) || is_wsl_launcher(&stem) {
-        if cfg!(target_os = "macos") {
+        if cfg!(unix) {
             return Err(format!(
                 "{program}: {}",
                 localize(
@@ -211,7 +224,9 @@ pub fn check_program(template: &str) -> Result<(), String> {
             )
         ));
     }
-    if is_listed(&stem, SCRIPT_HOSTS) && text_param_in_args(template) {
+    let runs_code = is_listed(&stem, SCRIPT_HOSTS)
+        || cfg!(target_os = "linux") && is_listed(&stem, STARTERS);
+    if runs_code && text_param_in_args(template) {
         return Err(format!(
             "{program}: {}",
             localize(
@@ -243,16 +258,26 @@ pub fn program_warning(template: &str) -> Option<&'static str> {
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// Whether the program of a command line is where it says. A bare name is the system's to find:
+/// it is not doubted here. Asks the disk.
+pub fn program_there(template: &str) -> bool {
+    let Some(first) = split_command(template.trim()).into_iter().next() else {
+        return true;
+    };
+    let path = Path::new(&first);
+    !path.is_absolute() || path.exists()
+}
+
 /// A plain notification (the alerts of `alerts.rs`); nothing in background checks.
 pub(crate) fn show(state: &AppState, title: &'static str, text: String) {
     if state.background || cfg!(test) {
         return;
     }
     let icon = icon_file(state.engine.data_dir());
+    let sound = state.alerts.get().sound;
     state
         .rt
-        .spawn_blocking(move || toast(title, &text, icon.exists().then_some(icon.as_path())));
+        .spawn_blocking(move || toast(title, &text, icon.exists().then_some(icon.as_path()), sound));
 }
 
 /// The picture shown in notifications, written next to the data when notifications are turned on.
@@ -262,38 +287,46 @@ fn icon_file(data_dir: &Path) -> PathBuf {
 
 pub const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
-#[cfg(not(target_family = "wasm"))]
-#[cfg(any(windows, target_os = "macos"))]
-fn make_toast(title: &str, text: &str, icon: Option<&Path>) -> tauri_winrt_notification::Toast {
+fn make_toast(title: &str, text: &str, icon: Option<&Path>, sound: bool) -> tauri_winrt_notification::Toast {
     use tauri_winrt_notification::{IconCrop, Toast};
     let mut t = Toast::new(APP_ID).title(title).text1(text);
     if let Some(icon) = icon {
         t = t.icon(icon, IconCrop::Square, "BoltTorrent");
     }
+    // On a Mac the sound is the user's choice in System Settings.
+    #[cfg(windows)]
+    if !sound {
+        t = t.sound(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        t = t.sound(sound);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = sound;
     t
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[cfg(any(windows, target_os = "macos"))]
-fn show_toast(t: tauri_winrt_notification::Toast) {
-    if let Err(e) = t.show() {
-        tracing::warn!("Could not show the notification: {e}");
+/// False when the system did not take it: a Linux desktop may have nobody to show it.
+fn show_toast(t: tauri_winrt_notification::Toast) -> bool {
+    match t.show() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("Could not show the notification: {e}");
+            false
+        }
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[cfg(any(windows, target_os = "macos"))]
-fn toast(title: &str, text: &str, icon: Option<&Path>) {
-    show_toast(make_toast(title, text, icon));
+fn toast(title: &str, text: &str, icon: Option<&Path>, sound: bool) {
+    show_toast(make_toast(title, text, icon, sound));
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[cfg(not(any(windows, target_os = "macos")))]
-fn toast(_title: &str, _text: &str, _icon: Option<&Path>) {}
-
-#[cfg(not(target_family = "wasm"))]
-#[cfg(any(windows, target_os = "macos"))]
 pub fn on_disk_guard(state: &AppState, volume: &str) {
+    if state.background {
+        tracing::warn!("Low disk space on {volume}: downloads there are paused");
+        return;
+    }
     if !state.alerts.get().show {
         return;
     }
@@ -306,12 +339,12 @@ pub fn on_disk_guard(state: &AppState, volume: &str) {
         ),
     );
     let icon = icon_file(state.engine.data_dir());
+    let sound = state.alerts.get().sound;
     state.rt.spawn_blocking(move || {
-        toast(title, &text, icon.exists().then_some(icon.as_path()));
+        toast(title, &text, icon.exists().then_some(icon.as_path()), sound);
     });
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Whether any notification may come, so that Windows must know the sender.
 pub fn wants_sender(s: &AppSettings, a: &Alerts) -> bool {
     a.show
@@ -326,20 +359,33 @@ pub fn wants_sender(s: &AppSettings, a: &Alerts) -> bool {
             || a.tracker_errors)
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Brings the sender's registration in line with the settings as they are now.
 pub fn sync_sender(state: &AppState) {
     let on = wants_sender(&state.settings.lock(), &state.alerts.get());
-    register_sender(state, on);
+    if !state.background && !cfg!(test) {
+        register_sender(state, on);
+    }
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// macOS knows the app by itself, and asks the user about the first notification.
+#[cfg(target_os = "macos")]
+fn register_sender(_: &AppState, _on: bool) {}
+
+#[cfg(target_os = "linux")]
 fn register_sender(state: &AppState, on: bool) {
-    // Only Windows has one: macOS knows the app by itself, and asks the user about the first
-    // notification.
-    if state.background || cfg!(test) || !cfg!(windows) {
-        return;
+    // A click on any of them brings the window up.
+    let events = state.events.clone();
+    crate::linux::toast::on_click(move || {
+        let _ = events.send(ServiceEvent::ShowRequested);
+    });
+    let icon = icon_file(state.engine.data_dir());
+    if on && std::fs::read(&icon).map_or(true, |b| b != ICON_PNG) {
+        let _ = std::fs::write(&icon, ICON_PNG);
     }
+}
+
+#[cfg(windows)]
+fn register_sender(state: &AppState, on: bool) {
     let root = crate::winint::Root::user();
     let icon = icon_file(state.engine.data_dir());
     // a picture from an older build is replaced
@@ -358,7 +404,6 @@ fn register_sender(state: &AppState, on: bool) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub fn on_adapter_lost(state: &AppState) {
     if state.background
         || cfg!(test)
@@ -367,14 +412,24 @@ pub fn on_adapter_lost(state: &AppState) {
     {
         return;
     }
-    let text = adapter_lost_text(&state.engine.air_adapter(), localize);
+    let asks = state.engine.snapshot().air_question.is_some();
+    let text = adapter_lost_text(&state.engine.air_adapter(), asks, localize);
+    let sound = state.alerts.get().sound;
     let icon = icon_file(state.engine.data_dir());
     state
         .rt
-        .spawn_blocking(move || toast("BoltTorrent", &text, icon.exists().then_some(icon.as_path())));
+        .spawn_blocking(move || toast("BoltTorrent", &text, icon.exists().then_some(icon.as_path()), sound));
 }
 
-fn adapter_lost_text(adapter: &str, l: Translate) -> String {
+/// `asks`: another VPN has the adapter's name (`Snapshot::air_question`).
+fn adapter_lost_text(adapter: &str, asks: bool, l: Translate) -> String {
+    if asks {
+        return l(
+            "Air stopped: {} is another VPN now. Open BoltTorrent to say whether Air may use it.",
+            "Эфир остановлен: {} теперь другой VPN. Откройте BoltTorrent и скажите, можно ли Эфиру через него.",
+        )
+        .replace("{}", adapter);
+    }
     l(
         "Air stopped: {} is gone. Seeding resumes when it is back.",
         "Эфир остановлен: {} пропал. Раздача продолжится, когда он вернётся.",
@@ -382,7 +437,6 @@ fn adapter_lost_text(adapter: &str, l: Translate) -> String {
     .replace("{}", adapter)
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// The countdown to sleep, shutdown or quitting has started: said by Windows too, as the window
 /// with its own countdown may be in the tray. "Cancel" stops this countdown and no later one.
 /// With notifications off the window itself comes up.
@@ -397,18 +451,19 @@ pub fn on_after_done(state: &Arc<AppState>, action: AfterDone, countdown: Arc<()
     if cfg!(test) {
         return;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     {
         let Some(text) = after_done_text(action, localize) else {
             return;
         };
         let icon = icon_file(state.engine.data_dir());
         let weak = Arc::downgrade(state);
+        let sound = state.alerts.get().sound;
+        let events = state.events.clone();
         state.rt.spawn_blocking(move || {
             let icon = icon.exists().then_some(icon.as_path());
             let title = localize("Everything is downloaded", "Всё скачано");
-            show_toast(
-                make_toast(title, text, icon)
+            let shown = show_toast(
+                make_toast(title, text, icon, sound)
                     .duration(tauri_winrt_notification::Duration::Long)
                     .add_button(localize("Cancel", "Отменить"), "cancel")
                     .on_activated(move |action| {
@@ -420,14 +475,15 @@ pub fn on_after_done(state: &Arc<AppState>, action: AfterDone, countdown: Arc<()
                         Ok(())
                     }),
             );
+            // Nobody would see the countdown: the window comes up with its own.
+            if !shown && cfg!(target_os = "linux") {
+                let _ = events.send(ServiceEvent::ShowRequested);
+            }
         });
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (action, countdown);
 }
 
 /// What the notification of the countdown says is coming.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn after_done_text(action: AfterDone, l: Translate) -> Option<&'static str> {
     Some(match action {
         AfterDone::Nothing => return None,
@@ -446,7 +502,6 @@ fn after_done_text(action: AfterDone, l: Translate) -> Option<&'static str> {
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// .torrent files of a watch folder that could not be added, said once for a round.
 pub fn on_watch_failed(state: &AppState, names: &[String]) {
     if names.is_empty() || !state.alerts.get().show {
@@ -473,7 +528,6 @@ fn watch_failed_text(names: &[String], l: Translate) -> String {
     text.replace("{}", &what)
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// A download finished: tell the user, run their program and send the e-mail, as the settings
 /// say. With a folder for finished downloads the engine reports the download once its move is
 /// over, so %D and %F are in the new folder; when the move failed, in the old one.
@@ -490,17 +544,21 @@ pub fn on_done(state: &Arc<AppState>, e: &Event) {
         crate::alerts::mail_done(state, row);
     }
     let not_moved = match (row, snap.settings.move_completed_to.as_ref()) {
-        (Some(t), Some(target)) if t.kind == Kind::Intake && !t.folder.starts_with(target) => {
+        // A direct download stays in the folder that was chosen for it.
+        (Some(t), Some(target))
+            if t.kind == Kind::Intake && t.direct.is_none() && !t.folder.starts_with(target) =>
+        {
             Some(target.clone())
         }
         _ => None,
     };
-    if state.background || cfg!(test) {
+    // A server has nobody to show anything to, but runs the program.
+    if state.mode == crate::state::RunMode::Check || cfg!(test) {
         return;
     }
     let (notify, program) = {
         let s = state.settings.lock();
-        (s.notify_done && alerts.show, s.run_on_done.clone())
+        (s.notify_done && alerts.show && !state.background, s.run_on_done.clone())
     };
     if notify {
         if cfg!(windows)
@@ -515,12 +573,12 @@ pub fn on_done(state: &Arc<AppState>, e: &Event) {
         let icon = icon.exists().then_some(icon);
         let text = name.clone();
         let title = localize("Download complete", "Загрузка завершена");
-        #[cfg(any(windows, target_os = "macos"))]
+        let sound = state.alerts.get().sound;
         {
             let folder = row.map(|t| t.folder.clone());
             let events = state.events.clone();
             state.rt.spawn_blocking(move || {
-                let mut toast = make_toast(title, &text, icon.as_deref());
+                let mut toast = make_toast(title, &text, icon.as_deref(), sound);
                 if folder.is_some() {
                     toast = toast.add_button(localize("Open folder", "Открыть папку"), "folder");
                 }
@@ -546,10 +604,6 @@ pub fn on_done(state: &Arc<AppState>, e: &Event) {
                 );
             });
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        state
-            .rt
-            .spawn_blocking(move || toast(title, &text, icon.as_deref()));
     }
     if let Some(p) = program.filter(|p| !p.trim().is_empty())
         && !crate::programs::refused(&state.engine, &hash, &p)
@@ -646,9 +700,12 @@ mod tests {
     #[test]
     fn notifications_speak_both_languages() {
         let (en, ru): (Translate, Translate) = (|en, _| en, |_, ru| ru);
-        let t = adapter_lost_text("TorrentVPN", en);
+        let t = adapter_lost_text("TorrentVPN", false, en);
         assert_eq!(t, "Air stopped: TorrentVPN is gone. Seeding resumes when it is back.");
-        assert!(adapter_lost_text("TorrentVPN", ru).starts_with("Эфир остановлен: TorrentVPN"));
+        assert!(adapter_lost_text("TorrentVPN", false, ru).starts_with("Эфир остановлен: TorrentVPN"));
+        // Another VPN got the name: it does not come back by itself.
+        let asks = adapter_lost_text("tun0", true, en);
+        assert!(asks.contains("tun0 is another VPN now") && !asks.contains("resumes"), "{asks}");
         let one = ["a.torrent".to_owned()];
         assert_eq!(watch_failed_text(&one, en), "Not added: a.torrent. The log says why.");
         let two = [one[0].clone(), one[0].clone()];
@@ -677,7 +734,7 @@ mod tests {
             "pwsh",
         ] {
             let err = check_program(bad).unwrap_err();
-            if cfg!(target_os = "macos") {
+            if cfg!(unix) {
                 assert!(err.contains("BOLTTORRENT_NAME"), "{bad}: {err}");
             } else {
                 assert!(
@@ -756,6 +813,13 @@ mod tests {
             "OracleLinux_9_1.exe run x",
         ] {
             assert!(check_program(refused).is_err(), "{refused}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(check_program("ssh nas notify %N").is_err());
+            assert!(check_program("/usr/bin/sudo sh -c \"echo '%F'\"").is_err());
+            assert!(check_program("ssh nas /home/me/done.sh %H").is_ok());
+            assert!(check_program("notify-send \"Downloaded\" %N").is_ok());
         }
         // R and Julia are script hosts: a script file is fine, names in arguments are not
         assert!(check_program(r"Rscript.exe C:\Tools\done.R %H").is_ok());

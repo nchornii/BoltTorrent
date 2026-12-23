@@ -157,6 +157,13 @@ impl Default for AddingSettings {
 }
 
 impl AddingSettings {
+    /// What a new list starts with. `default()` is what a list saved before a setting existed
+    /// means, so what is better for newcomers alone is said here: deleted files go to the
+    /// Recycle Bin.
+    pub fn of_new_list() -> Self {
+        Self { remove_mode: RemoveMode::RecycleBin, ..Self::default() }
+    }
+
     /// The options of a watched folder (case and a trailing slash do not matter).
     pub fn watch_folder(&self, folder: &Path) -> Option<&WatchFolder> {
         self.watch.iter().find(|w| same_folder(&w.folder, folder))
@@ -165,7 +172,7 @@ impl AddingSettings {
 
 /// What one add asks besides the source, the folder and the files. None takes the default of
 /// [`AddingSettings`].
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AddOptions {
     pub layout: Option<ContentLayout>,
     pub auto_tmm: Option<bool>,
@@ -193,11 +200,14 @@ pub struct AddOptions {
     /// are looked for and made under these names from the start. Intake only; one with `carried`
     /// has its names there.
     pub renames: BTreeMap<usize, Vec<String>>,
+    /// Already in the list: only its trackers join the ones it has there, as asked for by the user.
+    /// None: as `AddingSettings::merge_trackers` says. Never those of a private torrent.
+    pub merge_trackers: Option<bool>,
 }
 
 /// A torrent's past in another client: its dates and counters, its renamed files and its own
 /// settings, so it goes on here as it was there.
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Carried {
     pub added_unix: Option<u64>,
     /// None for an unfinished download.
@@ -251,6 +261,8 @@ impl Carried {
         seed.forced = self.forced;
         seed.final_folder = self.final_folder;
         seed.set_share_limits(self.limits);
+        // Its files left out are where the client it comes from had them (`qb_import`).
+        seed.looked_aside = true;
     }
 }
 
@@ -334,7 +346,7 @@ pub enum FolderNameProblem {
     Unfinished,
     /// A name Windows keeps for a device: CON, PRN, AUX, NUL, COM1…, LPT1…, with any extension.
     Device,
-    /// Longer than a name can be (255 UTF-16 units).
+    /// Longer than a name can be (`disk::name_units`).
     TooLong,
 }
 
@@ -373,7 +385,7 @@ pub fn folder_name_problem(name: &str) -> Option<FolderNameProblem> {
         Some(P::Unfinished)
     } else if crate::preflight::is_device(name) {
         Some(P::Device)
-    } else if name.encode_utf16().count() > 255 {
+    } else if crate::disk::name_units(name) > crate::disk::MAX_NAME {
         Some(P::TooLong)
     } else {
         None
@@ -529,7 +541,7 @@ fn class(p: &[char], c: char) -> Option<(bool, usize)> {
 // ---- automatic torrent management ------------------------------------------------------------
 
 /// How a torrent was filed before its category went or changed (`Engine::restore_categories`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filed {
     pub info_hash: String,
     pub category: String,
@@ -752,7 +764,13 @@ pub(crate) fn ensure_recycle_bin(folder: &Path) -> anyhow::Result<()> {
         "{} is on a drive without a Recycle Bin, so nothing was deleted. Delete the files by hand, or choose \"Permanently, at once\" in Settings → Downloads",
         folder.display()
     );
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        crate::mounts::has_trash(folder),
+        "{} is on a drive without a Recycle Bin, so nothing was deleted. Delete the files by hand, or choose \"Permanently, at once\" in Settings → Downloads",
+        folder.display()
+    );
+    #[cfg(target_os = "macos")]
     let _ = folder;
     Ok(())
 }
@@ -1145,14 +1163,22 @@ fn recycle_by_system(paths: &[PathBuf], _ask: bool) -> Vec<Kept> {
         .collect()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// `recycle` into the Trash of the desktop. Where a file could only be copied to another drive
+/// (`mounts::has_trash`), or the Trash refuses it, it stays.
+#[cfg(target_os = "linux")]
 fn recycle_by_system(paths: &[PathBuf], _ask: bool) -> Vec<Kept> {
-    let why = "The Recycle Bin is not available on this system";
-    let kept = |p: &PathBuf| Kept {
-        path: p.clone(),
-        why: why.to_owned(),
-    };
-    paths.iter().map(kept).collect()
+    paths
+        .iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .filter_map(|path| {
+            let why = if path.parent().is_some_and(crate::mounts::has_trash) {
+                trash::delete(path).err()?.to_string()
+            } else {
+                "its drive has no Recycle Bin".to_owned()
+            };
+            Some(Kept { path: path.clone(), why })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1309,8 +1335,27 @@ mod tests {
         ] {
             assert_eq!(folder_name_problem(bad), Some(problem), "{bad}");
         }
-        assert_eq!(folder_name_problem(&"я".repeat(256)), Some(P::TooLong));
-        assert_eq!(folder_name_problem(&"я".repeat(255)), None);
+        let most = 255 / crate::disk::name_units("я");
+        assert_eq!(folder_name_problem(&"я".repeat(most + 1)), Some(P::TooLong));
+        assert_eq!(folder_name_problem(&"я".repeat(most)), None);
+    }
+
+    /// By hand, with BT_OTHER_DRIVE a folder on another drive than the home: a file goes to the
+    /// Trash of its drive, or stays where the user may have none there.
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs another drive (BT_OTHER_DRIVE)"]
+    #[test]
+    fn the_trash_of_another_drive() {
+        let dir = PathBuf::from(std::env::var_os("BT_OTHER_DRIVE").expect("a folder"));
+        let file = dir.join("to the trash.bin");
+        std::fs::write(&file, b"x").unwrap();
+        crate::disk::set_len_with_room(&std::fs::File::options().write(true).open(&file).unwrap(), 300_000).unwrap();
+        crate::disk::rename_noreplace(&file, &dir.join("other.bin")).unwrap();
+        crate::disk::rename_noreplace(&dir.join("other.bin"), &file).unwrap();
+        let has = ensure_recycle_bin(&dir).is_ok();
+        let left = recycle(std::slice::from_ref(&file), false);
+        println!("{}: has a Trash: {has}, left: {left:?}, there: {}", dir.display(), file.exists());
+        assert_eq!((left.is_empty(), !file.exists()), (has, has));
     }
 
     #[test]
@@ -1398,6 +1443,8 @@ mod tests {
         assert!(s.show_dialog && !s.start_paused && !s.auto_tmm);
         assert_eq!(s.content_layout, ContentLayout::Original);
         assert_eq!(s.remove_mode, RemoveMode::Delete);
+        // Only a new list starts with the Recycle Bin.
+        assert_eq!(AddingSettings::of_new_list().remove_mode, RemoveMode::RecycleBin);
         let s: AddingSettings = serde_json::from_str(
             r#"{"content_layout":"no_subfolder","watch":[{"folder":"D:\\W","start_paused":true}]}"#,
         )

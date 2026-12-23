@@ -1,0 +1,19 @@
+[package]
+name = "bolttorrent-lang"
+version = "2.8.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "BoltTorrent's languages: English and Russian stand in the code, every other one is a file of languages/"
+
+[dependencies]
+bolttorrent-lang-macros = { path = "../bolttorrent_lang_macros" }
+# The files of languages/ lie packed in the exe.
+flate2 = "1"
+
+[build-dependencies]
+flate2 = "1"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Globalization"]

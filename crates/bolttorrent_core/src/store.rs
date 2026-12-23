@@ -10,8 +10,8 @@ mod reserve;
 mod writer;
 
 use anyhow::Context;
-pub use crate::rq::EncryptionMode;
-use crate::rq::KeptEnds;
+pub use librqbit::EncryptionMode;
+use librqbit::KeptEnds;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,6 +112,10 @@ pub struct EngineSettings {
     pub intake_port_lost: Option<u16>,
     /// Air's adapter, chosen in the window. None = `interface` of config.toml.
     pub air_adapter: Option<String>,
+    /// The VPNs Air has gone through under names that are given in turn (`tun0`), the newest last:
+    /// another one is asked about (`known_vpn.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub air_vpns: Vec<crate::known_vpn::KnownVpn>,
     pub intake_adapter: Option<String>,
     pub intake_dht: bool,
     pub intake_utp: bool,
@@ -154,6 +158,11 @@ pub struct EngineSettings {
     /// download's own folder at once, the rest downloads on (`engine/moves/files.rs`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub move_completed_files: bool,
+    /// Intake (issue #55): the parts of files left out that chosen ones share pieces with are kept
+    /// in this folder, one for all downloads, and not among the torrent's files. None: those files
+    /// are made in the torrent's folder (`engine/parts.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts_folder: Option<PathBuf>,
     /// Share limit action, inactive seeding time, "match all", the overall queue cap and the
     /// slow-torrent exemption (`share`).
     pub share: crate::share::ShareSettings,
@@ -185,6 +194,7 @@ impl Default for EngineSettings {
             air_port_lost: None,
             intake_port_lost: None,
             air_adapter: None,
+            air_vpns: Vec::new(),
             intake_adapter: None,
             intake_dht: true,
             intake_utp: false,
@@ -207,6 +217,7 @@ impl Default for EngineSettings {
             incomplete_ext: false,
             incomplete_suffix: qb_suffix(),
             move_completed_files: false,
+            parts_folder: None,
             share: Default::default(),
             rules: Default::default(),
             alt: Default::default(),
@@ -357,7 +368,7 @@ pub struct CopyMark {
 
 /// A count (bytes, connections, seconds) by Unix clock hour, with the most recent recorded
 /// hour at the end.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HourRing {
     last_hour: Option<u64>,
@@ -401,7 +412,7 @@ impl HourRing {
 }
 
 /// One clock hour of Air: what happened while BoltTorrent counted it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AirHour {
     /// Peers that connected to us themselves.
     pub incoming: u64,
@@ -521,7 +532,7 @@ impl DailyArchive {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Seed {
     /// Lower-case hex info hash.
     pub info_hash: String,
@@ -658,7 +669,9 @@ pub struct Seed {
     pub split: Option<Split>,
     /// The rules its .torrent's names are read by (`Seed::name_rules`), as when it was added:
     /// 0 in a record from before `name.utf-8` was read, whose files keep the names they got
-    /// then; `NAMES_NOW` in a new one. Nothing on the disk is renamed when the rules change.
+    /// then; `NAMES_NOW` in a new one, and in an old one whose files turned out to lie under
+    /// today's names (`engine/found_names.rs`). Nothing on the disk is renamed when the rules
+    /// change.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub names: u32,
     /// What the last part of `folder` is: a folder of its own, the folder it was found in, or
@@ -692,6 +705,28 @@ pub struct Seed {
     /// more, so a crash in between, or a file another program holds, loses no file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suffixes_before: Vec<String>,
+    /// Intake: complete once, its files not found, and the user let it download them again
+    /// (`Engine::download_again`). Until it is complete a start does not ask once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_again: bool,
+    /// Intake: its files left out were looked for in qBittorrent's folder `.unwanted` (issue #54,
+    /// `engine/unwanted.rs`). That reads pieces, so it is done once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looked_aside: bool,
+    /// Intake (issue #55): the files left out whose parts are kept apart from the torrent's files.
+    /// None: it was not looked at so yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
+}
+
+/// Where parts of files left out are kept (`EngineSettings::parts_folder` as it was when they were
+/// put there).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parts {
+    pub folder: PathBuf,
+    /// By torrent file index: which bytes of the file its small file has.
+    #[serde(default)]
+    pub files: BTreeMap<usize, KeptEnds>,
 }
 
 /// Files of a download kept apart from its folder: the new files of a finished download in the
@@ -740,10 +775,10 @@ impl Seed {
 
     /// How its .torrent's names are read (`names`): every time the torrent is read again, at a
     /// start, by Air, for a rename, the Web API.
-    pub fn name_rules(&self) -> crate::rq::NameRules {
+    pub fn name_rules(&self) -> librqbit::NameRules {
         match self.names {
-            0 => crate::rq::NameRules::Legacy,
-            _ => crate::rq::NameRules::Utf8,
+            0 => librqbit::NameRules::Legacy,
+            _ => librqbit::NameRules::Utf8,
         }
     }
 
@@ -801,6 +836,14 @@ impl Seed {
     /// The name shown in the list and the journal.
     pub fn shown_name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Of a file left out whose parts are kept apart (issue #55): the small file they are in, which
+    /// may not be there yet, and which bytes of the file it has.
+    pub(crate) fn part_of(&self, index: usize) -> Option<(PathBuf, KeptEnds)> {
+        let parts = self.parts.as_ref()?;
+        let ends = parts.files.get(&index)?;
+        Some((crate::disk::part_path(&parts.folder, &self.info_hash, index), *ends))
     }
 
     /// The folder file `index` is in now: `folder`, or the other one for a file in `split`.

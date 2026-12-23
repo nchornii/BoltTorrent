@@ -51,6 +51,8 @@ pub struct PeerStats {
     /// The files (indices in the torrent) of the pieces we fetch from the peer now, or else of
     /// the piece it last asked us for.
     pub files: Vec<usize>,
+    /// BoltTorrent (issue #51): the peer is gone and will be called back in this many seconds.
+    pub reconnect_in: Option<u32>,
 }
 
 /// Of the pieces missing from `ours`, the share `theirs` has; 0 when nothing is missing.
@@ -103,38 +105,29 @@ impl PeerStats {
     pub(crate) fn from_peer(peer: &Peer, total_pieces: usize) -> Self {
         let state = peer.get_state();
         let live = peer.get_live();
-        let progress = if total_pieces == 0 {
-            None
-        } else {
-            live.and_then(|l| l.pieces_have(total_pieces))
-                .map(|pieces_have| pieces_have as f32 / total_pieces as f32)
-        };
         Self {
             incoming: live.is_some_and(|l| l.incoming),
             am_interested: live.is_some_and(|l| l.am_interested),
             peer_choking: live.is_some_and(|l| l.peer_choking),
             peer_interested: live.is_some_and(|l| l.peer_interested),
             am_choking: live.is_some_and(|l| l.am_choking),
-            sources: peer.sources,
+            sources: peer.sources & !super::super::PEER_SOURCE_INCOMING,
             relevance: None,
             files: Vec::new(),
+            reconnect_in: None,
             counters: peer.stats.counters.as_ref().into(),
             state: state.name(),
             conn_kind: live.map(|l| l.connection_kind),
             encrypted: live.is_some_and(|l| l.encrypted),
-            client_name: live.and_then(|l| {
-                l.client_name
-                    .clone()
-                    .or_else(|| client_from_peer_id(l.peer_id))
-            }),
-            progress,
+            client_name: live.and_then(|l| l.client()),
+            progress: live.and_then(|l| l.progress(total_pieces)),
         }
     }
 }
 
 /// "qBittorrent 4.6.5" from an Azureus-style peer id such as `-qB4650-`, for peers that do not
 /// name themselves in the extended handshake.
-fn client_from_peer_id(id: librqbit_core::Id20) -> Option<String> {
+pub(crate) fn client_from_peer_id(id: librqbit_core::Id20) -> Option<String> {
     use librqbit_core::peer_id::{AzureusStyleKind as K, PeerId, try_decode_peer_id};
     let PeerId::AzureusStyle(style) = try_decode_peer_id(id)?;
     let [a, b, c, d] = style.version;

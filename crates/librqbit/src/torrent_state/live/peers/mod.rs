@@ -36,6 +36,13 @@ pub(crate) struct PeerStates {
 /// very many made-up addresses, and every incoming connection is an address of its own.
 pub(crate) const MAX_KNOWN_PEERS: usize = 4000;
 
+/// BoltTorrent: an empty map of a torrent's peers, in 16 parts. dashmap makes four for every processor, 128 on
+/// a computer of 32, and each look over the peers (four a second for every torrent) locks every part and asks
+/// the heap for it, peers or none. Computers of four processors have had 16 all along.
+pub(crate) fn no_peers_yet() -> DashMap<PeerHandle, Peer> {
+    DashMap::with_shard_amount(16)
+}
+
 impl Drop for PeerStates {
     fn drop(&mut self) {
         for (_, p) in std::mem::take(&mut self.states).into_iter() {
@@ -245,7 +252,7 @@ mod tests {
             session_stats: Default::default(),
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
-            states: Default::default(),
+            states: no_peers_yet(),
             no_room_since: Default::default(),
         }
     }

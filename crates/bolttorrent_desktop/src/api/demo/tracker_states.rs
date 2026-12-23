@@ -1,7 +1,7 @@
 //! `--scenario trackers` (issue #36): the torrents of Normal with every state of the tracker
 //! column in sight. One download none of whose trackers answers (the reporter's ISP closes plain
 //! http), one whose trackers are being asked again after failing, one that has asked none yet,
-//! and one without trackers at all.
+//! one whose trackers know different numbers, and one without trackers at all.
 
 use crate::api::types::{Kind, StateName, Torrent};
 
@@ -45,6 +45,33 @@ pub(super) fn set(st: &mut State) {
                 ..Default::default()
             };
         }
+    }
+    // Issue #56: trackers to compare with each other, one of them silent about its numbers.
+    if let Some(t) = picked.next() {
+        let of = |host: &str, seeds, leeches, next| crate::api::Tracker {
+            host: host.into(),
+            seeders: seeds,
+            leechers: leeches,
+            last_ok_secs: Some(600),
+            next_announce_secs: Some(next),
+            contacted: true,
+            sent_peers: Some(12),
+            ..Default::default()
+        };
+        t.trackers = vec![
+            of("bt4.example.net", None, None, 2460),
+            of("open.stealth.si", Some(118), Some(9), 780),
+            crate::api::Tracker {
+                error: Some("tracker timed out after 20 s".into()),
+                ..of("tracker.moeking.example", Some(40), Some(2), 210)
+            },
+            crate::api::Tracker {
+                warning: Some("Please update your client".into()),
+                ..of("tracker.opentrackr.org", Some(1204), Some(37), 1620)
+            },
+            crate::api::Tracker { updating: true, ..of("tracker.torrent.eu.org", Some(96), Some(0), 60) },
+        ];
+        (t.seeders, t.leechers) = (Some(1204), Some(37));
     }
     drop(picked);
     // The waiting download has none (a magnet that never had one, DHT and peers only).

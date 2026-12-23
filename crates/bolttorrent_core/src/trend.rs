@@ -1,7 +1,8 @@
 //! What the speed chart remembers past its half hour of seconds: three hours by ten seconds, a
 //! day by the minute, a week by the quarter of an hour, a month by the hour, with the torrents
 //! that moved the most in each step, and each torrent's upload by the quarter of a day. Kept in
-//! `speeds.json`, so a restart does not empty the chart.
+//! `speeds.json`, so a restart does not empty the chart. What the torrents gave by the calendar
+//! month is there too, for years (`trend/months.rs`).
 //!
 //! A step counts for how many of its seconds BoltTorrent ran: the time it was closed or the
 //! computer slept is a gap, not a zero.
@@ -20,13 +21,16 @@ use chrono::{Local, TimeZone as _};
 use serde::Serialize;
 use serde_json::Value;
 
+mod months;
+pub use months::{BestGiven, MonthGiven};
+
 use crate::{
     status::{History, WindowShare},
     store::{DayTotals, Kind, Seed, write_atomic},
 };
 
 /// How much time the speed chart shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ChartSpan {
     #[default]
     HalfHour,
@@ -142,12 +146,46 @@ pub struct Part<'a> {
 }
 
 /// A torrent's upload by the quarter of a day (`Engine::upload_days`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UploadDays {
     /// Oldest first; the last is the current quarter so far.
     pub quarters: Vec<u64>,
     /// Which quarter the last one is: whole quarters of local time since 1970.
     pub end: u64,
+    /// Since when they are counted.
+    pub since_unix: Option<u64>,
+}
+
+/// When each torrent uploaded last (`Engine::last_uploads`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LastUploads {
+    /// By info hash, to the quarter of a day it was in: that quarter's end, or now. One that is
+    /// not here uploaded nothing since `since_unix`.
+    pub at_unix: HashMap<String, u64>,
+    /// Since when they are counted.
+    pub since_unix: Option<u64>,
+}
+
+/// What a torrent received lately (`Engine::received`): read from what the chart remembers
+/// anyway, so nothing is kept for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Received {
+    /// Each of the last 30 minutes, oldest first; the last runs now.
+    pub minutes: Vec<u64>,
+    /// Each of the last 24 clock hours; the last is this one so far.
+    pub hours: Vec<u64>,
+    /// By the quarter of a day, a month back.
+    pub days: UploadDays,
+    /// It got more than is counted here: a finished step names only the downloads that got the
+    /// most, and in some of them this one was not among those.
+    pub at_least: bool,
+}
+
+/// What each torrent gave in the last days (`Engine::given`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GivenDays {
+    /// Bytes by info hash; one that gave nothing is not here.
+    pub by: HashMap<String, u64>,
     /// Since when they are counted.
     pub since_unix: Option<u64>,
 }
@@ -310,6 +348,7 @@ pub struct Trend {
     /// Each torrent's upload: (quarter of a day, bytes), in the order of time.
     days: HashMap<String, Vec<(u64, u64)>>,
     days_since: Option<u64>,
+    months: months::Months,
     /// The last look.
     last: Option<u64>,
     /// Since when the clock runs without a jump, and for how long BoltTorrent saw it do so.
@@ -329,6 +368,7 @@ impl Default for Trend {
             index: HashMap::new(),
             days: HashMap::new(),
             days_since: None,
+            months: Default::default(),
             last: None,
             run_from: 0,
             run_secs: 0,
@@ -562,6 +602,43 @@ impl Trend {
         }
     }
 
+    /// The month's share of the same upload: `size` is all the torrent's files.
+    pub fn count_month(&mut self, info_hash: &str, name: &str, size: u64, at: u64, up: u64) {
+        let month = months::month_of(self.quarter(at));
+        self.months.add(month, info_hash, name, size, up);
+    }
+
+    /// The first start with the months: the days that are still kept fill them.
+    fn fill_months(&mut self, seeds: &[Seed]) {
+        if std::mem::replace(&mut self.months.known, true) {
+            return;
+        }
+        for seed in seeds {
+            for &(q, up) in self.days.get(&seed.info_hash).into_iter().flatten() {
+                let month = months::month_of(q);
+                self.months.add(month, &seed.info_hash, seed.shown_name(), seed.total_bytes, up);
+            }
+        }
+    }
+
+    /// What the torrents gave by the calendar month, oldest first.
+    pub fn months(&self) -> Vec<MonthGiven> {
+        self.months.all()
+    }
+
+    /// What each torrent gave in the last `days` calendar days, today among them (30 at most),
+    /// and since when they are counted.
+    pub fn given(&self, days: u64, now: u64) -> GivenDays {
+        let today = now.saturating_add_signed(offset_at(now)) / QUARTER / 4;
+        let first = (today + 1).saturating_sub(days) * 4;
+        let by = self.days.iter().filter_map(|(hash, row)| {
+            let from = row.partition_point(|&(q, _)| q < first);
+            let up = row[from..].iter().fold(0u64, |sum, (_, up)| sum.saturating_add(*up));
+            (up > 0).then(|| (hash.clone(), up))
+        });
+        GivenDays { by: by.collect(), since_unix: self.days_since }
+    }
+
     pub fn upload_days(&self, info_hash: &str, now: u64) -> UploadDays {
         let end = now.saturating_add_signed(offset_at(now)) / QUARTER;
         let mut quarters = vec![0; QUARTERS_KEPT];
@@ -575,12 +652,78 @@ impl Trend {
         UploadDays { quarters, end, since_unix: self.days_since }
     }
 
-    /// The torrent left the list: added again, it begins anew.
-    pub fn forget(&mut self, info_hash: &str) {
-        self.days.remove(info_hash);
+    /// When each torrent uploaded last: one look at all of them, for a list to be put in order.
+    pub fn last_uploads(&self, now: u64) -> LastUploads {
+        let offset = offset_at(now);
+        let at_unix = self.days.iter().filter_map(|(hash, days)| {
+            let (q, _) = days.iter().rev().find(|(_, bytes)| *bytes > 0)?;
+            let end = ((q + 1) * QUARTER - 1).saturating_add_signed(-offset);
+            Some((hash.clone(), end.min(now)))
+        });
+        LastUploads { at_unix: at_unix.collect(), since_unix: self.days_since }
+    }
+
+    /// What the torrent received since `since` (when it was added: before that it had another
+    /// life): by the hour of the last day, by the quarter of a day of the last month. The minutes
+    /// are the caller's.
+    pub fn received(&self, info_hash: &str, since: u64, now: u64) -> Received {
+        let who = self.index.get(info_hash).copied();
+        let mut out = Received { hours: vec![0; 24], ..Received::default() };
+        let mut steps = |step: u64, mut take: Box<dyn FnMut(u64, u64) + '_>| {
+            let Some(tier) = self.tier(step) else { return };
+            for s in tier.steps.iter().filter(|s| s.at + step > since && s.at <= now) {
+                let got = match &tier.open {
+                    Some((at, open)) if *at == s.at => who.and_then(|w| open.get(&w)),
+                    _ => {
+                        let mine = s.shares.iter().find(|x| Some(x.who) == who);
+                        let named = s.shares.iter().filter(|x| {
+                            x.down > 0 && self.who.get(x.who as usize).is_some_and(|k| !k.air)
+                        });
+                        out.at_least |= mine.is_none() && named.count() >= DOWN_KEPT;
+                        mine
+                    }
+                };
+                if let Some(share) = got.filter(|x| x.down > 0) {
+                    take(s.at, share.down);
+                }
+            }
+        };
+        let this_hour = now / 3600;
+        steps(60, Box::new(|at, down| {
+            let age = this_hour.saturating_sub(at / 3600) as usize;
+            if let Some(i) = 23usize.checked_sub(age) {
+                out.hours[i] = out.hours[i].saturating_add(down);
+            }
+        }));
+        let end = now.saturating_add_signed(offset_at(now)) / QUARTER;
+        let mut quarters = vec![0u64; QUARTERS_KEPT];
+        steps(3600, Box::new(|at, down| {
+            let q = at.saturating_add_signed(offset_at(at)) / QUARTER;
+            let age = end.saturating_sub(q) as usize;
+            if let Some(i) = (QUARTERS_KEPT - 1).checked_sub(age) {
+                quarters[i] = quarters[i].saturating_add(down);
+            }
+        }));
+        let since_unix = self.tier(3600).and_then(|t| t.steps.front()).map(|s| s.at);
+        out.days = UploadDays { quarters, end, since_unix };
+        out
+    }
+
+    /// The torrent left the list: added again, it begins anew. What was counted of it, for
+    /// `put`; what it gave stays in its months.
+    pub fn take(&mut self, info_hash: &str) -> Vec<(u64, u64)> {
+        self.days.remove(info_hash).unwrap_or_default()
+    }
+
+    /// The torrent is back in the list with what `take` gave.
+    pub fn put(&mut self, info_hash: &str, days: Vec<(u64, u64)>) {
+        if !days.is_empty() {
+            self.days.insert(info_hash.to_owned(), days);
+        }
     }
 
     pub(crate) fn keep_only(&mut self, seeds: &[Seed]) {
+        self.fill_months(seeds);
         let there: std::collections::HashSet<&str> =
             seeds.iter().map(|s| s.info_hash.as_str()).collect();
         self.days.retain(|hash, _| there.contains(hash.as_str()));
@@ -843,6 +986,7 @@ impl Trend {
             tier.steps = steps.into();
         }
         out.days_since = doc.get("days_since").and_then(Value::as_u64);
+        out.months = months::Months::from_doc(doc.get("months"));
         for (hash, v) in doc.get("days").and_then(Value::as_object).into_iter().flatten() {
             let Some(row) = numbers(v) else {
                 continue;
@@ -879,8 +1023,11 @@ impl Trend {
             days_since: Option<u64>,
             /// A torrent's first quarter of a day, then KiB in it and in each after it.
             days: BTreeMap<&'a str, Vec<u64>>,
+            /// `trend/months.rs`.
+            months: Value,
         }
         self.pack();
+        let months = std::mem::take(&mut self.months).doc();
         let tiers = self
             .tiers
             .iter()
@@ -932,6 +1079,7 @@ impl Trend {
             tiers,
             days_since: self.days_since,
             days,
+            months,
         };
         serde_json::to_vec(&doc).unwrap_or_default()
     }

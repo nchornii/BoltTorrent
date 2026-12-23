@@ -47,10 +47,10 @@ pub fn b64_decode(text: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let digest = crypto_hash::digest(crypto_hash::Algorithm::SHA256, bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
+    use sha1w::ISha256 as _;
+    let mut h = sha1w::Sha256::new();
+    h.update(bytes);
+    h.finish()
 }
 
 /// `<base32 of the hash>.b32.i2p`

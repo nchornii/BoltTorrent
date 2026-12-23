@@ -2,7 +2,6 @@
 //! (stop, remove, remove with files, super seeding), "match all", the inactive seeding time,
 //! Air's own limits, and the queue's extras (slow torrents, maximum active torrents). Everything
 //! runs on loopback like `controls.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

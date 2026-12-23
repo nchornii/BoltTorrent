@@ -1,0 +1,60 @@
+// fold
+"use strict";
+// Share a folder by link. It begins with a folder of one's own. Beats (a round of 10.5 s):
+//  0.25 a folder is carried in, the window says what would happen: Share this folder · 1.15 let go: the window closes round it, "128 files, 23.4 GB"
+//  2.30 Enter · 2.34 the move of this film: the name stays where it is, and what stands before it turns from the place on this disk into the link: D:\Photos\ goes, magnet:?… comes (0.6 s)
+//  3.60 Copy the link is pressed: "Copied" · 4.05 the link flies over to the friend and drains into a row there; the window lies down as a row of the list
+//  5.00 both bars run in step, what one sends the other gets · 8.20 the friend has it · 9.3 both leave · 10.2 still
+{
+  const D = 10.5, DROP = 1.15, ENTER = 2.3, TURN = 2.34, COPY = 3.6, FLY = 4.05, LAND = FLY + .55, IN = 4.2, LAY = IN + .5, RUN = 5, FULL = 8.2, OUT = 9.3, NAME_ = "Summer-2026", PRE = "D:\\Photos\\", LNK = PHONE ? "magnet:?…&dn=" : "magnet:?xt=urn:btih:9f3c…&dn=";
+  const TOP = 24, MW = PHONE ? 300 : 408, MH = PHONE ? 158 : 160, FX = PHONE ? 0 : 432, FW_ = PHONE ? 300 : 248, FY = PHONE ? TOP + MH + 34 : TOP, FH = PHONE ? 84 : MH, H = PHONE ? FY + FH : TOP + MH + 1;
+  const rate = t => clamp(seg(t, RUN, FULL) * .8 + io(t, RUN, FULL) * .2), LAST = FULL - .42, told = t => t >= LAST - .01 ? 1 : rate(t), gb = t => (23.4 * told(t)).toFixed(1), SENT = [["23.4 GB · 128 files"], ...follow(t => `sent ${gb(t)} GB · 1 peer`, RUN + .3, LAST, .5).map((e, i) => i ? e : [RUN + .3, e[0]])], GOT = [["23.4 GB · 128 files"], ...follow(t => `${gb(t)} of 23.4 GB`, RUN + .3, LAST, .5).map((e, i) => i ? e : [RUN + .3, e[0]]), [FULL, "downloaded · 23.4 GB"]];
+  const pack = t => path2([[0, PHONE ? 60 : 210, H + 40], [DROP - .05, PHONE ? 118 : 178, TOP + 86, .95, -.16]], t), BOX = [18, 48, MW - 36, 44, 10];
+  // a folder in the hand and in its field: the same thing
+  function folder(g, t, x, y, w, h, air) {
+    const e = io(t, TURN, TURN + .6), S = PHONE ? 12.6 : 13.4, nx = PHONE ? 92 : 214, a1 = wd(g, PRE, S, 600), a2 = wd(g, LNK, PHONE ? 11.4 : 12.6), a = clamp(1 - air * 1.5), hx = 40, at0 = lerp(hx, hx + a1, a), n = lerp(at0, PHONE ? hx - 24 + a2 : hx - 24 + a2, e);
+    lifted(g, 0, 0, w, h, 10, mix(LIFT, C.list, 1 - air), air, { b: 20, dy: 9 }); rr(g, .5, .5, w - 1, h - 1, 9.5, null, { line: mix(C.line2, C.acc, e), lw: 1 }); if (e < 1) turned(g, 21, h / 2, 0, 1 - e, 1 - e, () => icon(g, "folder", 0, 0, 18, mix(C.t2, C.acc, air), { lw: 2 }));
+    clip(g, 2, 0, w - 4, h, 0, () => {
+      const by = lerp(h / 2 - 3.6, h / 2 + 4.6, e), cut = Math.min(1, e * 1.7), come = seg(e, .35, 1);
+      if (a > .01 && cut < 1) clip(g, hx, 0, Math.max(0, n - hx) , h, 0, () => say(g, PRE, n - a1, by - 14 * smooth(cut), S, C.t2, { w: 600, a: a * (1 - cut) }));
+      if (come > 0) clip(g, 14, 0, Math.max(0, n - 14), h, 0, () => say(g, LNK, n - a2, by + 14 * (1 - smooth(come)), PHONE ? 11.4 : 12.6, C.t2, { a: come }));
+      say(g, NAME_, n, by, S, C.text, { w: 600 }); say(g, PHONE ? "128 files, 23.4 GB" : "128 files, 23.4 GB", hx, h / 2 + 13.6 + 10 * io(t, TURN, TURN + .2), 11.8, C.t2, { w: 400, a: 1 - io(t, TURN, TURN + .2) });
+    });
+  }
+  // a row of this window: narrow, so its bar stands closer to the value
+  const mrow = (g, t, o) => { frow(g, MW, t, { ...o, f: PHONE ? o.f : undefined }); if (!PHONE) flowBar(g, MW - 14 - 88 - 84, 26, 84, o.f, 0, o.fc || C.fill, 6, o.tr || C.track); };
+  const kcap = (g, w, s, p) => { const dy = 3.5 * p, two = NIGHT ? ["#484951", "#141517", C.text] : ["#ffffff", "#b9b6ad", C.text]; lifted(g, -w / 2, -21, w, 44, 10, mix(two[1], "#8e970f", p), .7, { b: 14, dy: 5 }); rr(g, -w / 2, -21 + dy, w, 40, 10, mix(two[0], LEMON, p)); if (!NIGHT && p < 1) rr(g, -w / 2 + .5, -20.5 + dy, w - 1, 39, 9.5, null, { line: "#c9c6bd", lw: 1 }); say(g, s, 0, 4.4 + dy, 15.5, mix(two[2], "#151600", p), { al: "center", w: 600 }); };
+  const who = (g, x, y, ic, s) => { icon(g, ic, x + 8, y - 4.4, 15, C.t2); say(g, s, x + 22, y, 12.6, C.t2, { w: 600 }); };
+  inner({ title: "A folder is dropped on the window. Enter: its path turns into a link, the name stays in its place. The link is copied and flies to a friend, whose BoltTorrent downloads the folder straight from this computer, both bars run in step", dur: D, from: .5, calm: 3.35, h: H, draw(g, t, w) {
+    const q = spring(t - DROP, 1.7, .86), d = io(t, IN, LAY), over = io(t, .55, .8), carry = t < DROP, leave = into(t, OUT, OUT + .4), ts = still(t);
+    who(g, 1, 12, "monitor", "Your computer"); who(g, FX + 1, FY - 12, "user", "Mia's computer");
+    // this window: its list, and the row it gets
+    g.save(); g.translate(0, TOP); listBox(g, MW, MH, () => { const mine = give(t, IN + .06, 0, 1.9, .86) - give(t, OUT + .1, 0, 2.1, .95); REST4.slice(0, 3).forEach((r, i) => { const y = (i + mine) * RH + thud(t, LAY, i, 2.4); if (y < MH) { g.save(); g.translate(0, y); mrow(g, t, { ...r, sub: PHONE ? r.sub.split(" · ")[0] : r.sub }); rowLine(g, MW); g.restore(); } });
+      if (t >= LAY && t < OUT + .42) { g.save(); g.translate((MW + 20) * leave, 0); mrow(g, t, { n: NAME_, sub: PHONE ? SENT.map(e => e.map(v => typeof v === "string" ? v.replace(" · 1 peer", "").replace(" · 128 files", "") : v)) : SENT, f: rate(t), fc: C.acc, tr: C.line2, bg: C.hov, mark: io(t, LAY, LAY + .16), right: [["—"], [RUN, "↑ 6.8 MB/s"], [RUN + .6, "↑ 18.4 MB/s"], [FULL, "—"]], sg: [[0, UPL, C.acc]] }); rowLine(g, MW); g.restore(); }
+      const v = Math.max(over, 0) * (1 - io(t, IN, IN + .3)); if (v > .01) { g.fillStyle = mix2(v); g.fillRect(0, 0, MW, MH); }
+      // what would happen
+      const z = over * (1 - io(t, DROP, DROP + .16)); if (z > .01) { g.save(); g.globalAlpha *= clamp(z * 6); const s = lerp(.92, 1, z); turned(g, MW / 2, MH / 2, 0, s, s, () => { rr(g, -MW / 2 + 9, -MH / 2 + 9, MW - 18, MH - 18, 11, NIGHT ? "#24260f" : "#fbfaf7"); g.setLineDash([7, 6]); rr(g, -MW / 2 + 9.5, -MH / 2 + 9.5, MW - 19, MH - 19, 11, null, { line: C.acc, lw: 1.6 }); g.setLineDash([]); icon(g, "link", -MW / 2 + 38, -MH / 2 + 36, 20, C.acc, { lw: 2.1 }); say(g, "Share this folder", -MW / 2 + 56, -MH / 2 + 41.4, 15, C.text, { w: 600 }); }); g.restore(); }
+    }); g.restore();
+    // the friend's window
+    g.save(); g.translate(FX, FY); const push = thud(t, LAND, 0, 2); g.translate(0, push); listBox(g, FW_, FH, () => { if (t < LAND || t > OUT + .3) say(g, "No torrents yet", FW_ / 2, FH / 2 + 4.4, 12.6, C.t3, { al: "center", a: t < LAND ? 1 : io(t, OUT + .3, OUT + .5) });
+      if (t >= LAND && t < OUT + .42) { const run = io(t, LAND + .34, LAND + .6), e = io(t, LAND + .08, LAND + .46), edge = lerp(FW_ - 10, 3, e), cy = FH / 2, y0 = cy - 34, mv = io(t, LAND + .1, LAND + .5), ny = lerp(cy + 4.6, y0 + 15, mv); g.save(); g.translate(0, (FH + 20) * leave); g.fillStyle = C.hov; g.fillRect(0, 0, FW_, FH);
+        clip(g, edge, 0, FW_, FH, 0, () => { say(g, NAME_, 40, ny, 13.5, C.text, { w: 600 }); sign(g, [[0, DOWN, C.acc], [FULL, DONE, C.acc]], t, 20, ny - 4.6, 17); val(g, [[""], [LAND + .5, "0%"], ...follow(t => Math.round(100 * told(t)) + "%", RUN + .3, LAST, .5).map((e, i) => i ? e : [RUN + .3, e[0]])], t, FW_ - 13, y0 + 15, 12.6, C.text, { al: "right" }); });
+        if (run > 0) { const bw = (FW_ - 26) * run; rr(g, 13, y0 + 32, bw, 6, 3, C.track); clip(g, 13, y0 + 32, bw, 6, 3, () => { g.fillStyle = C.acc; g.fillRect(13, y0 + 32, (FW_ - 26) * rate(t), 6); }); g.save(); g.globalAlpha *= run; val(g, GOT, t, 13, y0 + 58, 12, C.t2, { w: 400, track: -.006 }); g.restore(); }
+        rr(g, lerp(7, 0, io(e, .5, 1)), lerp(cy - 16, cy - 14, e), Math.max(3, edge - lerp(7, 0, io(e, .5, 1))), lerp(32, 28, e), lerp(9, 1.5, seg(e, .8, 1)), C.acc); if (e < .97) clip(g, 7, cy - 18, Math.max(0, edge - 8), 36, 8, () => { icon(g, "link", 20, ny - 4.6, 15, C.onacc, { lw: 2.2 }); say(g, NAME_, 40, ny, 13.5, C.onacc, { w: 600 }); }); g.restore(); } }); g.restore();
+    // the dialog round the folder; at the end it lies down as a row
+    if (t > DROP && t < LAY) { const k = clamp(q), DLG = [8, 6, MW - 16, MH - 12, 13], R = [0, 0, MW, RH, 0], P0 = pack(DROP), B0 = [P0[0] - 86, P0[1] - TOP - 26, 172, 44, 11], b = B0.map((v, i) => lerp(lerp(v, DLG[i], q), R[i], d)), [x, y, bw, bh, r] = b, inn = 1 - io(t, IN, IN + .18); g.save(); g.translate(x, TOP + y); lifted(g, 0, 0, bw, bh, r, mix(C.card, C.hov, d), k * (1 - d)); rr(g, .5, .5, bw - 1, bh - 1, Math.max(0, r - .5), null, { line: mix(C.line2, C.hov, d), lw: 1 });
+      clip(g, 0, 0, bw, bh, r, () => { g.save(); g.globalAlpha *= clamp(k * 1.6 - .5) * inn; fig(g, [["Share a folder or file"], [TURN + .1, "The link is ready"]], t, 18, 30, 15.5, C.text, { w: 600, fam: "InterDisplay" }); icon(g, "close", bw - 22, 25, 14, C.t2);
+          // its main button: the same place, another word
+          const bw2 = PHONE ? 134 : 140, by = 108 + 26 * (1 - k), p = Math.max(tap(t, ENTER), tap(t, COPY)), hv = hover(t, COPY) * (1 - io(t, COPY + .5, COPY + .7)), a = 1 - io(t, TURN, TURN + .12), b1 = out(t, TURN + .16, TURN + .4) * (1 - io(t, COPY + .03, COPY + .13)), c1 = out(t, COPY + .13, COPY + .34), X = bw - 18 - bw2 / 2; turned(g, X, by + 16, 0, 1 - .05 * p, 1 - .05 * p, () => { rr(g, -bw2 / 2, -16, bw2, 32, 8, main(hv, p)); const w_ = (s, ic, v) => { if (v < .02) return; const tw = wd(g, s, 13, 600) + 21; g.save(); g.globalAlpha *= v; g.translate(0, 9 * (1 - v)); icon(g, ic, -tw / 2 + 7, 0, 14.5, C.onacc, { lw: 2.2 }); say(g, s, -tw / 2 + 21, 4.7, 13, C.onacc, { w: 600 }); g.restore(); }; w_("Create the link", "link", a); w_("Copy the link", "copy", b1); w_("Copied", "check", c1); });
+          if (!PHONE) { say(g, "Send it to your friend.", 18, by + 20.5, 12.2, C.t2, { w: 400, a: io(t, TURN + .3, TURN + .6) }); } g.restore();
+        if (t > IN + .18) { g.save(); g.globalAlpha *= io(t, IN + .18, IN + .36); say(g, NAME_, TX, 22, 13.5, C.text, { w: 600 }); icon(g, UPL, 23, 26, 18, C.acc); g.restore(); } }); g.restore();
+      const f = [lerp(B0[0], x + BOX[0] - 8, q), lerp(B0[1], y + BOX[1] - 6, q), lerp(B0[2], DLG[2] - 2 * (BOX[0] - 8) , q), 44]; if (inn > .02) { g.save(); g.globalAlpha *= inn; g.translate(f[0], TOP + f[1]); folder(g, t, 0, 0, f[2], 44, 1 - k); g.restore(); } }
+    // the link on its way
+    if (t > FLY && t < LAND) { const e = io(t, FLY, LAND), x0 = 18, y0 = TOP + 48, W0 = MW - 36, A = [x0, y0, W0, 44], B = [FX + 7, FY + FH / 2 - 16, FW_ - 17, 32], b = A.map((v, i) => lerp(v, B[i], i === 2 ? io(t, FLY, LAND - .1) : e)), arc = PHONE ? 0 : 20 * Math.sin(Math.PI * e), a2 = wd(g, "…&dn=", 12.6); g.save(); g.translate(b[0], b[1] - arc); turned(g, b[2] / 2, b[3] / 2, .03 * Math.sin(Math.PI * e), 1, 1, () => { g.translate(-b[2] / 2, -b[3] / 2); const col = io(t, FLY, FLY + .13), nx = lerp(34 + a2, 33, io(e, .1, .8)); lifted(g, 0, 0, b[2], b[3], 9, mix(C.list, C.acc, col), 1, { b: 18, dy: 7 }); clip(g, 0, 0, b[2], b[3], 9, () => { icon(g, "link", lerp(18, 13, e), b[3] / 2, 15, C.onacc, { lw: 2.2, a: col }); if (nx > 34) clip(g, 32, 0, nx - 32, b[3], 0, () => say(g, "…&dn=", nx - a2, b[3] / 2 + 4.6, 12.6, mix(C.onacc, C.acc, .35))); say(g, NAME_, nx, b[3] / 2 + 4.6, 13.5, mix(C.text, C.onacc, col), { w: 600 }); }); }); g.restore(); }
+    // hands
+    if (carry) { const [x, y] = pack(t); g.save(); g.translate(x - 86, y - 26); turned(g, 86, 22, -.03 * (1 - io(t, DROP - .3, DROP)), 1, 1, () => { g.translate(-86, -22); folder(g, t, 0, 0, 172, 44, 1); }); g.restore(); }
+    const kk = spring(t - 1.6, 2.2, .84) * (1 - into(t, ENTER + .16, ENTER + .36)), kp = io(t, ENTER - .06, ENTER) * (1 - io(t, ENTER + .08, ENTER + .22)); if (kk > .01 && t < 3) okey(g, PHONE ? 64 : 78, TOP + 128 + (1 - kk) * 60, 1, () => kcap(g, 92, "Enter", kp));
+    const bx = MW - 8 - 18 - 28, by = TOP + 6 + 108 + 21; ptr(g, t, [[0, pack(0)[0] + 30, pack(0)[1] + 8], [DROP - .05, pack(DROP)[0] + 30, pack(DROP)[1] + 8, .95, -.16], [1.9, PHONE ? 270 : 372, H + 30, .7, -.1], [2.6, PHONE ? 270 : 372, H + 30, .1], [COPY - .35, bx, by, .7, .14], [5, PHONE ? 292 : 420, H + 44, .8, .1]], { s: PS, press: [[.02, DROP], COPY], show: t => t < 5.05 });
+  } });
+  function mix2(v) { return dark_(VEIL * v); }
+}

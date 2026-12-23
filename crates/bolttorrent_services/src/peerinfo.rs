@@ -478,7 +478,11 @@ pub(crate) mod tests {
         let state = crate::testserver::offline_state(dir.path());
         let mut snap = (*state.engine.snapshot()).clone();
         let row = |hash: &str, kind| bolttorrent_core::TorrentRow {
-            info_hash: hash.into(),
+            record: bolttorrent_core::TorrentRecord {
+                info_hash: hash.into(),
+                ..Default::default()
+            }
+            .into(),
             kind,
             ..Default::default()
         };

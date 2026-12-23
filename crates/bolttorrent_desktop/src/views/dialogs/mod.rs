@@ -10,28 +10,32 @@ pub mod add_peers;
 pub mod confirm;
 pub mod create;
 pub mod edit;
+pub mod enter;
 pub mod gate;
 pub mod health;
 pub mod links;
 pub mod lock;
 pub mod logs;
+pub mod logs_events;
 pub mod logs_peers;
+pub mod logs_report;
 pub mod quick;
 pub mod remove;
 pub mod replace_trackers;
 pub mod session_stats;
 pub mod settings_file;
+pub mod space;
+pub mod speeds;
 pub mod thumb;
+pub mod again;
 pub mod use_folder;
 
 use crate::theme::KeyStop as _;
-use std::{collections::HashSet, path::PathBuf, rc::Rc};
+use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc};
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Anchor, AnyElement, AnyView, App, AsyncApp, Bounds, Context, Div, Entity, FocusHandle,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent,
+    Anchor, AnyElement, App, AsyncApp, Bounds, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, PathPromptOptions, Pixels, Point, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, WeakEntity, Window, anchored, canvas, deferred, div,
     prelude::FluentBuilder as _, px,
@@ -40,7 +44,8 @@ use gpui_kit::{
 use crate::{
     api::{Kind, Torrent},
     app::CloseTop,
-    i18n::{L, Lang, lang},
+    chrome::Corners as _,
+    i18n::{L, Lf},
     model::{AppModel, ToastTone},
     motion::{self, Presence},
     theme::{self, Palette, glyph, size as sz},
@@ -70,7 +75,7 @@ pub fn rich(parts: &[(&str, Option<(Hsla, FontWeight)>)], base: Hsla) -> gpui_ki
             len: s.len(),
             font: gpui_kit::Font {
                 weight,
-                ..gpui_kit::font(theme::font_text())
+                ..theme::font_of(theme::font_text())
             },
             color,
             background_color: None,
@@ -206,6 +211,15 @@ pub fn focus_later<V: 'static>(h: FocusHandle, window: &mut Window, cx: &mut Con
     window.defer(cx, move |window, cx| window.focus(&h, cx));
 }
 
+/// How wide a dialog is, by what it is: a question, a form of a few boxes, a list or a card with
+/// a long path, the windows with a table (the log, Health) and those with two columns (Search,
+/// RSS).
+pub const QUESTION_W: f32 = 460.;
+pub const FORM_W: f32 = 560.;
+pub const LIST_W: f32 = 640.;
+pub const TABLE_W: f32 = 980.;
+pub const WINDOW_W: f32 = 1100.;
+
 /// The parts of one dialog (`Dialog` of Dialog.tsx).
 pub struct Frame {
     pub id: &'static str,
@@ -318,38 +332,6 @@ pub fn clear_row(
     })
 }
 
-/// «Очистить всё» of a journal: asks `question` first, with what clearing does and does not do
-/// (`text`), then `run` clears the rows that were shown when the button was drawn (new ones
-/// that come while the question is open stay).
-pub fn clear_all(
-    id: &'static str,
-    label: &'static str,
-    question: &'static str,
-    text: &'static str,
-    model: Entity<AppModel>,
-    run: crate::model::ToastRun,
-    p: &Palette,
-) -> Stateful<Div> {
-    use crate::views::session_ctl::{Confirm, ask};
-
-    btn(id, Btn::Caution, Size::Sm, Some(glyph::DELETE), label, false, p).on_click(
-        move |_, _, cx| {
-            let run = run.clone();
-            model.update(cx, |m, cx| {
-                let question = Confirm {
-                    title: question.into(),
-                    text: text.into(),
-                    ok: L("Clear", "Очистить").into(),
-                    danger: true,
-                    other: None,
-                    run,
-                };
-                ask(m, question, cx);
-            });
-        },
-    )
-}
-
 /// An icon button `visual` px to the eye on a `hit` px target: the target grows into the free
 /// space around it (negative margins keep the layout), the shades show on the visible square.
 #[allow(clippy::too_many_arguments)]
@@ -394,6 +376,28 @@ pub fn icon_button(
         )
 }
 
+/// A small round button at the end of a chip: its cross, a plus.
+pub fn chip_sign(id: String, icon: &'static str, words: &'static str, p: &Palette) -> Stateful<Div> {
+    let (over, press, ink) = (p.raise_3, theme::mix(p.raise_3, p.text, 0.88), p.text);
+    let name = id.clone();
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || name)
+        .flex_shrink_0()
+        .size(px(20.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .key_stop()
+        .text_color(p.text_3)
+        .hover(move |s| s.bg(over).text_color(ink))
+        .active(move |s| s.bg(press).text_color(ink))
+        .child(theme::svg_icon_inherit(icon, 12.))
+        .tooltip(tip(words))
+}
+
 /// The close button of a dialog's header: 30 px to the eye, a 40 px target (the free corner
 /// around it allows it), the same shades as the quiet buttons.
 pub fn close_button(id: SharedString, p: &Palette) -> Stateful<Div> {
@@ -415,7 +419,7 @@ pub fn close_button(id: SharedString, p: &Palette) -> Stateful<Div> {
 /// `.smoke` that only dims: no clicks, nothing behind it held back. A dialog on its way out
 /// leaves it so the window answers at once.
 pub fn smoke_still(p: &Palette) -> Div {
-    div().absolute().top_0().left_0().size_full().bg(p.smoke)
+    div().absolute().top_0().left_0().size_full().bg(p.smoke).main_corners()
 }
 
 /// A cover over a card on its way out: the card's buttons take no clicks, no hover, no wheel.
@@ -443,7 +447,7 @@ pub fn dialog<V: 'static>(
     cx: &mut Context<V>,
     close: OnClose<V>,
 ) -> AnyElement {
-    dialog_with(f, None, focus, p, window, cx, close, None)
+    dialog_with(f, None, None, focus, p, window, cx, close, None)
 }
 
 /// `dialog` with a button in its header, left of the close button.
@@ -456,13 +460,61 @@ pub fn dialog_acting<V: 'static>(
     cx: &mut Context<V>,
     close: OnClose<V>,
 ) -> AnyElement {
-    dialog_with(f, Some(act), focus, p, window, cx, close, None)
+    dialog_with(f, Some(act), None, focus, p, window, cx, close, None)
+}
+
+/// Where the foot of a dialog stands. A dialog stands in the middle of the window and grows both
+/// ways with what it holds; one whose content comes while the pointer is on its button keeps its
+/// foot in place instead and grows upward (the files of a link, found at last).
+#[derive(Clone, Default)]
+pub struct Foot(Rc<Cell<Option<(Pixels, Pixels)>>>);
+
+impl Foot {
+    /// The foot, if the window is as high as it was then.
+    fn at(&self, window: &Window) -> Option<Pixels> {
+        let h = crate::chrome::room(window).height;
+        self.0.get().filter(|x| x.0 == h).map(|x| x.1)
+    }
+
+    /// Remembers where the foot of the card it is put into was drawn.
+    fn probe(&self) -> impl IntoElement + use<> {
+        let at = self.0.clone();
+        canvas(
+            // Inside the card's hairline.
+            move |b, window, _| {
+                let foot = crate::chrome::inside(b.bottom_left(), window).y;
+                at.set(Some((crate::chrome::room(window).height, foot + px(1.))))
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
+/// `dialog` that keeps its foot where it stood when `stays` began to hold; `act`: a button in its
+/// header, as in `dialog_acting`.
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_on_foot<V: 'static>(
+    f: Frame,
+    act: Option<AnyElement>,
+    (foot, stays): (&Foot, bool),
+    focus: &FocusHandle,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    close: OnClose<V>,
+) -> AnyElement {
+    dialog_with(f, act, Some((foot, stays)), focus, p, window, cx, close, None)
 }
 
 /// `dialog` for a question (remove, quit, check again): Enter answers it with its main button
-/// `ok`, destructive or not, as Windows' own dialogs do; but only while the dialog itself has
-/// the focus (it takes it when it opens), not from a text box or a button Tab moved to (a
-/// focused button presses itself with Enter or Space).
+/// `ok`, but only while the dialog itself or a tick in it has the focus (the dialog takes it when
+/// it opens), not from a text box or a button Tab moved to (a focused button presses itself with
+/// Enter or Space), and not a key still held since it opened the question. What deletes for good
+/// is no `question`: it takes a press of the button.
 pub fn question<V: 'static>(
     f: Frame,
     focus: &FocusHandle,
@@ -472,13 +524,14 @@ pub fn question<V: 'static>(
     close: OnClose<V>,
     ok: OnClose<V>,
 ) -> AnyElement {
-    dialog_with(f, None, focus, p, window, cx, close, Some(ok))
+    dialog_with(f, None, None, focus, p, window, cx, close, Some(ok))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dialog_with<V: 'static>(
     f: Frame,
     act: Option<AnyElement>,
+    foot: Option<(&Foot, bool)>,
     focus: &FocusHandle,
     p: &Palette,
     window: &mut Window,
@@ -486,16 +539,163 @@ fn dialog_with<V: 'static>(
     close: OnClose<V>,
     ok: Option<OnClose<V>>,
 ) -> AnyElement {
+    let (close, ok) = (of_view(close, cx), ok.map(|ok| of_view(ok, cx)));
+    dialog_card(f, act, foot, focus, p, window, cx, close, ok)
+}
+
+/// What a press does, with the view it does it to inside.
+type Does = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// `does` with its view: what draws a dialog is compiled once then, not anew for every view that
+/// has one (70 KB each, nineteen times).
+fn of_view<V: 'static>(does: OnClose<V>, cx: &mut Context<V>) -> Does {
+    let run = cx.listener(move |this, _: &(), window, cx| does(this, window, cx));
+    Rc::new(move |window, cx| run(&(), window, cx))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dialog_card(
+    f: Frame,
+    act: Option<AnyElement>,
+    foot: Option<(&Foot, bool)>,
+    focus: &FocusHandle,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+    close: Does,
+    ok: Option<Does>,
+) -> AnyElement {
     let id = f.id;
-    let At { v, leaving } = f.at;
+    let at = f.at;
+    let At { v, leaving } = at;
+    let width = f.width;
     let (c1, c2, c3, c4) = (close.clone(), close.clone(), close.clone(), close);
     let caps = crate::chrome::captions();
-    let max_h = (window.viewport_size().height - px(dialog_top() + DIALOG_EDGE)).max(px(200.));
-    let body_scrolls = f.body_scrolls;
+    let window_h = crate::chrome::room(window).height;
+    let held = foot.filter(|x| x.1).and_then(|x| x.0.at(window));
+    let below = held.map_or(px(DIALOG_EDGE), |y| window_h - y);
+    let max_h = (window_h - px(dialog_top()) - below).max(px(200.));
+    // Read while nothing holds it, and only where it stands: on its way in it is still rising.
+    let probe = foot.filter(|x| !x.1 && v >= 1.).map(|x| x.0.probe());
+    let close_button = close_button(SharedString::from(format!("{id}-close")), p)
+        .debug_selector(move || format!("{id}-close"))
+        .on_click(move |_, window, cx| c1(window, cx));
+    let parts = parts(f, act, Some(close_button), p, window, cx);
+    let card = div()
+        .id(SharedString::from(format!("{id}-dlg")))
+        .when(!leaving, |this| {
+            this.track_focus(focus)
+                .on_action(move |_: &CloseTop, window, cx| c2(window, cx))
+        })
+        .when_some(ok.filter(|_| !leaving), |this, ok| {
+            let card = focus.clone();
+            let from_tick = ok.clone();
+            this.on_action(move |_: &enter::PressMain, window, cx| from_tick(window, cx))
+                .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    let k = &e.keystroke;
+                    if k.key == "enter" && !k.modifiers.modified() && !e.is_held && card.is_focused(window) {
+                        cx.stop_propagation();
+                        ok(window, cx);
+                    }
+                })
+        })
+        .relative()
+        .occlude()
+        .w(px(width))
+        .min_w_0()
+        .max_w_full()
+        .max_h(max_h)
+        .flex()
+        .flex_col()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.line_2)
+        .rounded(theme::r(14.))
+        .overflow_hidden()
+        .shadow(p.shadow())
+        .text_size(theme::fs(14.))
+        .line_height(theme::fs(20.))
+        .text_color(p.text)
+        .children(parts)
+        .children(probe)
+        .when(leaving, |this| this.child(inert_cover(id)));
+    // Tab and Shift+Tab go round the card's boxes, never to one of the window under the smoke.
+    let card = if leaving {
+        card_at(card, at).into_any_element()
+    } else {
+        let id = SharedString::from(format!("{id}-dlg"));
+        card_at(
+            gpui_kit::base::FocusTrapElement::focus_trap(card, id, focus),
+            at,
+        )
+        .into_any_element()
+    };
+    let smoke = if leaving {
+        smoke_still(p)
+    } else {
+        smoke(id, p)
+            // Clicks on the smoke close the dialog; the window buttons keep working.
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-out-bar")))
+                    .absolute()
+                    .top_0()
+                    .left(px(crate::chrome::captions_left()))
+                    .right(px(caps))
+                    .h(px(sz::title_bar()))
+                    .on_click(move |_, window, cx| c3(window, cx)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-out")))
+                    .absolute()
+                    .top(px(sz::title_bar()))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_click(move |_, window, cx| c4(window, cx)),
+            )
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(smoke.opacity(v))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .when(held.is_some(), |d| d.items_end())
+                .justify_center()
+                .pt(px(dialog_top()))
+                .px(px(DIALOG_EDGE))
+                .pb(below)
+                .child(card),
+        )
+        .into_any_element()
+}
+
+/// What a dialog is made of, wherever it stands: its name, what is in it, its buttons. `close`: the
+/// button that closes it; none where its window has one.
+fn parts(
+    f: Frame,
+    act: Option<AnyElement>,
+    close: Option<Stateful<Div>>,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let id = f.id;
+    let apart = close.is_none();
     // The scroll of a body the dialog scrolls itself: kept while the dialog is drawn, so its
     // thumb shows how much is below (a short window, bigger text); a new opening starts at
     // the top.
-    let body_scroll = (!body_scrolls).then(|| {
+    let body_scroll = (!f.body_scrolls).then(|| {
         window
             .use_keyed_state(
                 SharedString::from(format!("{id}-body-scroll")),
@@ -510,7 +710,8 @@ fn dialog_with<V: 'static>(
         .items_start()
         .justify_between()
         .gap(px(12.))
-        .pt(px(20.))
+        // Under the bar of a window of its own less air is enough.
+        .pt(px(if apart { 6. } else { 20. }))
         .pr(px(20.))
         .pb(px(4.))
         .pl(px(24.))
@@ -527,6 +728,9 @@ fn dialog_with<V: 'static>(
                         .line_height(theme::fs(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
+                        // A torrent's name, where that is the title, may take two lines.
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .child(f.title),
                 )
                 .when_some(f.sub, |this, sub| {
@@ -545,151 +749,83 @@ fn dialog_with<V: 'static>(
                 }),
         )
         .children(act)
-        .child(
-            close_button(SharedString::from(format!("{id}-close")), p)
-                .on_click(cx.listener(move |this, _, window, cx| c1(this, window, cx))),
-        );
+        .children(close);
+    let body = match body_scroll {
+        None => div()
+            .id(SharedString::from(format!("{id}-c")))
+            // A card is as high as what is in it; in a window of its own the buttons stand at the
+            // foot of that.
+            .map(|d| if apart { d.flex_1() } else { d.flex_shrink(1.) })
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(f.body)
+            .into_any_element(),
+        Some(scroll) => div()
+            .relative()
+            .flex_shrink(1.)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-c")))
+                    .track_scroll(&scroll)
+                    .key_scroll(&scroll)
+                    .flex_shrink(1.)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(24.))
+                    .py(px(8.))
+                    .child(f.body),
+            )
+            .children(scroll_thumb(&scroll, p.line_2))
+            .into_any_element(),
+    };
+    let footer = f.footer.map(|footer| {
+        let foot = div().flex_shrink_0().bg(p.bg_2);
+        let foot = if apart { foot.window_bottom(window) } else { foot.rounded_b(theme::r_in(14., 1.)) };
+        foot.border_t_1()
+            .border_color(p.line)
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(10.))
+            .pt(px(14.))
+            .px(px(24.))
+            .pb(px(16.))
+            .children(footer)
+            .into_any_element()
+    });
+    [header.into_any_element(), body].into_iter().chain(footer).collect()
+}
+
+/// `dialog_acting` with a window to itself (`views::add_window`): the same parts, without the card,
+/// its shadow and the smoke, and without the close button, which the window has. It fills what it
+/// is put into.
+pub fn dialog_apart<V: 'static>(
+    f: Frame,
+    act: Option<AnyElement>,
+    focus: &FocusHandle,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    close: OnClose<V>,
+) -> AnyElement {
+    let close = of_view(close, cx);
+    let id = SharedString::from(format!("{}-dlg", f.id));
     let card = div()
-        .id(SharedString::from(format!("{id}-dlg")))
-        .when(!leaving, |this| {
-            this.track_focus(focus)
-                .on_action(cx.listener(move |this, _: &CloseTop, window, cx| c2(this, window, cx)))
-        })
-        .when_some(ok.filter(|_| !leaving), |this, ok| {
-            let card = focus.clone();
-            this.on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
-                let k = &e.keystroke;
-                if k.key == "enter" && !k.modifiers.modified() && card.is_focused(window) {
-                    cx.stop_propagation();
-                    ok(this, window, cx);
-                }
-            }))
-        })
-        .relative()
-        .occlude()
-        .w(px(f.width))
-        .min_w_0()
-        .max_w_full()
-        .max_h(max_h)
+        .id(id.clone())
+        .track_focus(focus)
+        .on_action(move |_: &CloseTop, window, cx| close(window, cx))
+        .size_full()
         .flex()
         .flex_col()
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.line_2)
-        .rounded(theme::r(14.))
-        .overflow_hidden()
-        .shadow(p.shadow())
         .text_size(theme::fs(14.))
         .line_height(theme::fs(20.))
         .text_color(p.text)
-        .child(header)
-        .child(match body_scroll {
-            None => div()
-                .id(SharedString::from(format!("{id}-c")))
-                .flex_shrink(1.)
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(f.body)
-                .into_any_element(),
-            Some(scroll) => div()
-                .relative()
-                .flex_shrink(1.)
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id}-c")))
-                        .track_scroll(&scroll)
-                        .key_scroll(&scroll)
-                        .flex_shrink(1.)
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px(px(24.))
-                        .py(px(8.))
-                        .child(f.body),
-                )
-                .children(scroll_thumb(&scroll, p.line_2))
-                .into_any_element(),
-        })
-        .when_some(f.footer, |this, footer| {
-            this.child(
-                div()
-                    .flex_shrink_0()
-                    .bg(p.bg_2)
-                    .rounded_b(theme::r_in(14., 1.))
-                    .border_t_1()
-                    .border_color(p.line)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(10.))
-                    .pt(px(14.))
-                    .px(px(24.))
-                    .pb(px(16.))
-                    .children(footer),
-            )
-        })
-        .when(leaving, |this| this.child(inert_cover(id)));
-    // Tab and Shift+Tab go round the card's boxes, never to one of the window under the smoke.
-    let card = if leaving {
-        card_at(card, f.at).into_any_element()
-    } else {
-        let id = SharedString::from(format!("{id}-dlg"));
-        card_at(
-            gpui_kit::base::FocusTrapElement::focus_trap(card, id, focus),
-            f.at,
-        )
-        .into_any_element()
-    };
-    let smoke = if leaving {
-        smoke_still(p)
-    } else {
-        smoke(id, p)
-            // Clicks on the smoke close the dialog; the window buttons keep working.
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id}-out-bar")))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right(px(caps))
-                    .h(px(sz::title_bar()))
-                    .on_click(cx.listener(move |this, _, window, cx| c3(this, window, cx))),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id}-out")))
-                    .absolute()
-                    .top(px(sz::title_bar()))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .on_click(cx.listener(move |this, _, window, cx| c4(this, window, cx))),
-            )
-    };
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .child(smoke.opacity(v))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .pt(px(dialog_top()))
-                .px(px(DIALOG_EDGE))
-                .pb(px(DIALOG_EDGE))
-                .child(card),
-        )
-        .into_any_element()
+        .children(parts(f, act, None, p, window, cx));
+    gpui_kit::base::FocusTrapElement::focus_trap(card, id, focus).into_any_element()
 }
 
 /// A dialog's card where it is in its coming and going: fading in while it rises `RISE` px,
@@ -705,11 +841,7 @@ pub fn card_at<E: Styled>(card: E, at: At) -> E {
 
 // ---- controls -----------------------------------------------------------------------------
 
-/// A tooltip with one line of text (the `title` of the React buttons).
-pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    let text: SharedString = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-}
+pub use crate::views::tip::tip;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
@@ -718,16 +850,19 @@ pub enum Btn {
     Ghost,
     Quiet,
     Danger,
-    /// Red words on a faint red: an action that takes something away but deletes nothing
-    /// (removing from the list); `Danger` is kept for what cannot be undone.
+    /// Red words on a faint red: an action that takes something away and can be put right (the
+    /// Recycle Bin); `Danger` is kept for what cannot be undone.
     Caution,
+    /// Filled with the text's colour: the answer of a question that neither gives nor destroys
+    /// anything (removing from the list, quitting). The accent is for what gets something done.
+    Solid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Size {
     Sm,
+    /// A foot's buttons, the main one too.
     Md,
-    Lg,
 }
 
 /// The pressed shade of a control: one step past its hover shade, away from its resting colour
@@ -804,7 +939,13 @@ fn btn_with(
         ),
         Btn::Ghost => (p.raise_2, p.text, p.raise_3, p.text),
         Btn::Quiet => (gpui_kit::transparent_black(), p.text_2, p.raise_2, p.text),
-        Btn::Danger => (p.red, white, theme::mix(p.red, black, 0.85), white),
+        Btn::Solid => (p.text, p.bg, theme::mix(p.text, p.bg, 0.88), p.bg),
+        Btn::Danger => {
+            // Its words are read before it is pressed: in the ink that shows on this red.
+            let ink = theme::ink_for(p.red);
+            let over = if ink.l < 0.5 { white } else { black };
+            (p.red, ink, theme::mix(p.red, over, 0.85), ink)
+        }
         // The tint of `.btn-tint`, in red.
         Btn::Caution if p.dark => (p.red.opacity(0.15), p.red, p.red.opacity(0.24), p.red),
         Btn::Caution => (
@@ -818,7 +959,6 @@ fn btn_with(
     let (h, pad, font) = match size {
         Size::Sm => (28., 10., 12.),
         Size::Md => (32., 14., 13.),
-        Size::Lg => (36., 22., 14.),
     };
     div()
         .id(id)
@@ -864,7 +1004,8 @@ pub fn glyph_el(g: char, size: f32) -> Div {
 }
 
 /// `.chk`: an 18 px box and its label; `mixed` draws the dash of a part-checked folder. A Tab
-/// stop: Space (or Enter) ticks it, and who walks with Tab sees box and label washed.
+/// stop: Space ticks it, Enter presses the dialog's main button (`enter::from_tick`), and who
+/// walks with Tab sees box and label washed.
 pub fn check(
     id: impl Into<SharedString>,
     checked: bool,
@@ -883,6 +1024,7 @@ pub fn check(
         .tab_index(0)
         .focus_visible(theme::key_wash)
         .key_spot()
+        .capture_key_down(enter::from_tick)
         .child(theme::check_box(checked, mixed, p))
         .child(div().min_w_0().child(label))
 }
@@ -1099,9 +1241,9 @@ impl Menus {
 /// What picking a choice does.
 pub type OnPick<V> = Rc<dyn Fn(&mut V, usize, &mut Window, &mut Context<V>)>;
 
-/// The height of a select's list of `n` choices (rows of 28, padding 4, border 1).
-fn list_height(n: usize) -> f32 {
-    n as f32 * 28. + 10.
+/// The height of a select's list of `n` choices (its lines, padding 4, border 1).
+fn list_height(n: usize, p: &Palette) -> f32 {
+    n as f32 * theme::menu_line(p).as_f32() + 10.
 }
 
 /// Whether a list `list_h` tall under a box at `b` would leave the window, while above it there
@@ -1127,6 +1269,50 @@ pub fn select<V: 'static>(
     pick: OnPick<V>,
     is_open: bool,
 ) -> AnyElement {
+    let change = cx.listener(move |this, change: &Change, _, cx| {
+        if change(menus(this)) {
+            cx.notify();
+        }
+    });
+    let pick = cx.listener(move |this, &(n, by_click): &(usize, bool), window, cx| {
+        if by_click {
+            menus(this).open = None;
+        }
+        pick(this, n, window, cx);
+        cx.notify();
+    });
+    let does = SelectDoes { change: Rc::new(change), pick: Rc::new(pick) };
+    select_box(id, choices, chosen, height, p, window, cx, does, is_open)
+}
+
+/// A change of which list is open; whether it changed anything.
+type Change = dyn Fn(&mut Menus) -> bool;
+
+/// A listener of a view (`Context::listener`), whatever the view is.
+type Hears<E> = Rc<dyn Fn(&E, &mut Window, &mut App)>;
+
+/// What a select does with its view, the view inside: the box and its list are compiled once, not
+/// anew for each of the thirty places that have one.
+#[derive(Clone)]
+struct SelectDoes {
+    /// Which list is open; the view is drawn again if the change says so.
+    change: Hears<Change>,
+    /// Takes a choice, and puts the list away when it was clicked there.
+    pick: Hears<(usize, bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_box(
+    id: &'static str,
+    choices: &[String],
+    chosen: usize,
+    height: f32,
+    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+    does: SelectDoes,
+    is_open: bool,
+) -> AnyElement {
     // Wide enough for the longest choice at the text size in use (about 0.57 em a letter), so
     // picking a longer one does not push its neighbours aside.
     let longest = choices.iter().map(|c| c.chars().count()).max().unwrap_or(4) as f32;
@@ -1142,7 +1328,7 @@ pub fn select<V: 'static>(
     let up = seen.get().is_some_and(|b| {
         opens_up(
             b,
-            list_height(choices.len()),
+            list_height(choices.len(), p),
             window.viewport_size().height.as_f32(),
         )
     });
@@ -1157,8 +1343,8 @@ pub fn select<V: 'static>(
     let (hover_bg, press_bg) = (p.raise_3, press_shade(p.raise_2, p.raise_3, p));
     // As a native select: ↑ and ↓ pick the neighbour, Enter or Space opens the list and puts
     // it away.
-    let (n, by_key) = (choices.len(), pick.clone());
-    let keys = cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+    let (n, by_key) = (choices.len(), does.clone());
+    let keys = move |e: &KeyDownEvent, window: &mut Window, cx: &mut App| {
         if e.keystroke.modifiers.modified() {
             return;
         }
@@ -1167,19 +1353,21 @@ pub fn select<V: 'static>(
             "up" => chosen.wrapping_sub(1),
             "enter" | "space" => {
                 cx.stop_propagation();
-                let m = menus(this);
-                m.open = if m.open == Some(id) { None } else { Some(id) };
-                cx.notify();
+                let turn = move |m: &mut Menus| {
+                    m.open = if m.open == Some(id) { None } else { Some(id) };
+                    true
+                };
+                (by_key.change)(&turn, window, cx);
                 return;
             }
             _ => return,
         };
         cx.stop_propagation();
         if to < n {
-            by_key(this, to, window, cx);
-            cx.notify();
+            (by_key.pick)(&(to, false), window, cx);
         }
-    });
+    };
+    let by_press = does.clone();
     let boxed = div()
         .id(SharedString::from(format!("{id}-sel")))
         .debug_selector(move || format!("{id}-sel"))
@@ -1215,35 +1403,41 @@ pub fn select<V: 'static>(
         .child(glyph_el(glyph::CHEVRON_DOWN, 12.).text_color(p.text_2))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let m = menus(this);
-                if m.closed_at == Some((id, e.position)) {
-                    m.closed_at = None;
-                } else if m.open == Some(id) {
-                    m.open = None;
-                } else {
-                    m.open = Some(id);
-                }
-                cx.notify();
-            }),
+            move |e: &MouseDownEvent, window, cx| {
+                let at = e.position;
+                let turn = move |m: &mut Menus| {
+                    if m.closed_at == Some((id, at)) {
+                        m.closed_at = None;
+                    } else if m.open == Some(id) {
+                        m.open = None;
+                    } else {
+                        m.open = Some(id);
+                    }
+                    true
+                };
+                (by_press.change)(&turn, window, cx);
+            },
         );
     let mut out = div().relative().flex_shrink_0().child(boxed);
     if let Some(v) = shown {
         let leaving = !is_open;
         let hover = p.raise_2;
+        let by_press = does.clone();
         let mut card = div()
             .id(SharedString::from(format!("{id}-list")))
             .when(!leaving, |this| {
-                this.occlude().on_mouse_down_out(cx.listener(
-                    move |this, e: &MouseDownEvent, _, cx| {
-                        let m = menus(this);
-                        if m.open == Some(id) {
+                this.occlude().on_mouse_down_out(move |e: &MouseDownEvent, window, cx| {
+                    let at = e.position;
+                    let close = move |m: &mut Menus| {
+                        let open = m.open == Some(id);
+                        if open {
                             m.open = None;
-                            m.closed_at = Some((id, e.position));
-                            cx.notify();
+                            m.closed_at = Some((id, at));
                         }
-                    },
-                ))
+                        open
+                    };
+                    (by_press.change)(&close, window, cx);
+                })
             })
             .min_w(px(width))
             .flex()
@@ -1258,19 +1452,19 @@ pub fn select<V: 'static>(
             .font_weight(FontWeight::NORMAL);
         for (i, c) in choices.iter().enumerate() {
             let on = i == chosen;
-            let pick = pick.clone();
+            let pick = does.pick.clone();
             card = card.child(
                 div()
                     .id(SharedString::from(format!("{id}-opt-{i}")))
                     .debug_selector(move || format!("{id}-opt-{i}"))
-                    .h(px(28.))
+                    .h(theme::menu_line(p))
                     .px(px(8.))
                     .rounded(theme::r(5.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .whitespace_nowrap()
-                    .text_color(if on { p.k } else { p.text })
+                    .text_color(if on { p.k_text() } else { p.text })
                     .child(
                         div()
                             .w(px(12.))
@@ -1280,11 +1474,7 @@ pub fn select<V: 'static>(
                     .when(!leaving, |this| {
                         this.cursor_pointer()
                             .hover(move |s| s.bg(hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                menus(this).open = None;
-                                pick(this, i, window, cx);
-                                cx.notify();
-                            }))
+                            .on_click(move |_, window, cx| pick(&(i, true), window, cx))
                     }),
             );
         }
@@ -1369,7 +1559,7 @@ pub fn save_torrent_dialog<V: 'static>(
     cx: &mut Context<V>,
 ) {
     let file = format!("{}.torrent", file_safe(name));
-    let rx = crate::pick::own_place(&dir, &file, cx);
+    let rx = cx.prompt_for_new_path(&dir, Some(&file));
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let what = L(
             "Couldn't save the .torrent",
@@ -1392,10 +1582,7 @@ pub fn save_torrent_dialog<V: 'static>(
             m.act(what, call, cx)
         });
         if task.await.is_some() {
-            let text = match lang() {
-                Lang::En => format!("Saved: {to}"),
-                Lang::Ru => format!("Сохранено: {to}"),
-            };
+            let text = Lf!("Saved: {to}", "Сохранено: {to}");
             model.update(cx, |m, cx| {
                 m.toast(text, ToastTone::Ok, None, None, cx);
             });
@@ -1411,12 +1598,12 @@ pub fn move_storage_dialog<V: 'static>(
     on_moving: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) {
-    let rx = crate::pick::paths(PathPromptOptions {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
         prompt: None,
-    }, cx);
+    });
     cx.spawn(async move |this: WeakEntity<V>, cx: &mut AsyncApp| {
         let picked = match rx.await {
             Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -1449,11 +1636,9 @@ pub fn move_storage_dialog<V: 'static>(
         let ok = task.await.is_some();
         let _ = this.update(cx, |this, cx| on_moving(this, false, cx));
         if ok {
-            let text = match lang() {
-                Lang::En => format!("Moved to {to}"),
-                Lang::Ru => format!("Перенесено в {to}"),
-            };
+            let text = Lf!("Moved to {to}", "Перенесено в {to}");
             model.update(cx, |m, cx| {
+                m.note_folder(&to, cx);
                 m.toast(text, ToastTone::Ok, None, None, cx);
             });
         }
@@ -1499,6 +1684,27 @@ fn folder_prompt(button: Option<&str>) -> PathPromptOptions {
     }
 }
 
+/// Asks where the folder for parts of files that are not chosen is now (issue #55), or for an
+/// empty one, and takes it.
+pub fn parts_folder_dialog(cx: &mut Context<AppModel>) {
+    let rx = cx.prompt_for_paths(folder_prompt(Some(L("Use this folder", "Взять эту папку"))));
+    let model = cx.entity();
+    cx.spawn(async move |_: WeakEntity<AppModel>, cx: &mut AsyncApp| {
+        let Some(dir) = picked_folder(rx, &model, cx).await else {
+            return;
+        };
+        model.update(cx, |m, cx| {
+            let call = m.backend().set_parts_folder(Some(dir));
+            let what = L(
+                "Couldn't change the folder for parts of files",
+                "Не удалось сменить папку для частей файлов",
+            );
+            m.act(what, call, cx).detach();
+        });
+    })
+    .detach();
+}
+
 /// A file name in `dir` not taken yet: "name.torrent", else "name (2).torrent", …
 fn free_name(dir: &std::path::Path, name: &str, taken: &mut HashSet<String>) -> PathBuf {
     let mut n = 1;
@@ -1509,7 +1715,8 @@ fn free_name(dir: &std::path::Path, name: &str, taken: &mut HashSet<String>) -> 
             format!("{name} ({n}).torrent")
         };
         let path = dir.join(&file);
-        if !path.exists() && taken.insert(file.to_lowercase()) {
+        let key = file.to_lowercase();
+        if taken.insert(key) && !path.exists() {
             return path;
         }
         n += 1;
@@ -1526,7 +1733,7 @@ pub fn save_torrents_dialog<V: 'static>(
     if torrents.is_empty() {
         return;
     }
-    let rx = crate::pick::own_folder(folder_prompt(None), cx);
+    let rx = cx.prompt_for_paths(folder_prompt(None));
     let b = model.read(cx).backend();
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let Some(dir) = picked_folder(rx, &model, cx).await else {
@@ -1544,10 +1751,7 @@ pub fn save_torrents_dialog<V: 'static>(
             }
         }
         let n = torrents.len() - errors.len();
-        let ok = match lang() {
-            Lang::En => format!("Saved {n} .torrent files to {dir}"),
-            Lang::Ru => format!("Сохранено .torrent-файлов: {n}, в {dir}"),
-        };
+        let ok = Lf!("Saved {n} .torrent files to {dir}", "Сохранено .torrent-файлов: {n}, в {dir}");
         model.update(cx, |m, cx| {
             crate::views::list::actions::report(
                 m,
@@ -1575,7 +1779,7 @@ pub fn to_folder_dialog<V: 'static>(
     if hashes.is_empty() {
         return;
     }
-    let rx = crate::pick::paths(folder_prompt(None), cx);
+    let rx = cx.prompt_for_paths(folder_prompt(None));
     let b = model.read(cx).backend();
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
         let Some(dir) = picked_folder(rx, &model, cx).await else {
@@ -1589,11 +1793,11 @@ pub fn to_folder_dialog<V: 'static>(
         }
         let n = hashes.len() - errors.len();
         let what = L("Couldn't move the files", "Не удалось перенести файлы");
-        let ok = match lang() {
-            Lang::En => format!("Moved {n} to {dir}"),
-            Lang::Ru => format!("Перенесено в {dir}: {n}"),
-        };
+        let ok = Lf!("Moved {n} to {dir}", "Перенесено в {dir}: {n}");
         model.update(cx, |m, cx| {
+            if n > 0 {
+                m.note_folder(&dir, cx);
+            }
             crate::views::list::actions::report(m, what, hashes.len(), &errors, Some(ok), cx)
         });
     })
@@ -1610,8 +1814,8 @@ mod tests {
             origin: gpui_kit::point(px(100.), px(top)),
             size: gpui_kit::size(px(120.), px(30.)),
         };
-        let h = list_height(6);
-        assert_eq!(h, 178.);
+        // Tablo's lines at the text's own size: 32 px each.
+        let h = 6. * 32. + 10.;
         assert!(!opens_up(at(200.), h, 820.));
         assert!(opens_up(at(700.), h, 820.));
         // No room either way: it stays under the box (and the window keeps it inside).

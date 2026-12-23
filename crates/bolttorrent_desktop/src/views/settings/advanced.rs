@@ -2,14 +2,13 @@
 //! timeouts, DHT bootstrap nodes, window refresh interval and shutdown wait. Groups of rows
 //! (`ui`); the log rows are in `access.rs` (`logs`) and `behaviour.rs` (`log_file`).
 
-use gpui_kit::{
-    Context, Div, Focusable as _, ParentElement as _, Styled as _, Window, div,
-};
+use gpui_kit::{Context, Div, Focusable as _, ParentElement as _, Window, div};
 
 use super::{Key, Num, SettingsView, behaviour, defaults, help::Term, ui};
+use crate::theme::Words as _;
 use crate::{
     api::{AppSettings, EngineSettings},
-    i18n::L,
+    i18n::{L, Lf},
     theme::Palette,
 };
 
@@ -33,16 +32,10 @@ impl SettingsView {
         let log = ui::Group::new(L("Log", "Журнал"))
             .icon("scroll-text")
             .about(L(
-                "What goes into the log and where to read it",
-                "Что записывать в журнал и где его открыть",
+                "A detailed record of what BoltTorrent does. Look here when something doesn't work",
+                "Подробная запись работы программы. Пригодится, если что-то не работает",
             ))
-            .rows(self.logs(app, p, window, cx));
-        let file = ui::Group::new(L("Log file", "Файл журнала"))
-            .icon("file-text")
-            .about(L(
-                "The log as a file on disk, to keep it or to send it with a bug report",
-                "Журнал в файле на диске: чтобы сохранить его или приложить к сообщению об ошибке",
-            ))
+            .rows(self.logs(app, p, window, cx))
             .rows(self.log_file(app, p, window, cx));
 
         let air = self.air_on(cx);
@@ -59,13 +52,13 @@ impl SettingsView {
             .hint(ui::and_air(
                 air,
                 L(
-                    "Empty: 10 s.",
-                    "Пусто: 10\u{a0}с",
+                    "How long to wait for the answer of a new peer.",
+                    "Сколько ждать ответа нового пира",
                 ),
                 air_default,
             ))
             .unit(secs)
-            .empty(L("default", "по умолчанию"))
+            .empty("10")
             .default(timeout(de.peer_connect_timeout_secs)),
             p,
             window,
@@ -95,16 +88,16 @@ impl SettingsView {
         let peers = ui::Group::new(L("Peer timeouts", "Тайм-ауты пиров"))
             .icon("timer-reset")
             .about(L(
-                "How long to wait for slow peers. Usually left alone; applies after BoltTorrent restarts",
-                "Сколько ждать медленных пиров. Обычно не трогают; действует после перезапуска BoltTorrent",
+                "For very slow networks, such as satellite. Otherwise leave it alone. Takes effect after a restart",
+                "Для очень медленных сетей, например спутниковых. В\u{a0}других случаях не\u{a0}меняйте. Действует после перезапуска",
             ))
             .rows([connect, exchange]);
 
         let dht = ui::Group::new("DHT")
             .icon("atom")
             .about(L(
-                "Where the search for peers without a tracker starts",
-                "Откуда начинать поиск пиров без трекера",
+                "For networks that block the usual DHT servers",
+                "Для сетей, где заблокированы обычные серверы DHT",
             ))
             .row(self.dht_row(s, p, window, cx).help(Term::DhtNodes));
 
@@ -115,8 +108,8 @@ impl SettingsView {
                 Some(app.behaviour.refresh_ms),
             )
             .hint(L(
-                "Less often takes less of the processor. The speed graph moves every half second anyway.",
-                "Реже\u{a0}— меньше нагрузка на процессор. График скорости идёт каждые полсекунды в\u{a0}любом случае",
+                "Less often means less work for the processor. The speed graph still updates twice a second.",
+                "Чем реже, тем меньше нагрузка на процессор. График скорости всё равно обновляется дважды в\u{a0}секунду",
             ))
             .unit(L("ms", "мс"))
             .empty("500")
@@ -163,10 +156,10 @@ impl SettingsView {
                 L(AT_ONCE_HINT[0], AT_ONCE_HINT[1]),
                 L(
                     "Seeding through the VPN counts in the same number: its torrents are checked right after the ones you asked for.",
-                    "Раздача через VPN входит в то же число: её торренты проверяются сразу после тех, о которых вы попросили.",
+                    "Раздача через VPN входит в то же число: её файлы проверяются сразу после тех, о которых вы попросили.",
                 ),
             ))
-            // As many as the box says: «2 торрента сразу», not «2 торрентов».
+            // As many as the box says: «2 раздачи сразу», not «2 раздач».
             .unit(at_once_unit(checking.unwrap_or(de.max_checking)))
             .empty("3")
             .default(Some(de.max_checking)),
@@ -179,7 +172,7 @@ impl SettingsView {
             .icon("scan-search")
             .about(L(
                 "How many torrents read their files at once to check them",
-                "Сколько торрентов одновременно читают свои файлы при проверке",
+                "Сколько раздач одновременно читают свои файлы при проверке",
             ))
             .row(at_once)
             .row(on_upload);
@@ -188,10 +181,8 @@ impl SettingsView {
 
         // By how often people need them: the log first, the timeouts and DHT last.
         div()
-            .flex()
-            .flex_col()
+            .col()
             .child(log.build(p))
-            .child(file.build(p))
             .child(quitting.build(p))
             .child(checks.build(p))
             .child(cache.build(p))
@@ -226,15 +217,7 @@ impl SettingsView {
             "Загрузки с\u{a0}сохранёнными данными проверки начинают раздачу, не\u{a0}читая файлы. Каждый кусок проверяется перед первой отдачей; повреждённый не\u{a0}отправляется, а\u{a0}раздача проверяется заново целиком. Действует со\u{a0}следующего запуска.",
         ))
         .keywords("trust saved fastresume verify upload first seed start доверять сохранённые раздавать сразу отдача")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_engine_behaviour(cx, |b| b.verify_on_upload = !b.verify_on_upload)
-        }))
-        .changed(
-            on != default,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_engine_behaviour(cx, move |b| b.verify_on_upload = default)
-            }),
-        )
+        .flips(on, default, cx, |this, cx, to| this.edit_engine_behaviour(cx, |b| to(&mut b.verify_on_upload)))
     }
 
     /// «Первые узлы DHT»: `host:port`, separated by commas, the whole width; saved when the box
@@ -261,8 +244,8 @@ impl SettingsView {
         let boxed = ui::text_box(&state, focus.clone(), focused, error.is_some(), None, p);
         ui::Row::new("set-dht-nodes", title)
             .hint(L(
-                "host:port addresses, separated by commas: where the DHT starts when it knows no one yet. Empty: the built-in list. Applies after BoltTorrent restarts.",
-                "Адреса «хост:порт» через запятую: с\u{a0}них DHT начинает, когда ещё никого не знает. Пусто\u{a0}— встроенный список. Действует после перезапуска BoltTorrent.",
+                "Addresses as host:port, separated by commas. DHT begins with them. Empty: the built-in list. Takes effect after a restart.",
+                "Адреса «хост:порт» через запятую, с\u{a0}них DHT начинает поиск. Пусто: встроенный список. Действует после перезапуска",
             ))
             .error(error)
             .keywords("bootstrap router")
@@ -281,21 +264,21 @@ impl SettingsView {
 /// The hint of «Проверять файлы», in English and Russian. Three sentences: the Russian one keeps
 /// its full stop too (only a hint of one or two drops it).
 const AT_ONCE_HINT: [&str; 2] = [
-    "The others wait their turn; the ones you add, recheck or start go first. With 1 they are checked one by one, the kindest to hard disks. More at once read the disks harder, and above 4 seeding would stop while they run.",
-    "Остальные ждут своей очереди; те, что вы добавили, перепроверяете или запустили, идут первыми. При 1 торренты проверяются по одному, так бережнее для жёстких дисков. Больше сразу\u{a0}— сильнее нагрузка на диски, а больше 4 остановили бы раздачу на время проверки.",
+    "The others wait; the ones you add, start or recheck go first. For a hard disk 1 is best. More than 4 would stop seeding while they run.",
+    "Остальные ждут; первыми идут те, что вы добавили, запустили или перепроверяете. Для жёсткого диска лучше 1. Больше 4 остановили бы раздачу на время проверки.",
 ];
 
-/// The unit of «Проверять файлы» for `n` torrents: «1 торрент сразу», «2 торрента сразу»,
-/// «5 торрентов сразу».
+/// The unit of «Проверять файлы» for `n` torrents: «1 раздача сразу», «2 раздачи сразу»,
+/// «5 раздач сразу».
 fn at_once_unit(n: u32) -> String {
-    format!(
-        "{} {}",
-        crate::i18n::plural(
+    Lf!(
+        "{torrents} at once",
+        "{torrents} сразу",
+        torrents = crate::i18n::plural(
             n.into(),
             ["torrent", "torrents"],
-            ["торрент", "торрента", "торрентов"]
+            ["раздача", "раздачи", "раздач"]
         ),
-        L("at once", "сразу")
     )
 }
 
@@ -314,12 +297,12 @@ mod tests {
         assert_eq!(
             ru,
             [
-                "торрент сразу",
-                "торрента сразу",
-                "торрента сразу",
-                "торрентов сразу",
-                "торрентов сразу",
-                "торрент сразу",
+                "раздача сразу",
+                "раздачи сразу",
+                "раздачи сразу",
+                "раздач сразу",
+                "раздач сразу",
+                "раздача сразу",
             ]
         );
         assert_eq!(at_once_unit(1), "torrent at once");

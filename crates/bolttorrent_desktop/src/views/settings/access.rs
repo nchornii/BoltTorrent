@@ -4,14 +4,15 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    Context, Div, Focusable as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    Context, Div, Focusable as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Window, div,
 };
 
-use super::{Key, SettingsView, defaults, help::Term, tr, ui};
+use super::{Key, SettingsView, defaults, help::Term, ui};
+use crate::theme::Words as _;
 use crate::{
     api::AppSettings,
-    i18n::L,
+    i18n::{L, Lf},
     theme::Palette,
     views::dialogs::{OnPick, select},
 };
@@ -43,15 +44,7 @@ impl SettingsView {
         ))
         .keywords("api http localhost loopback rest vlc prometheus metrics метрики")
         .help(Term::HttpApi)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| a.api_enabled = !a.api_enabled)
-        }))
-        .changed(
-            on != defaults::API_ENABLED,
-            cx.listener(|this, _, _, cx| {
-                this.edit_app(cx, |a| a.api_enabled = defaults::API_ENABLED)
-            }),
-        );
+        .flips(on, defaults::API_ENABLED, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.api_enabled)));
 
         let port_title = L("API port", "Порт API");
         let state = self.field(Key::ApiPort, Some(app.api_port.to_string()), "", window, cx);
@@ -60,9 +53,10 @@ impl SettingsView {
         let error = self.fields.get(&Key::ApiPort).and_then(|f| f.error.clone());
         let port = ui::Row::new("set-api-port", port_title)
             .hint(if on {
-                tr(
-                    format!("Address: http://127.0.0.1:{}/", app.api_port),
-                    format!("Адрес: http://127.0.0.1:{}/", app.api_port),
+                Lf!(
+                    "Address: http://127.0.0.1:{api_port}/",
+                    "Адрес: http://127.0.0.1:{api_port}/",
+                    api_port = app.api_port,
                 )
             } else {
                 L(
@@ -102,17 +96,13 @@ impl SettingsView {
         // The web UI first (what people come here for), with its sign-in and security; then the
         // local API, then dynamic DNS.
         let mut web = self.webui_groups(p, window, cx).into_iter();
-        let mut page = div().flex().flex_col();
+        let mut page = div().col();
         for g in web.by_ref().take(3) {
             page = page.child(g.build(p));
         }
         page = page.child(local.build(p));
         for g in web {
             page = page.child(g.build(p));
-        }
-        // A browser's window shows its own server alone (`bolttorrent_api::other::NoRemote`).
-        if cfg!(target_family = "wasm") {
-            return page;
         }
         // The other way round: this window looks at somebody else's web UI.
         let remote = ui::Group::new(L(
@@ -190,7 +180,7 @@ impl SettingsView {
                     this.edit_app(cx, move |a| a.log_level = d)
                 }),
             );
-        let open = ui::Row::new("set-open-log-row", L("App log", "Журнал программы"))
+        let open = ui::Row::new("set-open-log-row", L("Technical log", "Технический журнал"))
             .hint(L(
                 "Engine messages as they come: what it is doing right now with trackers, peers and files.",
                 "Сообщения движка по ходу работы: что он прямо сейчас делает с\u{a0}трекерами, пирами и файлами",
@@ -209,45 +199,56 @@ impl SettingsView {
                     })
                 })),
             );
-        vec![detail, open]
+        vec![open, detail]
     }
 }
 
-/// «Клавиши» (Shortcuts): the window's real key bindings (`app.rs`, `views/list`,
-/// `views/classic`), one group per area, each row what the keys do and their keycaps.
-pub(super) fn keys(p: &Palette) -> Div {
-    type Line = (&'static str, &'static str);
-    let groups: [(&str, &[Line]); 6] = [
+/// A shortcut as it is written, and what it does.
+pub type KeyLine = (&'static str, &'static str);
+
+/// The keys of a window with `n` tabs: without a VPN it has the list and Statistics.
+pub fn tab_keys(n: usize) -> &'static str {
+    if n > 2 { "Ctrl+1 / 2 / 3" } else { "Ctrl+1 / 2" }
+}
+
+/// The window's real key bindings (`app.rs`, `views/list`, `views/classic`), one group per area:
+/// the page «Клавиши», and the card of those that work now (`views::keys_card`). `tabs`: how many
+/// the window has.
+pub fn key_groups(tabs: usize) -> Vec<(&'static str, Vec<KeyLine>)> {
+    vec![
         (
             L("Windows and search", "Окна и поиск"),
-            &[
+            vec![
                 ("Ctrl+P", L("Command palette", "Палитра команд")),
-                ("Ctrl+1 / 2 / 3", L("Tabs of the window, in their order", "Вкладки окна по порядку")),
+                (tab_keys(tabs), L("Tabs of the window, in their order", "Вкладки окна по порядку")),
                 ("Ctrl+F", L("Filter the list", "Фильтр по списку")),
-                ("Ctrl+K", L("Search for torrents", "Поиск торрентов")),
+                ("Ctrl+K", L("Find torrents", "Найти торрент")),
                 ("Ctrl+R", L("RSS feeds and rules", "RSS-ленты и правила")),
-                ("Ctrl+L", L("App log", "Журнал программы")),
-                ("Ctrl+Shift+E", L("Event journal", "Журнал событий")),
+                ("Ctrl+L", L("Technical log", "Технический журнал")),
+                ("Ctrl+Shift+E", L("Event log", "Журнал событий")),
                 ("Ctrl+,", L("Settings", "Настройки")),
                 ("Ctrl+Shift+M", L("Mini window", "Мини-окно")),
                 ("Ctrl+Alt+L", L("Lock the window", "Заблокировать окно")),
+                ("F1 / ?", L("The shortcuts that work here", "Клавиши, которые работают здесь")),
                 ("Esc", L("Close a panel or a dialog", "Закрыть панель или окно")),
             ],
         ),
         (
             L("Adding", "Добавление"),
-            &[
-                ("Ctrl+O / Ctrl+N", L("Add a .torrent file", "Добавить файл .torrent")),
+            vec![
+                ("Ctrl+O / Ctrl+N", L("Add a torrent or a link", "Добавить торрент или ссылку")),
                 ("Ctrl+V", L("Paste a magnet or http link", "Вставить magnet- или http-ссылку")),
-                ("Ctrl+Shift+O", L("Add several links", "Добавить несколько ссылок")),
-                ("Ctrl+Shift+N", L("Create a .torrent", "Создать .torrent")),
+                ("Ctrl+Shift+O", L("The same, to paste links", "То же, чтобы вставить ссылки")),
+                ("Ctrl+Shift+N", L("Share a folder or file", "Поделиться папкой или файлом")),
             ],
         ),
         (
             L("The list", "Список"),
-            &[
+            vec![
                 ("↑ / ↓", L("Previous, next torrent", "Предыдущая, следующая раздача")),
                 ("Home / End", L("First, last torrent", "Первая, последняя раздача")),
+                ("PageUp / PageDown", L("A screen up, down", "На экран вверх, вниз")),
+                (L("Letters", "Буквы"), L("Go to the torrent that starts with them", "К раздаче, название которой так начинается")),
                 ("Enter", L("Open the details", "Открыть подробности")),
                 ("Shift+↑ / Shift+↓", L("Select several", "Выбрать несколько")),
                 ("Ctrl+A", L("Select all", "Выбрать все")),
@@ -257,16 +258,18 @@ pub(super) fn keys(p: &Palette) -> Div {
         ),
         (
             L("Torrents", "Раздачи"),
-            &[
+            vec![
                 (L("Space", "Пробел"), L("Pause or resume", "Пауза или продолжить")),
                 ("Del", L("Remove", "Убрать")),
+                ("Shift+Del", L("Classic: delete with the files", "Классика: удалить вместе с файлами")),
+                ("Ctrl+Z", L("Bring back what was just removed", "Вернуть только что убранное")),
                 ("Alt+Enter", L("Category, tags, limits", "Категория, метки, пределы")),
                 ("F2", L("Rename the torrent, or the file in focus", "Переименовать раздачу или файл в фокусе")),
                 ("Ctrl+Shift+F", L("Force start, out of the queue", "Запустить вне очереди")),
                 ("Ctrl+Shift+R", L("Check the files", "Проверить файлы")),
                 ("Ctrl+Shift+U", L("Announce to the trackers now", "Обновить трекеры сейчас")),
-                ("Ctrl+Alt+P", L("Pause every torrent of the tab", "Остановить все раздачи вкладки")),
-                ("Ctrl+Alt+R", L("Resume every torrent of the tab", "Продолжить все раздачи вкладки")),
+                ("Ctrl+Alt+P", L("Pause all torrents of the tab", "Приостановить все раздачи вкладки")),
+                ("Ctrl+Alt+R", L("Resume all torrents of the tab", "Продолжить все раздачи вкладки")),
                 ("Ctrl+E", L("Open the folder", "Открыть папку")),
                 ("Ctrl+C", L("Copy the name", "Скопировать название")),
                 ("Ctrl+Shift+C", L("Copy the magnet link", "Скопировать magnet-ссылку")),
@@ -275,16 +278,16 @@ pub(super) fn keys(p: &Palette) -> Div {
         ),
         (
             L("Download queue", "Очередь загрузок"),
-            &[
+            vec![
                 ("Alt+↑ / Alt+↓", L("Up, down the queue", "Выше, ниже в очереди")),
                 ("Alt+Home / Alt+End", L("To the top, to the bottom", "В начало, в конец очереди")),
             ],
         ),
         (
             L("View and speed chart", "Вид и график скорости"),
-            &[
-                ("Ctrl+H", L("Fold or unfold the speed chart", "Свернуть или развернуть график")),
-                ("Ctrl+Shift+Q", L("Quiet upload mode", "Тихий режим отдачи")),
+            vec![
+                ("Ctrl+H", L("Fold or unfold the tiles", "Свернуть или развернуть плитки")),
+                ("Ctrl+Shift+Q", L("Quiet mode", "Тихий режим")),
                 ("Ctrl+Shift+T", L("Next theme: system, dark, light", "Следующая тема: системная, тёмная, светлая")),
                 ("Ctrl+J", L("Classic: show or hide the details pane", "Классика: показать или скрыть подробности")),
                 ("Ctrl+Shift+J", L("Classic: details below or on the right", "Классика: подробности снизу или справа")),
@@ -292,10 +295,15 @@ pub(super) fn keys(p: &Palette) -> Div {
                 ("Shift+← / Shift+→", L("Chart: select a stretch of time", "График: выделить отрезок времени")),
             ],
         ),
-    ];
+    ]
+}
+
+/// «Клавиши» (Shortcuts): each row what the keys do and their keycaps.
+pub(super) fn keys(tabs: usize, p: &Palette) -> Div {
+    let groups = key_groups(tabs);
     // The keys' groups need no «что здесь» line: each row says what its keys do.
     let icons = ["app-window", "square-plus", "list", "play", "list-ordered", "chart-line"];
-    let mut out = div().flex().flex_col();
+    let mut out = div().col();
     for (gi, (title, lines)) in groups.into_iter().enumerate() {
         let mut g = ui::Group::new(title).icon(icons[gi]);
         for (i, &(k, what)) in lines.iter().enumerate() {

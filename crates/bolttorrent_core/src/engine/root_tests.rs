@@ -9,15 +9,6 @@ use crate::{
 };
 use std::fs;
 
-pub(super) fn offline(root: &Path) -> Engine {
-    let config = Config {
-        data_dir: Some(root.join("state")),
-        ..Config::default()
-    };
-    let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-    Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-}
-
 /// A torrent named `name`: one 4-byte file, or with `multi` three of them, `a`, `b` and `c`.
 pub(super) fn torrent(name: &str, multi: bool, id: u8) -> Vec<u8> {
     let mut bytes = b"d4:infod".to_vec();
@@ -112,7 +103,7 @@ async fn a_new_download_keeps_its_root_in_the_list() {
     let sh = &engine.shared;
     let seen = |hash: &str| {
         let seed = sh.seed(hash).unwrap();
-        (seed.root, seed.folder, row(&engine, hash).root)
+        (seed.root, seed.folder, row(&engine, hash).root.clone())
     };
     let own = Some(Root::Own);
     assert_eq!(seen(&multi), (own, root.join("in/m"), Some("m".into())));
@@ -376,7 +367,7 @@ async fn a_folder_name_given_at_the_add_names_its_own_folder() {
     let loose = add(&engine, root, ("n", true, 3), opts).await.unwrap();
     let seen = |hash: &str| {
         let seed = sh.seed(hash).unwrap();
-        (seed.folder, row(&engine, hash).root)
+        (seed.folder, row(&engine, hash).root.clone())
     };
     let series = root.join("in").join("Сериал - ТВ3");
     assert_eq!(seen(&multi), (series.clone(), Some("Сериал - ТВ3".into())));

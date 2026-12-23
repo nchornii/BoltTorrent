@@ -5,24 +5,24 @@
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Point,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, anchored,
-    deferred, div, point, prelude::FluentBuilder as _, px,
+    Focusable as _, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use std::sync::Arc;
 
+use crate::theme::Words as _;
 use crate::{
+    format::{decimal, percent_sign},
     api::{Backend, Call, HttpSource, Kind, PeerDetail, Torrent},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::ToastTone,
     theme::{self, Palette, glyph},
-    views::explain::{Explain, Term},
 };
 
 use super::{
-    DetailsView, l2,
+    DetailsView,
     ui::{self, Variant, button, icon_button},
 };
 
@@ -36,6 +36,10 @@ pub struct Extra {
     menu: Option<PeerMenu>,
     /// The menu of a line of the file list (`delete_files.rs`).
     pub file_menu: Option<super::delete_files::FileMenu>,
+    /// Its lines picked for a command on several (`check_files.rs`).
+    pub(super) picked: super::check_files::Picked,
+    /// The box for new trackers is open.
+    pub adding_trackers: bool,
     /// How many connected peers have each piece (Overview and General).
     pub avail: Option<Vec<u32>>,
     /// The HTTP sources of the torrent, once loaded.
@@ -60,10 +64,7 @@ struct PeerMenu {
 /// A share with one decimal, not capped (a contribution can pass 100 %): "65.8%" / "65,8 %".
 pub fn pct1(v: f64) -> String {
     let s = format!("{:.1}", (v * 100.).max(0.));
-    match lang() {
-        Lang::Ru => format!("{}\u{a0}%", s.replace('.', ",")),
-        Lang::En => format!("{s}%"),
-    }
+    format!("{}{}", decimal(s), percent_sign())
 }
 
 /// What each flag of `flags` means, one per line (the Flags column's tooltip).
@@ -104,15 +105,15 @@ pub fn flags_legend(flags: &str) -> String {
 
 /// The Country cell's tooltip.
 pub fn country_tip(code: &str) -> String {
-    l2(
-        format!("Country: {code} (IP to Country Lite by DB-IP.com)"),
-        format!("Страна: {code} (IP to Country Lite от DB-IP.com)"),
+    Lf!(
+        "Country: {code} (IP to Country Lite by DB-IP.com)",
+        "Страна: {code} (IP to Country Lite от DB-IP.com)",
     )
 }
 
 /// The files of a peer in one line.
 pub fn files_text(x: &PeerDetail) -> String {
-    x.files.join(", ")
+    x.files.join(crate::i18n::comma())
 }
 
 /// The cells of the availability bar: each one the average count of its pieces against the
@@ -244,10 +245,7 @@ impl DetailsView {
                 }
                 let host = bolttorrent_core::host_of(&src.url);
                 this.offer_back(
-                    l2(
-                        format!("HTTP source {host} removed"),
-                        format!("HTTP-источник {host} убран"),
-                    ),
+                    Lf!("HTTP source {host} removed", "HTTP-источник {host} убран"),
                     L(
                         "Couldn't put the HTTP source back",
                         "Не удалось вернуть HTTP-источник",
@@ -291,7 +289,7 @@ impl DetailsView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.extra.menu = None;
         self.model
-            .update(cx, |m, cx| m.toast(said, ToastTone::Info, None, None, cx));
+            .update(cx, |m, cx| m.say(said, ToastTone::Info, cx));
         cx.notify();
     }
 
@@ -303,7 +301,6 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.extra.menu.as_ref()?;
-        let vp = window.viewport_size();
         let addr = menu.addr.clone();
         // An I2P peer: its b32 address (the short form is shown as its "host"), no IP to ban.
         let i2p = addr.ends_with(".b32.i2p");
@@ -311,9 +308,9 @@ impl DetailsView {
             ui::popup_item(
                 "peer-menu-copy",
                 if i2p {
-                    L("Copy I2P address", "Копировать адрес I2P")
+                    L("Copy I2P address", "Скопировать адрес I2P")
                 } else {
-                    L("Copy IP:port", "Копировать IP:порт")
+                    L("Copy IP:port", "Скопировать IP:порт")
                 },
                 false,
                 true,
@@ -322,7 +319,7 @@ impl DetailsView {
             .on_click(cx.listener({
                 let addr = addr.clone();
                 move |this, _, _, cx| {
-                    let said = l2(format!("Copied {addr}"), format!("Скопировано: {addr}"));
+                    let said = Lf!("Copied {addr}", "Скопировано: {addr}");
                     this.copy_and_say(addr.clone(), said, cx);
                 }
             })),
@@ -331,13 +328,13 @@ impl DetailsView {
             card = card.child(
                 ui::popup_item(
                     "peer-menu-host",
-                    L("Copy host name", "Копировать имя хоста"),
+                    L("Copy host name", "Скопировать имя хоста"),
                     false,
                     true,
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let said = l2(format!("Copied {host}"), format!("Скопировано: {host}"));
+                    let said = Lf!("Copied {host}", "Скопировано: {host}");
                     this.copy_and_say(host.clone(), said, cx);
                 })),
             );
@@ -369,11 +366,9 @@ impl DetailsView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.extra.menu = None;
                     let a = addr.clone();
-                    let ok = l2(
-                        format!("Banned {a}. Unban it in Settings → Privacy."),
-                        format!(
-                            "{a} заблокирован. Снять блокировку — в настройках, «Приватность»."
-                        ),
+                    let ok = Lf!(
+                        "Banned {a}. Unban it in Settings → Privacy.",
+                        "{a} заблокирован. Снять блокировку — в настройках, «Приватность».",
                     );
                     this.fire_then_toast(
                         L("Couldn't ban the peer", "Не удалось заблокировать пира"),
@@ -384,100 +379,19 @@ impl DetailsView {
                 })),
             )
         });
-        // Esc: the window's CloseTop where the window binds it, else the key itself (a details
-        // window has no CloseTop of its own).
-        if !menu.focused.replace(true) {
-            let f = menu.focus.clone();
-            cx.defer_in(window, move |_, window, cx| window.focus(&f, cx));
-        }
-        let card = card
-            .track_focus(&menu.focus)
-            .on_action(cx.listener(|this, _: &crate::app::CloseTop, window, cx| {
-                this.esc_peer_menu(window, cx)
-            }))
-            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.esc_peer_menu(window, cx);
-                }
-            }));
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.extra.menu = None;
             cx.notify();
         };
-        Some(
-            div()
-                .child(
-                    deferred(
-                        anchored().position(point(px(0.), px(0.))).child(
-                            div()
-                                .id("peer-menu-smoke")
-                                .occlude()
-                                .w(vp.width)
-                                .h(vp.height)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| close(this, cx)),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, _, _, cx| close(this, cx)),
-                                ),
-                        ),
-                    )
-                    .with_priority(2),
-                )
-                .child(
-                    deferred(
-                        anchored()
-                            .position(menu.at)
-                            .snap_to_window_with_margin(px(4.))
-                            .child(card),
-                    )
-                    .with_priority(3),
-                )
-                .into_any_element(),
-        )
+        Some(ui::menu_at("peer-menu", (menu.at, &menu.focus, &menu.focused), card, Self::esc_peer_menu, close, window, cx))
     }
 
     // ---- availability ---------------------------------------------------------------------------
 
-    /// The availability bar under the piece map, with its caption; None until the counts came.
-    pub(super) fn availability_block(&self, t: &Torrent, p: &Palette) -> Option<AnyElement> {
+    /// Which pieces the connected peers have, the rarer the fainter; None until the counts came.
+    pub(super) fn availability_bar(&self, p: &Palette) -> Option<AnyElement> {
         let counts = self.extra.avail.as_ref().filter(|c| !c.is_empty())?;
-        let copies = t
-            .availability
-            .or_else(|| bolttorrent_core::peer_facts::distributed_copies(counts))
-            .unwrap_or(0.);
-        Some(
-            div()
-                .mt(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_size(theme::fs(11.5))
-                        .text_color(p.text_3)
-                        .child(L("Availability among peers", "Доступность у пиров"))
-                        .child(
-                            div()
-                                .ml(px(4.))
-                                .child(Explain::new("dt-avail", &[Term::Availability], p)),
-                        )
-                        .child(div().flex_1())
-                        .child(copies_text(copies)),
-                )
-                .child(bar(
-                    shade(availability_cells(counts, 180)),
-                    p.blue,
-                    p.piece_miss,
-                    6.,
-                ))
-                .into_any_element(),
-        )
+        Some(bar(shade(availability_cells(counts, 180)), p.blue, p.piece_miss, 6.))
     }
 
     // ---- HTTP sources -------------------------------------------------------------------------
@@ -541,7 +455,7 @@ impl DetailsView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body = div().pt(px(14.)).px(px(16.)).pb(px(20.)).flex().flex_col();
+        let body = div().pt(px(14.)).px(px(16.)).pb(px(20.)).col();
         if t.kind == Kind::Air {
             return body
                 .child(ui::note(
@@ -576,7 +490,7 @@ impl DetailsView {
                 .child(ui::note(L("Loading…", "Загружаем…"), p))
                 .into_any_element();
         };
-        let mut ul = div().flex().flex_col().gap(px(2.)).mb(px(10.));
+        let mut ul = div().col().gap(px(2.)).mb(px(10.));
         if list.is_empty() {
             ul = ul.child(ui::note(
                 L(
@@ -593,29 +507,22 @@ impl DetailsView {
             let (h_r, src_e, src_r) = (h.clone(), src.clone(), src.clone());
             ul = ul.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .row(8.)
                     .min_w_0()
                     .py(px(2.))
                     .child(
                         div()
                             .id(SharedString::from(format!("dt-src-{i}")))
-                            .flex_1()
-                            .min_w_0()
+                            .rest()
                             .truncate()
                             .font_family(theme::font_mono())
                             .text_size(theme::fs(12.))
-                            .text_color(if editing { p.k } else { p.text })
+                            .text_color(if editing { p.k_text() } else { p.text })
                             .child(url.clone())
                             .tooltip(ui::tip(if src.bep17 {
-                                l2(
-                                    format!(
-                                        "{url}\nBEP 17 HTTP seed: asked for whole pieces by number"
-                                    ),
-                                    format!(
-                                        "{url}\nHTTP-сид BEP 17: отдаёт куски целиком по номеру"
-                                    ),
+                                Lf!(
+                                    "{url}\nBEP 17 HTTP seed: asked for whole pieces by number",
+                                    "{url}\nHTTP-сид BEP 17: отдаёт куски целиком по номеру",
                                 )
                             } else {
                                 url.clone()
@@ -635,7 +542,7 @@ impl DetailsView {
                             SharedString::from(format!("dt-src-edit-{i}")),
                             EDIT,
                             false,
-                            &l2(format!("Edit {url}"), format!("Изменить {url}")),
+                            &Lf!("Edit {url}", "Изменить {url}"),
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -649,7 +556,7 @@ impl DetailsView {
                             SharedString::from(format!("dt-src-rm-{i}")),
                             glyph::DELETE,
                             false,
-                            &l2(format!("Remove {url_r}"), format!("Убрать {url_r}")),
+                            &Lf!("Remove {url_r}", "Убрать {url_r}"),
                             p,
                         )
                         .debug_selector(move || format!("dt-src-rm-{i}"))
@@ -688,13 +595,10 @@ impl DetailsView {
             go = go.on_click(cx.listener(|this, _, _, cx| this.submit_source(cx)));
         }
         let mut row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .rest()
                     .child(ui::input(&state, focused, p)),
             )
             .child(go);
@@ -732,15 +636,12 @@ impl DetailsView {
 
 /// "2.37 copies" / "2,37 копии".
 pub fn copies_text(v: f32) -> String {
-    let s = format!("{v:.2}");
-    match lang() {
-        Lang::Ru => s.replace('.', ","),
-        Lang::En => s,
-    }
+    decimal(format!("{v:.2}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]

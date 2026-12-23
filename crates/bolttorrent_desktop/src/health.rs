@@ -2,10 +2,16 @@
 //! behind the answer, the last 24 hours and what happened in them. Read from the snapshot, the
 //! engine's journal and the session's numbers; `views::dialogs::health` draws it.
 
+#[cfg(test)]
+mod tests;
+
 use crate::{
-    api::{AirHour, EngineEvent, EventKind, Kind, Link, SessionStats, Snapshot, StateName},
-    format::{NB, bytes, clock, duration, when},
-    i18n::{L, Lang, count, lang, plural},
+    api::{
+        AirHour, EngineEvent, EventKind, Kind, KnownVpn, Link, SessionStats, Snapshot, StateName,
+        VpnQuestion,
+    },
+    format::{bytes, clock, duration, when},
+    i18n::{L, Lf, count, plural},
     present::{after_colon, engine_text, event_for, event_text, human_error},
     trouble::{self, PortMove},
     views::hero::since,
@@ -68,6 +74,10 @@ pub enum Act {
         all: bool,
     },
     AskAgain(Vec<String>),
+    /// The VPN that has the adapter's name now is Air's.
+    AllowVpn(KnownVpn),
+    /// A command for the terminal, to the clipboard.
+    CopyCommand(String),
 }
 
 /// A sentence of a check with its own buttons.
@@ -206,13 +216,6 @@ pub struct Health {
     pub unreached: bool,
 }
 
-fn l2(en: String, ru: String) -> String {
-    match lang() {
-        Lang::En => en,
-        Lang::Ru => ru,
-    }
-}
-
 /// What the verdict and the checks read, worked out once.
 struct Facts<'a> {
     i: &'a Input<'a>,
@@ -344,6 +347,13 @@ fn verdict(f: &Facts) -> Verdict {
                 L("Looking for the adapter…", "Ищем адаптер…").to_owned(),
             );
         }
+        Link::Waiting { .. } if s.air_question.is_some() => {
+            return say(
+                Level::Red,
+                L("Air is stopped: is this your VPN?", "Эфир стоит: это ваш VPN?").to_owned(),
+                s.air_question.as_ref().map(whose_vpn).unwrap_or_default(),
+            );
+        }
         Link::Waiting { reason, .. } => {
             let gone = f
                 .losses
@@ -351,11 +361,10 @@ fn verdict(f: &Facts) -> Verdict {
                 .filter(|l| l.gone)
                 .map(|l| duration(f.i.now.saturating_sub(l.at)));
             let reason = engine_text(reason);
-            let reason = reason.trim_end_matches('.');
-            let lasts = match (gone, lang()) {
-                (Some(d), Lang::En) => format!(", for {d} now"),
-                (Some(d), Lang::Ru) => format!(", уже {d}"),
-                (None, _) => String::new(),
+            let reason = reason.trim_end_matches(crate::i18n::STOPS);
+            let lasts = match gone {
+                Some(d) => Lf!(", for {d} now", ", уже {d}"),
+                None => String::new(),
             };
             let then = L(
                 "Air goes on by itself once it is back; nothing goes out past the VPN.",
@@ -364,7 +373,7 @@ fn verdict(f: &Facts) -> Verdict {
             return say(
                 Level::Red,
                 L("Air is stopped: the adapter is gone", "Эфир стоит: адаптера нет").to_owned(),
-                format!("{reason}{lasts}. {then}"),
+                format!("{reason}{lasts}{stop}{then}", stop = crate::i18n::stop()),
             );
         }
         Link::Up { .. } => {}
@@ -409,9 +418,9 @@ fn verdict(f: &Facts) -> Verdict {
                 ["torrent has", "torrents have"],
                 ["раздачи", "раздач", "раздач"],
             );
-            l2(
-                format!("The adapter works, but {n} an error. «Errors» over the list shows them."),
-                format!("Адаптер работает, но у {n} ошибка. Их покажет фильтр «Ошибки»."),
+            Lf!(
+                "The adapter works, but {n} an error. «Errors» over the list shows them.",
+                "Адаптер работает, но у {n} ошибка. Их покажет фильтр «Ошибки».",
             )
         } else {
             L(
@@ -429,36 +438,32 @@ fn verdict(f: &Facts) -> Verdict {
     let up_for = f.up_for.unwrap_or(0);
     if f.unreached {
         let d = duration(up_for);
-        let lead = l2(
-            format!("Only peers with an open port get anything: not one came in for {d}."),
-            format!("Раздача идёт только тем, у кого открыт порт: за {d} ни одного входящего."),
+        let lead = Lf!(
+            "Only peers with an open port get anything: not one came in for {d}.",
+            "Раздача идёт только тем, у кого открыт порт: за {d} ни одного входящего.",
         );
         if let Some(m) = f.moved {
             return say(
                 Level::Red,
                 L("Peers can't connect to Air", "Пиры не могут подключиться к Эфиру").to_owned(),
-                l2(
-                    format!(
-                        "{lead} Most likely the VPN still forwards the old port {}, while Air listens on {}.",
-                        m.wanted, m.now
-                    ),
-                    format!(
-                        "{lead} Скорее всего, VPN пробрасывает старый порт {}, а Эфир слушает {}.",
-                        m.wanted, m.now
-                    ),
+                Lf!(
+                    "{lead} Most likely the VPN still forwards the old port {wanted}, while Air listens on {now}.",
+                    "{lead} Скорее всего, VPN пробрасывает старый порт {wanted}, а Эфир слушает {now}.",
+                    wanted = m.wanted,
+                    now = m.now,
                 ),
             );
         }
         let port = f.port.map_or_else(String::new, |p| format!(" {p}"));
         let why = if s.air_reach.private_address {
-            l2(
-                format!("The adapter's address is a private one: the VPN has to forward port{port} to this computer."),
-                format!("Адрес у адаптера частный: нужно, чтобы VPN пробрасывал порт{port} на этот компьютер."),
+            Lf!(
+                "The adapter's address is a private one: the VPN has to forward port{port} to this computer.",
+                "Адрес у адаптера частный: нужно, чтобы VPN пробрасывал порт{port} на этот компьютер.",
             )
         } else {
-            l2(
-                format!("Check that port{port} is open on the VPN's side."),
-                format!("Проверьте, открыт ли порт{port} на стороне VPN."),
+            Lf!(
+                "Check that port{port} is open on the VPN's side.",
+                "Проверьте, открыт ли порт{port} на стороне VPN.",
             )
         };
         return say(
@@ -486,9 +491,9 @@ fn verdict(f: &Facts) -> Verdict {
         return say(
             Level::Amber,
             L("Nobody has come in for long", "Давно никто не подключался").to_owned(),
-            l2(
-                format!("Peers used to connect by themselves, but none has for more than {d}. If that goes on, check the port on the VPN's side."),
-                format!("Раньше пиры подключались сами, но уже больше {d} — никто. Если так и останется, проверьте порт на стороне VPN."),
+            Lf!(
+                "Peers used to connect by themselves, but none has for more than {d}. If that goes on, check the port on the VPN's side.",
+                "Раньше пиры подключались сами, но уже больше {d} — никто. Если так и останется, проверьте порт на стороне VPN.",
             ),
         );
     }
@@ -497,18 +502,21 @@ fn verdict(f: &Facts) -> Verdict {
             return say(
                 Level::Amber,
                 L("Air's port has changed", "Порт Эфира сменился").to_owned(),
-                l2(
-                    format!("Port {} was busy, so Air listens on {}. If the VPN forwards the old one, peers won't get in.", m.wanted, m.now),
-                    format!("Порт {} был занят, и Эфир слушает {}. Если VPN пробрасывает старый, пиры не подключатся.", m.wanted, m.now),
+                Lf!(
+                    "Port {wanted} was busy, so Air listens on {now}. If the VPN forwards the old one, peers won't get in.",
+                    "Порт {wanted} был занят, и Эфир слушает {now}. Если VPN пробрасывает старый, пиры не подключатся.",
+                    wanted = m.wanted,
+                    now = m.now,
                 ),
             );
         }
         return say(
             Level::Calm,
             L("Air has just started", "Эфир недавно запущен").to_owned(),
-            l2(
-                format!("It has run for {}. Whether peers get in shows after 10 minutes.", duration(up_for)),
-                format!("Работает {}. Подключаются ли к нему пиры, будет видно через 10 минут.", duration(up_for)),
+            Lf!(
+                "It has run for {time}. Whether peers get in shows after 10 minutes.",
+                "Работает {time}. Подключаются ли к нему пиры, будет видно через 10 минут.",
+                time = duration(up_for),
             ),
         );
     }
@@ -523,23 +531,27 @@ fn verdict(f: &Facts) -> Verdict {
             .to_owned(),
         );
     }
+    if s.air_reach.answers_past {
+        return say(
+            Level::Amber,
+            L("Air seeds, but one rule is missing", "Эфир раздаёт, но не хватает одного правила").to_owned(),
+            L(
+                "The system's own answers to peers leave past the VPN. “Kill switch” below says how to mend it.",
+                "Собственные ответы системы пирам уходят мимо VPN. Как это исправить, написано ниже, в «Защите».",
+            )
+            .to_owned(),
+        );
+    }
     let n = s.air_reach.incoming;
     say(
         Level::Calm,
         L("All is well with Air", "С Эфиром всё в порядке").to_owned(),
-        l2(
-            format!(
-                "Seeding {}, {} connected; peers came in by themselves {}.",
-                count(f.seeding as u64, ["torrent", "torrents"], ["", "", ""]),
-                count(f.peers, ["peer", "peers"], ["", "", ""]),
-                count(n, ["time", "times"], ["", "", ""]),
-            ),
-            format!(
-                "Раздаётся {}, на связи {}; пиры сами подключались {}.",
-                count(f.seeding as u64, ["", ""], ["торрент", "торрента", "торрентов"]),
-                count(f.peers, ["", ""], ["пир", "пира", "пиров"]),
-                count(n, ["", ""], ["раз", "раза", "раз"]),
-            ),
+        Lf!(
+            "Seeding {torrents}, {peers} connected; peers came in by themselves {times}.",
+            "Раздаётся {torrents}, на связи {peers}; пиры сами подключались {times}.",
+            torrents = count(f.seeding as u64, ["torrent", "torrents"], ["раздача", "раздачи", "раздач"]),
+            peers = count(f.peers, ["peer", "peers"], ["пир", "пира", "пиров"]),
+            times = count(n, ["time", "times"], ["раз", "раза", "раз"]),
         ),
     )
 }
@@ -560,22 +572,45 @@ fn not_running(key: &'static str, title: &'static str) -> Check {
     }
 }
 
+/// Names like `tun0` go to whichever VPN connects first.
+pub fn whose_vpn(q: &VpnQuestion) -> String {
+    Lf!(
+        "{name} was {was}, now it is {now}. Whichever VPN connects first gets this name, so it can be another one. Air sends nothing through it until you say it may.",
+        "{name} был {was}, теперь это {now}. Такое имя получает тот VPN, который подключился первым, и это может быть другой. Пока вы не разрешите, Эфир ничего через него не отправит.",
+        name = q.now.name,
+        was = q.was.says(),
+        now = q.now.says(),
+    )
+}
+
+/// The button that answers it.
+pub fn it_is_mine() -> &'static str {
+    L("Yes, use this VPN", "Да, раздавать через него")
+}
+
 fn adapter(f: &Facts) -> Check {
     let (state, value, parts) = match &f.i.s.link {
         Link::Up { adapter, address, .. } => {
             let value = f.i.s.air_reach.up_since_unix.map_or_else(
                 || L("works", "работает").to_owned(),
-                |t| format!("{} {}", L("works since", "работает с"), since(t, f.i.now)),
+                |t| Lf!("works since {when}", "работает с {when}", when = since(t, f.i.now)),
             );
             (State::Ok, value, plain(format!("{adapter} · {address}")))
         }
         Link::Starting { adapter, .. } => {
             (State::Idle, L("looking for it", "ищем").to_owned(), plain(adapter.clone()))
         }
+        Link::Waiting { reason, .. } if let Some(q) = &f.i.s.air_question => {
+            let part = Part {
+                text: whose_vpn(q),
+                acts: vec![Act::AllowVpn(q.now.clone()), Act::PickAdapter],
+            };
+            (State::Bad, engine_text(reason), vec![part])
+        }
         Link::Waiting { reason, .. } => {
             let gone = f.losses.last().filter(|l| l.gone);
             let value = match gone.map(|l| duration(f.i.now.saturating_sub(l.at))) {
-                Some(d) => l2(format!("gone for {d}"), format!("нет уже {d}")),
+                Some(d) => Lf!("gone for {d}", "нет уже {d}"),
                 None if f.i.needs_adapter => L("not chosen", "не выбран").to_owned(),
                 None => L("not there", "нет").to_owned(),
             };
@@ -603,9 +638,10 @@ fn protection(f: &Facts) -> Check {
     let value = if n == 0 {
         L("was not needed", "не понадобилась").to_owned()
     } else {
-        l2(
-            format!("{} in 24 h", count(n, ["time", "times"], ["", "", ""])),
-            format!("{} за сутки", count(n, ["", ""], ["раз", "раза", "раз"])),
+        Lf!(
+            "{times} in 24 h",
+            "{times} за сутки",
+            times = count(n, ["time", "times"], ["раз", "раза", "раз"]),
         )
     };
     let text = if n == 0 {
@@ -615,34 +651,68 @@ fn protection(f: &Facts) -> Check {
         )
         .to_owned()
     } else {
-        let end = match (n, lang()) {
-            (1, Lang::En) => "Air stopped: nothing went out past the VPN",
-            (1, Lang::Ru) => "Эфир вставал: мимо VPN раздача не шла",
-            (_, Lang::En) => "Air stopped each time: nothing went out past the VPN",
-            (_, Lang::Ru) => "Эфир каждый раз вставал: мимо VPN раздача не шла",
+        let end = match n {
+            1 => L(
+                "Air stopped: nothing went out past the VPN",
+                "Эфир вставал: мимо VPN раздача не шла",
+            ),
+            _ => L(
+                "Air stopped each time: nothing went out past the VPN",
+                "Эфир каждый раз вставал: мимо VPN раздача не шла",
+            ),
         };
-        format!("{}. {end}", tell(&day))
+        format!("{}{stop}{end}", tell(&day), stop = crate::i18n::stop())
     };
+    let mut parts = plain(text);
+    let missing = missing_rule(&f.i.s.link).filter(|_| f.i.s.air_reach.answers_past);
+    let (state, value) = match &missing {
+        Some(_) => (State::Warn, L("a rule is missing", "не хватает правила").to_owned()),
+        None => (State::Ok, value),
+    };
+    parts.extend(missing);
     Check {
         key: "protection",
-        state: State::Ok,
+        state,
         title: L("Kill switch", "Защита"),
         value,
-        parts: plain(text),
+        parts,
     }
+}
+
+/// Air's packets are tied to the adapter, the kernel's own are not: a VPN that is not the
+/// computer's way out needs a rule for them (docs/VPN.md, «Only Air through the VPN»).
+fn missing_rule(link: &Link) -> Option<Part> {
+    let Link::Up { adapter, address, .. } = link else { return None };
+    let ip = address.split(',').map(str::trim).find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())?;
+    let text = L(
+        "When a peer knocks at a closed port, Linux turns it away by itself, and that answer leaves over your ordinary connection: your provider sees the peer's address. A rule sends it through the VPN. Copy the command and run it in a terminal; it holds until the VPN connects again. How to keep it for good is in docs/VPN.md, “Only Air through the VPN”",
+        "Когда пир стучится в закрытый порт, Linux сам отвечает отказом, и этот ответ уходит через обычное подключение: провайдер видит адрес пира. Правило отправит его через VPN. Скопируйте команду и выполните её в терминале; она действует до следующего подключения VPN. Как оставить её навсегда, написано в docs/VPN.md, раздел «Only Air through the VPN»",
+    );
+    Some(Part {
+        text: text.to_owned(),
+        // A name goes into the command only when a shell reads nothing in it.
+        acts: adapter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            .then(|| Act::CopyCommand(rule_command(adapter, ip)))
+            .into_iter()
+            .collect(),
+    })
+}
+
+fn rule_command(adapter: &str, ip: &str) -> String {
+    format!("sudo sh -c 'ip route replace default dev {adapter} table 51820 && ip rule add from {ip} table 51820'")
 }
 
 /// «Адаптер пропадал в 03:02 на 6 мин и в 11:19 на 40 с, в 14:33 сменил адрес».
 fn tell(day: &[Loss]) -> String {
     let (moves, drops): (Vec<&Loss>, Vec<&Loss>) = day.iter().partition(|l| l.moved);
-    let at = |l: &Loss| l2(format!("at {}", clock(l.at, false)), format!("в{NB}{}", clock(l.at, false)));
+    let at = |l: &Loss| Lf!("at {time}", "в\u{a0}{time}", time = clock(l.at, false));
     let one = |l: &Loss| {
-        let lasted = match (l.secs(), l.gone, lang()) {
-            (Some(s), _, Lang::En) => format!(" for {}", duration(s)),
-            (Some(s), _, Lang::Ru) => format!(" на {}", duration(s)),
-            (None, true, Lang::En) => " and is still gone".to_owned(),
-            (None, true, Lang::Ru) => " и ещё не вернулся".to_owned(),
-            (None, false, _) => String::new(),
+        let lasted = match (l.secs(), l.gone) {
+            (Some(s), _) => Lf!(" for {time}", " на {time}", time = duration(s)),
+            (None, true) => L(" and is still gone", " и ещё не вернулся").to_owned(),
+            (None, false) => String::new(),
         };
         format!("{}{lasted}", at(l))
     };
@@ -650,7 +720,7 @@ fn tell(day: &[Loss]) -> String {
     let listed = |v: &[String]| match v {
         [] => String::new(),
         [a] => a.clone(),
-        [a @ .., last] => format!("{}{and}{last}", a.join(", ")),
+        [a @ .., last] => format!("{}{and}{last}", a.join(crate::i18n::comma())),
     };
     let mut out = String::new();
     if !drops.is_empty() {
@@ -662,26 +732,26 @@ fn tell(day: &[Loss]) -> String {
             let times = drops.len() as u64;
             let whole = duration(drops.iter().filter_map(|l| l.secs()).sum());
             let last = one(drops[drops.len() - 1]);
-            out = l2(
-                format!("{went} {times} times, {whole} in all, last {last}"),
-                format!(
-                    "{went} {}, всего на {whole}, последний раз {last}",
-                    count(times, ["", ""], ["раз", "раза", "раз"])
-                ),
+            out = Lf!(
+                "{went} {times}, {whole} in all, last {last}",
+                "{went} {times}, всего на {whole}, последний раз {last}",
+                times = count(times, ["time", "times"], ["раз", "раза", "раз"]),
             );
         }
     }
     if let Some(last) = moves.last() {
-        let changed = match (moves.len() as u64, lang()) {
-            (1, Lang::En) => format!("changed its address {}", at(last)),
-            (1, Lang::Ru) => format!("{} сменил адрес", at(last)),
-            (n, Lang::En) => format!("changed its address {n} times"),
-            (n, Lang::Ru) => format!("{} менял адрес", count(n, ["", ""], ["раз", "раза", "раз"])),
+        let changed = match moves.len() as u64 {
+            1 => Lf!("changed its address {when}", "{when} сменил адрес", when = at(last)),
+            n => Lf!(
+                "changed its address {times}",
+                "{times} менял адрес",
+                times = count(n, ["time", "times"], ["раз", "раза", "раз"]),
+            ),
         };
         out = if out.is_empty() {
-            format!("{} {changed}", L("The adapter", "Адаптер"))
+            Lf!("The adapter {changed}", "Адаптер {changed}")
         } else {
-            format!("{out}, {changed}")
+            format!("{out}{comma}{changed}", comma = crate::i18n::comma())
         };
     }
     out
@@ -697,22 +767,22 @@ fn incoming(f: &Facts) -> Check {
     let (state, value, text) = if n > 0 {
         let hour = reach.hours[23].map(|h| h.incoming).filter(|h| *h > 0);
         let lately = hour.map_or_else(String::new, |h| {
-            l2(format!(". {h} in this hour"), format!(". В этом часу — {h}"))
+            Lf!(". {h} in this hour", ". В этом часу — {h}")
         });
         (
             State::Ok,
-            format!("{n} {} {}", L("since", "с"), since(up_since, f.i.now)),
+            Lf!("{n} since {when}", "{n} с {when}", when = since(up_since, f.i.now)),
             format!(
                 "{}{lately}",
                 L("Peers connect to you by themselves: the port is open", "Пиры подключаются к вам сами: порт открыт")
             ),
         )
     } else {
-        let value = l2(format!("0 in {}", duration(up_for)), format!("0 за {}", duration(up_for)));
+        let value = Lf!("0 in {time}", "0 за {time}", time = duration(up_for));
         if f.unreached {
             let before = before(f, up_since).map_or_else(String::new, |h| {
                 let at = clock(up_since, false);
-                l2(format!(". Before {at} it was {h} an hour"), format!(". До {at} — {h} за час"))
+                Lf!(". Before {at} it was {h} an hour", ". До {at} — {h} за час")
             });
             (
                 State::Bad,
@@ -775,11 +845,12 @@ fn port(f: &Facts) -> Check {
             } else {
                 State::Warn
             },
-            l2(format!("{now} instead of {}", m.wanted), format!("{now} вместо {}", m.wanted)),
+            Lf!("{now} instead of {wanted}", "{now} вместо {wanted}", wanted = m.wanted),
             Part {
-                text: l2(
-                    format!("Port {0} was busy at the start, so Air took {now}. If the VPN forwards {0}, go back to it", m.wanted),
-                    format!("При запуске порт {0} был занят, Эфир взял {now}. Если VPN пробрасывает {0}, верните его", m.wanted),
+                text: Lf!(
+                    "Port {wanted} was busy at the start, so Air took {now}. If the VPN forwards {wanted}, go back to it",
+                    "При запуске порт {wanted} был занят, Эфир взял {now}. Если VPN пробрасывает {wanted}, верните его",
+                    wanted = m.wanted,
                 ),
                 acts: vec![Act::RestorePort(m.wanted)],
             },
@@ -824,18 +895,20 @@ fn trackers(f: &Facts) -> Check {
             ),
         };
     }
-    let value = l2(
-        format!("{ok} of {all} answer"),
-        format!("{ok} из {all} {}", plural(ok as u64, ["", ""], ["отвечает", "отвечают", "отвечают"])),
+    let value = Lf!(
+        "{ok} of {all} answer",
+        "{ok} из {all} {ru_word}",
+        ru_word = plural(ok as u64, ["", ""], ["отвечает", "отвечают", "отвечают"]),
     );
     let mut parts: Vec<Part> = bad
         .iter()
         .take(TRACKERS)
         .map(|b| {
             let n = b.hashes.len() as u64;
-            let whose = l2(
-                format!("on {}", count(n, ["torrent", "torrents"], ["", "", ""])),
-                format!("у {}", count(n, ["", ""], ["раздачи", "раздач", "раздач"])),
+            let whose = Lf!(
+                "on {torrents}",
+                "у {torrents}",
+                torrents = count(n, ["torrent", "torrents"], ["раздачи", "раздач", "раздач"]),
             );
             // The engine keeps a private torrent's only tracker, and without any a public one
             // would be found through DHT alone: it stays there.
@@ -860,16 +933,16 @@ fn trackers(f: &Facts) -> Check {
             }
             acts.push(Act::AskAgain(b.hashes.clone()));
             Part {
-                text: format!("{}: {}, {whose}", b.host, after_colon(&human_error(&b.error))),
+                text: format!("{}{colon}{}{comma}{whose}", b.host, after_colon(&human_error(&b.error)), comma = crate::i18n::comma(), colon = crate::i18n::colon()),
                 acts,
             }
         })
         .collect();
     let rest = bad.len().saturating_sub(TRACKERS) as u64;
     if rest > 0 {
-        parts.extend(plain(l2(
-            format!("And {rest} more; each torrent's are on its Trackers tab"),
-            format!("И ещё {rest}; свои у каждой раздачи — на вкладке «Трекеры»"),
+        parts.extend(plain(Lf!(
+            "And {rest} more; each torrent's are on its Trackers tab",
+            "И ещё {rest}; свои у каждой раздачи — на вкладке «Трекеры»",
         )));
     }
     if parts.is_empty() {
@@ -907,9 +980,11 @@ fn outgoing(f: &Facts) -> Check {
         };
     };
     let made = |name: &str, c: &crate::api::ConnStat| {
-        l2(
-            format!("{name} {} of {} succeeded", c.successes, c.attempts),
-            format!("{name} {} из {} удачно", c.successes, c.attempts),
+        Lf!(
+            "{name} {successes} of {attempts} succeeded",
+            "{name} {successes} из {attempts} удачно",
+            successes = c.successes,
+            attempts = c.attempts,
         )
     };
     let mut facts = Vec::new();
@@ -933,10 +1008,10 @@ fn outgoing(f: &Facts) -> Check {
         state: if tries >= 50 && good == 0 { State::Warn } else { State::Ok },
         title,
         value,
-        parts: plain(format!(
-            "{}: {}",
-            L("We connect to peers ourselves, both networks together", "Сами подключаемся к пирам, обе сети вместе"),
-            facts.join(", ")
+        parts: plain(Lf!(
+            "We connect to peers ourselves, both networks together: {facts}",
+            "Сами подключаемся к пирам, обе сети вместе: {facts}",
+            facts = facts.join(crate::i18n::comma()),
         )),
     }
 }
@@ -1055,20 +1130,23 @@ fn loss_text(l: &Loss, i: &Input) -> String {
         n => n,
     };
     if l.moved {
-        return match (l.secs(), lang()) {
-            (Some(s), Lang::En) => format!("The adapter changed its address: Air restarted in {}", duration(s)),
-            (Some(s), Lang::Ru) => format!("Адаптер сменил адрес: Эфир перезапущен за {}", duration(s)),
-            (None, Lang::En) => "The adapter changed its address".to_owned(),
-            (None, Lang::Ru) => "Адаптер сменил адрес".to_owned(),
+        return match l.secs() {
+            Some(s) => Lf!(
+                "The adapter changed its address: Air restarted in {time}",
+                "Адаптер сменил адрес: Эфир перезапущен за {time}",
+                time = duration(s),
+            ),
+            None => L("The adapter changed its address", "Адаптер сменил адрес").to_owned(),
         };
     }
-    match (l.secs(), l.gone, lang()) {
-        (Some(s), _, Lang::En) => format!("{name} went for {}, back by itself", duration(s)),
-        (Some(s), _, Lang::Ru) => format!("{name} пропал на {}, вернулся сам", duration(s)),
-        (None, true, Lang::En) => format!("{name} went and is not back yet"),
-        (None, true, Lang::Ru) => format!("{name} пропал и ещё не вернулся"),
-        (None, false, Lang::En) => format!("{name} went"),
-        (None, false, Lang::Ru) => format!("{name} пропадал"),
+    match (l.secs(), l.gone) {
+        (Some(s), _) => Lf!(
+            "{name} went for {time}, back by itself",
+            "{name} пропал на {time}, вернулся сам",
+            time = duration(s),
+        ),
+        (None, true) => Lf!("{name} went and is not back yet", "{name} пропал и ещё не вернулся"),
+        (None, false) => Lf!("{name} went", "{name} пропадал"),
     }
 }
 
@@ -1104,7 +1182,7 @@ fn story(f: &Facts) -> Vec<Line> {
 /// The time of a line: the clock today, yesterday's with its day, else the date.
 pub fn line_time(at: u64, now: u64) -> String {
     let (day, time) = (when(at, now), clock(at, false));
-    if day == time { time } else { format!("{day}, {time}") }
+    if day == time { time } else { format!("{day}{comma}{time}", comma = crate::i18n::comma()) }
 }
 
 /// What an hour's column of «Отдача» and «Входящие», and its stretch of the strip say.
@@ -1118,11 +1196,13 @@ pub fn hour_tip(h: &Hour, row: Row) -> String {
         (Row::Adapter, Run::Up) => L("the adapter worked", "адаптер работал").to_owned(),
         (Row::Adapter, Run::Unknown) => unknown(),
         (_, Run::Down) => stood(),
-        (Row::Up, _) => l2(format!("{} sent", bytes(h.up)), format!("отдано {}", bytes(h.up))),
+        (Row::Up, _) => Lf!("{size} sent", "отдано {size}", size = bytes(h.up)),
         (Row::In, _) => match h.air {
-            Some(a) => l2(
-                format!("{} came in", count(a.incoming, ["peer", "peers"], ["", "", ""])),
-                count(a.incoming, ["", ""], ["входящее", "входящих", "входящих"]),
+            Some(a) => Lf!(
+                "{peers} came in",
+                "{ru_count}",
+                peers = count(a.incoming, ["peer", "peers"], ["", "", ""]),
+                ru_count = count(a.incoming, ["", ""], ["входящее", "входящих", "входящих"]),
             ),
             None => unknown(),
         },
@@ -1135,251 +1215,4 @@ pub enum Row {
     Adapter,
     Up,
     In,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        api::{
-            Backend as _, Torrent, Tracker,
-            demo::{DemoBackend, DemoOptions},
-        },
-        views::list::sort::tests::torrent,
-    };
-
-    const NOW: u64 = 1_765_800_000;
-
-    fn snap() -> Snapshot {
-        let demo = DemoBackend::without_clock(DemoOptions::default());
-        let mut s = futures::FutureExt::now_or_never(demo.snapshot())
-            .expect("the demo answers at once")
-            .unwrap();
-        s.torrents = vec![torrent("a", Kind::Air, StateName::Seeding)];
-        s.air_reach.up_since_unix = Some(NOW - 2820);
-        s.air_reach.incoming = 0;
-        s.air_reach.private_address = true;
-        s.air_reach.hours = [None; 24];
-        s
-    }
-
-    fn ev(at: u64, kind: EventKind, text: &str) -> EngineEvent {
-        EngineEvent {
-            id: 0,
-            at_unix: at,
-            kind,
-            info_hash: None,
-            name: None,
-            text: text.into(),
-            scope: Some(Kind::Air),
-            hidden: false,
-        }
-    }
-
-    fn health(s: &Snapshot, events: &[EngineEvent]) -> Health {
-        Health::of(&Input {
-            s,
-            events,
-            stats: None,
-            needs_adapter: false,
-            paused: false,
-            now: NOW,
-        })
-    }
-
-    fn check<'a>(h: &'a Health, key: &str) -> &'a Check {
-        h.checks.iter().find(|c| c.key == key).unwrap()
-    }
-
-    fn dead(t: &mut Torrent, host: &str, error: bool) {
-        t.trackers.push(Tracker {
-            host: host.into(),
-            seeders: None,
-            leechers: None,
-            last_ok_secs: (!error).then_some(60),
-            next_announce_secs: None,
-            error: error.then(|| "timed out".to_owned()),
-            contacted: true,
-            updating: false,
-            warning: None,
-        });
-    }
-
-    #[test]
-    fn the_verdict_names_the_worst_thing() {
-        let _g = crate::i18n::TEST_LOCK.lock();
-        crate::i18n::set_lang(Lang::Ru);
-        let of = |s: &Snapshot| {
-            let v = health(s, &[]).verdict;
-            (v.level, v.title)
-        };
-        let mut s = snap();
-        let (level, title) = of(&s);
-        assert_eq!((level, title.as_str()), (Level::Red, "К Эфиру никто не подключается"));
-        // The port moved: the likely reason is said.
-        s.link = Link::Up {
-            adapter: "TorrentVPN".into(),
-            address: "10.8.0.6".into(),
-            listen_port: Some(50122),
-        };
-        s.settings.air_port_lost = Some(51413);
-        let h = health(&s, &[]);
-        assert_eq!(h.verdict.title, "Пиры не могут подключиться к Эфиру");
-        assert!(h.verdict.text.contains("старый порт 51413, а Эфир слушает 50122"));
-        assert!(h.unreached);
-        assert_eq!(check(&h, "port").parts[0].acts, [Act::RestorePort(51413)]);
-        assert_eq!(check(&h, "port").state, State::Bad);
-        // A few minutes after a start nothing is certain.
-        s.air_reach.up_since_unix = Some(NOW - 200);
-        assert_eq!(of(&s), (Level::Amber, "Порт Эфира сменился".into()));
-        s.settings.air_port_lost = None;
-        assert_eq!(of(&s), (Level::Calm, "Эфир недавно запущен".into()));
-        // Someone came in: all is well.
-        s.air_reach.incoming = 3;
-        assert_eq!(of(&s), (Level::Calm, "С Эфиром всё в порядке".into()));
-        // A dead tracker the torrents can do without does not spoil it; the only one does.
-        dead(&mut s.torrents[0], "dead.example", true);
-        assert_eq!(of(&s), (Level::Amber, "Трекеры не отвечают".into()));
-        // Its only tracker is never taken away.
-        let h = health(&s, &[]);
-        assert!(matches!(check(&h, "trackers").parts[0].acts[..], [Act::AskAgain(_)]));
-        dead(&mut s.torrents[0], "ok.example", false);
-        assert_eq!(of(&s).0, Level::Calm);
-        let h = health(&s, &[]);
-        assert_eq!(check(&h, "trackers").state, State::Warn);
-        assert_eq!(check(&h, "trackers").value, "1 из 2 отвечает");
-        assert_eq!(check(&h, "trackers").parts[0].acts.len(), 2);
-        // Nothing seeds.
-        s.torrents[0].state = StateName::Checking;
-        assert_eq!(of(&s), (Level::Calm, "Идёт проверка файлов".into()));
-        s.torrents[0].state = StateName::Paused;
-        assert_eq!(of(&s), (Level::Amber, "Эфир на паузе".into()));
-        s.torrents[0].state = StateName::Error;
-        assert_eq!(of(&s), (Level::Amber, "Сейчас ничего не раздаётся".into()));
-        // One paused by hand does not hide the one that broke.
-        let mut other = s.torrents[0].clone();
-        other.info_hash = "other".into();
-        other.state = StateName::Paused;
-        s.torrents.push(other);
-        assert_eq!(of(&s), (Level::Amber, "Сейчас ничего не раздаётся".into()));
-        s.torrents.pop();
-        s.torrents.clear();
-        assert_eq!(of(&s), (Level::Calm, "Раздавать пока нечего".into()));
-        // Without the adapter the rest does not matter.
-        s.link = Link::Waiting {
-            reason: "Adapter \"TorrentVPN\" not found".into(),
-            adapter: "TorrentVPN".into(),
-        };
-        let h = health(&s, &[ev(NOW - 300, EventKind::AdapterLost, "Adapter \"TorrentVPN\" not found")]);
-        assert_eq!(h.verdict.title, "Эфир стоит: адаптера нет");
-        assert!(h.verdict.text.contains("уже 5\u{a0}мин"), "{}", h.verdict.text);
-        assert_eq!(check(&h, "adapter").state, State::Bad);
-        assert_eq!(check(&h, "port").state, State::Idle);
-        crate::i18n::set_lang(Lang::En);
-    }
-
-    #[test]
-    fn long_silence_after_visitors_is_amber() {
-        let mut s = snap();
-        s.air_reach.incoming = 40;
-        s.air_reach.up_since_unix = Some(NOW - 20 * HOUR);
-        let full = |incoming| Some(AirHour { incoming, up_secs: 3600 });
-        s.air_reach.hours = [full(5); 24];
-        assert_eq!(health(&s, &[]).verdict.level, Level::Calm);
-        for h in &mut s.air_reach.hours[17..] {
-            *h = full(0);
-        }
-        assert_eq!(health(&s, &[]).verdict.level, Level::Amber);
-        // Hours nobody counted are not silence.
-        s.air_reach.hours[20] = None;
-        assert_eq!(health(&s, &[]).verdict.level, Level::Calm);
-    }
-
-    #[test]
-    fn losses_pair_with_returns_and_say_what_is_not_known() {
-        let _g = crate::i18n::TEST_LOCK.lock();
-        crate::i18n::set_lang(Lang::Ru);
-        let s = snap();
-        use EventKind::*;
-        // Newest first, as the engine keeps them; the change and the return share a second.
-        let t = NOW - 2825;
-        let events = [
-            ev(t + 5, PortFallback, "Air port 51413 is reserved or in use. Using port 50122."),
-            ev(t + 5, AdapterBack, "Adapter available again"),
-            ev(t, AdapterLost, "Adapter address changed"),
-            ev(NOW - 15000 + 40, AdapterBack, "Adapter available again"),
-            ev(NOW - 15000, AdapterLost, "Adapter \"TorrentVPN\" not found"),
-            // BoltTorrent was closed while it was gone.
-            ev(NOW - 40000, AdapterLost, "Adapter \"TorrentVPN\" not found"),
-            ev(NOW - 200_000, AdapterLost, "Adapter \"TorrentVPN\" not found"),
-        ];
-        let l = losses(&events, &s);
-        assert_eq!(l.len(), 4);
-        assert_eq!((l[3].moved, l[3].secs()), (true, Some(5)));
-        assert_eq!((l[2].moved, l[2].secs()), (false, Some(40)));
-        assert_eq!((l[1].back, l[1].gone), (None, false));
-        let h = health(&s, &events);
-        let c = check(&h, "protection");
-        assert_eq!(c.value, "3 раза за сутки");
-        assert!(c.parts[0].text.contains("на 40\u{a0}с, в\u{a0}"), "{}", c.parts[0].text);
-        assert!(c.parts[0].text.ends_with("мимо VPN раздача не шла"));
-        assert_eq!(h.day.losses, 3);
-        assert_eq!(h.day.gaps.len(), 3);
-        // The address and the port changed together: one sign, the graver one, two lines.
-        let last = h.day.signs.last().unwrap();
-        assert_eq!((last.1, last.2.len()), (MOVED, 2));
-        assert_eq!(h.story.len(), STORY);
-        assert!(h.story.iter().any(|l| l.text == "Адаптер сменил адрес: Эфир перезапущен за 5\u{a0}с"));
-        // None in a day.
-        let h = health(&s, &events[6..]);
-        assert_eq!(check(&h, "protection").value, "не понадобилась");
-        crate::i18n::set_lang(Lang::En);
-    }
-
-    #[test]
-    fn a_dead_tracker_is_told_once() {
-        let s = snap();
-        let events: Vec<EngineEvent> = (0..9)
-            .map(|i| ev(NOW - i * 1800, EventKind::TrackerError, "t.example · timed out"))
-            .collect();
-        let h = health(&s, &events);
-        assert_eq!(h.story.len(), 1);
-        assert_eq!(h.story[0].at, NOW);
-    }
-
-    #[test]
-    fn hours_without_data_are_not_zeros() {
-        let _g = crate::i18n::TEST_LOCK.lock();
-        crate::i18n::set_lang(Lang::En);
-        let mut s = snap();
-        s.air_reach.up_since_unix = Some(NOW - 100);
-        s.torrents[0].up_hours = vec![0; 24];
-        s.torrents[0].up_hours[10] = 5 << 20;
-        s.air_reach.hours[21] = Some(AirHour::default());
-        s.air_reach.hours[22] = Some(AirHour { incoming: 4, up_secs: 900 });
-        s.air_reach.hours[23] = Some(AirHour { incoming: 0, up_secs: 90 });
-        let d = health(&s, &[]).day;
-        assert_eq!(d.hours[0].run, Run::Unknown);
-        assert_eq!(d.hours[10].run, Run::Up, "it sent something then");
-        assert_eq!((d.hours[21].run, d.hours[22].run, d.hours[23].run), (Run::Down, Run::Up, Run::Up));
-        assert!(hour_tip(&d.hours[0], Row::In).contains("no data"));
-        assert!(hour_tip(&d.hours[10], Row::In).contains("no data"));
-        assert!(hour_tip(&d.hours[10], Row::Up).ends_with("5.0\u{a0}MB sent"));
-        assert!(hour_tip(&d.hours[21], Row::In).contains("not running"));
-        assert!(hour_tip(&d.hours[22], Row::In).ends_with("4 peers came in"));
-        assert!(hour_tip(&d.hours[23], Row::In).ends_with("0 peers came in"));
-        assert!(d.now_x > 22.9 / 24. && d.now_x <= 1.);
-    }
-
-    #[test]
-    fn what_came_in_before_the_restart_is_told() {
-        let mut s = snap();
-        let up_at = (s.air_reach.up_since_unix.unwrap() / HOUR + 23 - NOW / HOUR) as usize;
-        s.air_reach.hours[up_at - 1] = Some(AirHour { incoming: 37, up_secs: 3600 });
-        let h = health(&s, &[]);
-        assert!(check(&h, "incoming").parts[0].text.contains("37"));
-        assert_eq!(check(&h, "incoming").state, State::Bad);
-        s.air_reach.hours[up_at - 1] = None;
-        assert!(!check(&health(&s, &[]), "incoming").parts[0].text.contains("37"));
-    }
 }

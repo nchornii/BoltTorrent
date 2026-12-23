@@ -1,0 +1,178 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import { statSync } from 'node:fs';
+import { site } from '../data/site';
+import { wordmark } from '../data/letters';
+import { assets, chalk, code, contrast, ink, lemon, paper } from '../data/brand';
+import { outline, sign } from '../draw/brand';
+import { accents } from '../data/accents';
+import Window from '../app/Window.astro';
+import '../styles/brand.css';
+
+const whole = outline(sign()), [headD, shankD] = sign().map((s) => outline([s]));
+const against = (a: string, b: string) => { const c = contrast(a, b); return c >= 10 ? c.toFixed(0) : c.toFixed(1); };
+const size = (f: string) => { const n = statSync(`public/brand/${f}`).size; return n < 1000 ? `${n} bytes` : `${(n / 1000).toFixed(1)} KB`; };
+const own = [16, 20, 24, 32, 40, 48, 64];
+const bars = [
+  { view: 'tablo', side: 'dark', t: 'Tablo, dark', d: 'The accent is the one you picked, and so is the bolt.' },
+  { view: 'tablo', side: 'light', t: 'Tablo, light', d: 'A colour too pale for paper stays out of the way there, and the bolt goes over to ink.' },
+  { view: 'classic', side: 'light', t: 'Classic', d: 'A menu bar has room for the tile only. The tile never changes.' },
+] as const;
+const W = 735.93, H = 101.1, ROOM = 82.82; // the name, and the width of the bolt's head in it
+---
+<Sheet title="Brand: the bolt, the name, the colours" description="How the logo of BoltTorrent is built: the bolt that stands for the T, its fifteen numbers, the drawings for small sizes, the typeface, the colours, and the files to take.">
+<div class="p-brand">
+  <section class="b-stage" id="turn" aria-labelledby="h1">
+    <div class="b-fig"><svg class="d" viewBox="-104 -12 214 122" aria-hidden="true"><path class="lemon-face" d={whole} /></svg></div>
+    <div class="b-words">
+      <h1 id="h1">The bolt <br />is the T.</h1>
+      <p class="lead">Look at a bolt from the side: a head on a shank. Make the shank a lightning, and it reads as the T of BoltTorrent.</p>
+    </div>
+    <div class="b-desk">
+      <fieldset class="pair"><legend>Look at the bolt</legend>
+        <label><input type="radio" name="view" value="front" checked /><span>Front</span></label>
+        <label><input type="radio" name="view" value="above" /><span>Above</span></label>
+        <label><input type="radio" name="view" value="solid" /><span>Solid</span></label>
+      </fieldset>
+      <p class="note" data-live aria-live="polite" id="turn-say">This is the logo. It is flat. The depth is something this page adds, so that you can walk round it.</p>
+      <dl class="b-block" data-live>
+        <div><dt>Field</dt><dd>100 by 100</dd></div>
+        <div><dt>Seen</dt><dd id="turn-at">from the front</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="b-numbers" id="numbers" aria-labelledby="h-numbers">
+    <div class="cols"><h2 class="ink" id="h-numbers">The whole logo is fifteen numbers.</h2></div>
+    <div class="b-code" role="group" aria-label="The two lines that draw the logo. Point at a number, or walk along them with the arrow keys" data-live>
+      {code.map((l) => <p><code>{l.name}(</code>{l.args.map((a, i) => <span class="b-arg"><button type="button" class="b-n" tabindex={l.name === 'shank' && i === 0 ? 0 : -1} data-part={l.name} data-i={i} aria-pressed="false" aria-label={`${l.name}, ${a.n}`}>{a.n}</button><code>{i < l.args.length - 1 ? ',' : ')'}</code></span>)}</p>)}
+    </div>
+    <div class="cols">
+      <div class="b-plan"><svg class="d" viewBox="-3 -3 106 106" aria-hidden="true"><path class="field" d="M0 0h100v100h-100z" /><path class="ticks" d={Array.from({ length: 11 }, (_, i) => `M${i * 10} 0v${i % 5 ? 1.6 : 3}M0 ${i * 10}h${i % 5 ? 1.6 : 3}`).join('')} /><path class="plain-face" d={whole} /></svg></div>
+      <dl class="b-what ink">
+        {code.map((l) => l.args.map((a, i) => <div data-part={l.name} data-i={i}><dt>{a.n}</dt><dd>{a.d}</dd></div>))}
+      </dl>
+      <p class="b-rest note ink">The rest are rules: what is level is level, both steps are equal, and the sharp corners you see in the numbers are rounded at the end. <a href={`${site.repo}/blob/main/tools/brand/bolt.py`}>The script</a> writes every file of the logo, so nobody has to redraw it.</p>
+    </div>
+  </section>
+
+  <section class="b-gap" id="gap" aria-labelledby="h-gap">
+    <div class="b-gap-words">
+      <h2 id="h-gap">Put the head on.</h2>
+      <p>The two parts never touch. Take the head and leave the gap above the lightning that looks right to you. The drawing knows the answer.</p>
+      <div class="b-gap-say" data-live aria-live="polite"><p class="huge b-gap-n" hidden></p><p class="b-gap-t">It lies where it fell. Drag it up.</p></div>
+      <button type="button" class="btn" id="gap-again" hidden>Take it off again</button>
+    </div>
+    <svg class="b-gap-fig" viewBox="-46 -12 138 124" role="group" aria-label="The bolt in two parts">
+      <path class="ghost" d={headD} /><path class="b-ink" d={shankD} />
+      <g class="b-gap-dims"></g>
+      <g class="b-head" tabindex="0" role="button" aria-label="The head of the bolt. Move it with the arrow keys and press Enter to let go"><path d={headD} /></g>
+    </svg>
+  </section>
+
+  <section class="b-small sheet" id="small" aria-labelledby="h-small">
+    <div class="cols">
+      <h2 class="ink" id="h-small">Too small to shrink.</h2>
+      <p class="ink lead">Shrink the bolt to 16 pixels and the gap under its head is thinner than one of them. It blurs, and the two parts grow together. So the six sizes that Windows shows most are drawn apart, with every level edge on a whole pixel.</p>
+      <div class="b-read ink" data-live><p class="huge b-px">16</p><p class="b-px-t" aria-live="polite">Drawn for this size. The gap is one pixel, whole and clean.</p></div>
+      <figure class="b-grid" data-which="own"><div class="b-pixels"><canvas width="640" height="640" role="img" aria-label="The icon as it is drawn at this size, pixel by pixel"></canvas><i class="b-bracket"><b></b></i></div><figcaption>As the script draws it</figcaption></figure>
+      <figure class="b-grid" data-which="shrunk"><div class="b-pixels"><canvas width="640" height="640" role="img" aria-label="The large drawing shrunk to the same size, pixel by pixel"></canvas><i class="b-bracket"><b></b></i></div><figcaption>The large one, shrunk</figcaption></figure>
+      <div class="b-ruler">
+        <div class="b-stops">{own.map((n) => <button type="button" data-n={n} style={`left:${((n - 16) / 48) * 100}%`} aria-label={`${n} pixels`}><img src={`/brand/icon-${n}.png`} width={n} height={n} alt="" /></button>)}</div>
+        <div class="b-rule"><svg preserveAspectRatio="none" viewBox="0 0 480 10" aria-hidden="true"><path d={Array.from({ length: 49 }, (_, i) => `M${i * 10} 0v${own.includes(i + 16) ? 10 : i % 4 ? 3 : 5.5}`).join('')} /></svg><i class="b-cursor"></i><input type="range" min="16" max="64" step="1" value="16" aria-label="Size of the icon in pixels" /></div>
+        <div class="b-ns" aria-hidden="true">{own.map((n) => <span style={`left:${((n - 16) / 48) * 100}%`}>{n}</span>)}</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="b-name" id="name" aria-labelledby="h-name">
+    <div class="b-room">
+      <svg viewBox={`${-ROOM} ${-ROOM * 0.5} ${W + 2 * ROOM} ${H + ROOM}`} role="img" aria-label="The name BoltTorrent with a clear space round it, measured in heads of the bolt">
+        <rect class="room" x={-ROOM + 0.5} y={-ROOM * 0.5 + 0.5} width={W + 2 * ROOM - 1} height={H + ROOM - 1} />
+        <path class="axis" d={`M${-ROOM} 0H${W + ROOM}M${-ROOM} 100H${W + ROOM}`} />
+        <path class="word" d={[...wordmark.left, ...wordmark.right].join('')} /><path class="word-bolt" d={wordmark.bolt} />
+        <g class="spacer"><path transform={`translate(${-256.95 - ROOM} 39.4)`} d={wordmark.bolt.split('Z')[0] + 'Z'} /><path transform={`translate(${W - 256.95} 39.4)`} d={wordmark.bolt.split('Z')[0] + 'Z'} /></g>
+      </svg>
+    </div>
+    <div class="cols">
+      <h2 class="ink" id="h-name">The letters make room for it.</h2>
+      <dl class="facts">
+        <div><dt>Letters</dt><dd>Onest at weight 830, an open typeface (SIL Open Font License 1.1). They are kept as outlines and spaced by hand.</dd></div>
+        <div><dt>Bolt</dt><dd>As high as a capital, with the tip a hair below the line, as round and pointed letters do. Its head is as wide as the B.</dd></div>
+        <div><dt>Clear space</dt><dd>One head on the left and on the right, half of one above and below. Nothing else stands in it.</dd></div>
+        <div><dt>Small</dt><dd>The title bar has a cut of its own: looser letters, a wider gap, a bigger lightning.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="b-paint" id="colours" aria-labelledby="h-colours">
+    <h2 class="vh" id="h-colours">The colours</h2>
+    <button type="button" class="b-band b-lemon" data-copy={lemon} title="Copy the value"><b>{lemon}</b><span class="b-c"><i>Lemon</i><small>Ink on it reads at {against(ink, lemon)} to 1</small></span></button>
+    <button type="button" class="b-band b-ink-band" data-copy={ink} title="Copy the value"><b>{ink}</b><span class="b-c"><i>Ink</i><small>Lemon on it reads at {against(lemon, ink)} to 1, chalk ({chalk}) at {against(chalk, ink)} to 1</small></span></button>
+    <button type="button" class="b-band b-paper-band" data-copy={paper} title="Copy the value"><b>{paper}</b><span class="b-c"><i>Paper</i><small>Ink on it reads at {against(ink, paper)} to 1</small></span></button>
+    <div class="b-never"><p aria-hidden="true">You can only read this because you selected it.</p><p class="vh">On the page this sentence is set in lemon on paper and cannot be read until it is selected.</p><p class="note">Above, a sentence in lemon on paper: {against(lemon, paper)} to 1. Select it to read it. That is why lemon is a ground here, or a stroke of the marker, and never the ink.</p></div>
+  </section>
+
+  <section class="b-in sheet" id="window" aria-labelledby="h-in">
+    <div class="cols">
+      <h2 class="ink" id="h-in">Inside, you choose its colour.</h2>
+      <p class="ink lead">Lemon belongs to the icon, the installer and the covers. In the window the bolt takes the accent of the theme that is on, and the accent is yours to pick.</p>
+      <fieldset class="b-accent" id="accent"><legend>Accent</legend>{accents.map((a, i) => <label title={a.name}><input type="radio" name="accent" value={a.hex} data-name={a.name} checked={!i} aria-label={a.name} /><i style={`--c:${a.hex}`}></i></label>)}<output>Lime, its own</output></fieldset>
+      <ul class="b-bars">{bars.map((b) => <li class:list={[b.view === 'classic' && 'thin']}><span class="b-bar"><Window view={b.view} side={b.side} lazy alt={`The top of the BoltTorrent window, ${b.t}`} /></span><p><b>{b.t}</b> {b.d}</p></li>)}</ul>
+    </div>
+  </section>
+
+  <section class="b-things" id="things" aria-labelledby="h-things">
+    <div class="cols"><h2 class="ink" id="h-things">Where it already is.</h2></div>
+    <div class="b-wall">
+      <figure class="b-t1"><img src="/brand/cover-2.5.0.webp" alt="Cover of BoltTorrent 2.5, Awake in seconds: the bolt goes through a list that is loading" width="1600" height="533" loading="lazy" /></figure>
+      <figure class="b-t5"><div class="b-true"><img src="/brand/icon-16.png" alt="" width="16" height="16" /><img src="/brand/icon-24.png" alt="" width="24" height="24" /><img src="/brand/icon-32.png" alt="" width="32" height="32" /><img src="/brand/icon-48.png" alt="" width="48" height="48" /><img class="b-menubar" src="/brand/menubar.png" alt="" width="18" height="18" /></div><figcaption>True size: tray, taskbar and desktop on Windows, and the menu bar of a Mac, which gives the bolt its own colour</figcaption></figure>
+      <figure class="b-t2"><img class="day" src="/brand/setup-light.webp" alt="The installer: what is on this computer, and the buttons Repair and Uninstall" width="854" height="613" loading="lazy" /><img class="night" src="/brand/setup-dark.webp" alt="The installer: what is on this computer, and the buttons Repair and Uninstall" width="854" height="613" loading="lazy" /><figcaption>The installer, when the program is already there</figcaption></figure>
+      <figure class="b-t4"><img src="/brand/disk.webp" alt="A dark disk with the bolt glowing on its lid" width="512" height="512" loading="lazy" /><figcaption>The disk image for a Mac. Here it glows</figcaption></figure>
+      <figure class="b-t3"><img src="/brand/cover-2.4.0.webp" alt="Cover of BoltTorrent 2.4, Torrents that grow: a wood that gets taller to the right" width="1600" height="533" loading="lazy" /><figcaption>Every version has a cover of its own. <a href="/releases/">Leaf through them</a></figcaption></figure>
+    </div>
+  </section>
+
+  <section class="b-files sheet" id="files" aria-labelledby="h-files">
+    <div class="cols">
+      <h2 class="ink" id="h-files">Take the files.</h2>
+      <ul class="b-list">
+        {assets.map((a) => <li>
+          <span class:list={['b-thumb', a.dark && 'dark', a.tall && 'tall']}><img src={`/brand/${a.file}`} alt="" loading="lazy" /></span>
+          <p><b>{a.t}</b><span>{a.d}</span></p>
+          <p class="b-do"><a class="btn" href={`/brand/${a.file}`} download><span>Save {a.file.split('.').pop()!.toUpperCase()}</span><small>{size(a.file)}</small></a>{a.file.endsWith('.svg') && <button type="button" class="btn b-copy" data-svg={`/brand/${a.file}`}>Copy the code</button>}</p>
+        </li>)}
+      </ul>
+      <div class="b-rules ink">
+        <h3>What you may do with them</h3>
+        <p>The program is <a href={site.links.licence}>GPL-3.0-or-later</a>: use it, change it, share it. The name BoltTorrent and the bolt are not part of that licence.</p>
+        <p>If you share a changed version, it needs a name and a logo of its own, so that people can tell it from this one. <a href={`${site.repo}/blob/main/NOTICE`}>The exact words</a> stand in NOTICE.</p>
+        <p>Writing about the program? These are its files. Take them as they are: the shape, the gap and the two parts together. Anything else, <a href={site.links.issues}>ask on GitHub</a>.</p>
+      </div>
+    </div>
+  </section>
+</div>
+</Sheet>
+<script>
+  import { $, $$, copy } from '../scripts/util';
+  import { turn } from '../scripts/brand/turn';
+  import { numbers } from '../scripts/brand/numbers';
+  import { gap } from '../scripts/brand/gap';
+  import { sizes } from '../scripts/brand/sizes';
+  import { accent } from '../scripts/brand/accent';
+  import { t } from '../i18n/t';
+  turn($('#turn')); numbers($('#numbers')); gap($('#gap')); sizes($('#small')); accent();
+
+  // Press a colour, and its value is yours
+  $$('.b-band').forEach((b) => {
+    const name = $('i', b), was = name.textContent; let wait = 0;
+    b.addEventListener('click', () => { copy(b.dataset.copy!); name.textContent = t('Copied'); clearTimeout(wait); wait = window.setTimeout(() => { name.textContent = was; }, 1600); });
+  });
+  $$('.b-copy').forEach((b) => {
+    const was = b.textContent; let wait = 0;
+    b.addEventListener('click', async () => {
+      try { copy((await (await fetch(b.dataset.svg!)).text()).trim()); b.textContent = t('Copied'); } catch { b.textContent = t('Save it instead'); }
+      clearTimeout(wait); wait = window.setTimeout(() => { b.textContent = was; }, 1600);
+    });
+  });
+</script>

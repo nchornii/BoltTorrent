@@ -3,13 +3,13 @@
 //! it.
 
 use gpui_kit::{
-    AnyElement, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
+    AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
     px,
 };
 
 use crate::{
     api::Haves,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf, count},
     theme::Palette,
     views::tablo::meters::{self, BarStyle},
 };
@@ -27,9 +27,14 @@ pub fn present(h: &Haves) -> u32 {
     (0..h.pieces).filter(|&i| h.has(i)).count() as u32
 }
 
-/// The map (in the ink colour; `_k` stays for a tab colour if one comes back), or the note
-/// that it comes after the check.
-pub fn piece_map(haves: Option<&Haves>, failed: bool, _k: Hsla, p: &Palette) -> AnyElement {
+/// The map with the count under it and what the `peers` have after that, or the note that it
+/// comes after the check.
+pub fn piece_map(
+    haves: Option<&Haves>,
+    failed: bool,
+    peers: Option<String>,
+    p: &Palette,
+) -> AnyElement {
     if failed && haves.is_none() {
         return note(
             L(
@@ -57,24 +62,19 @@ pub fn piece_map(haves: Option<&Haves>, failed: bool, _k: Hsla, p: &Palette) -> 
     let mut col = div().w_full().child(map);
     if let Some(h) = haves {
         let (n, all) = (present(h), h.pieces);
+        let peers = peers.map_or_else(String::new, |s| format!(" · {s}"));
         col = col.child(
             div()
                 .mt(px(10.))
                 .text_size(crate::theme::fs(12.))
                 .text_color(p.text_3)
                 .font_features(crate::theme::tnum())
-                .child(match lang() {
-                    Lang::En => format!("{n} of {all} pieces"),
-                    Lang::Ru => format!(
-                        "{n} из {all} {}",
-                        // "из" wants the genitive: из 1 куска, из 21 куска, из 333 кусков.
-                        if all % 10 == 1 && all % 100 != 11 {
-                            "куска"
-                        } else {
-                            "кусков"
-                        }
-                    ),
-                }),
+                .child(Lf!(
+                    "{n} of {pieces}{peers}",
+                    "{n} из {pieces}{peers}",
+                    // «из» wants the genitive: из 1 куска, из 21 куска, из 333 кусков.
+                    pieces = count(all.into(), ["piece", "pieces"], ["куска", "кусков", "кусков"]),
+                )),
         );
     }
     col.into_any_element()

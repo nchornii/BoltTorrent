@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::size_text::SizeText;
+
 use super::{TorrentStateLive, live::stats::snapshot::StatsSnapshot};
-use size_format::SizeFormatterBinary as SF;
 
 #[derive(Serialize, Default, Debug)]
 pub struct LiveStats {
@@ -207,7 +208,7 @@ impl TorrentStats {
         }
         impl std::fmt::Display for Progress {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{} / {}", SF::new(self.progress), SF::new(self.total))
+                write!(f, "{} / {}", SizeText(self.progress), SizeText(self.total))
             }
         }
         Progress {

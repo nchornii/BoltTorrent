@@ -9,7 +9,7 @@ use gpui_kit::{Context, Focusable, Window};
 use super::{Key, SettingsView, defaults, help::Term, ui};
 use crate::{
     api::EngineSettings,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     theme::Palette,
 };
 
@@ -122,14 +122,22 @@ impl SettingsView {
             "Each file moves from the folder for unfinished downloads as soon as it's complete and checked; the rest keeps downloading there.",
             "Каждый файл переезжает из папки для недокачанного, как только он скачан и проверен, а остальное докачивается там",
         ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.save_disk(cx, |d| d.one_by_one = !d.one_by_one)
-        }))
-        .changed(
-            s.move_completed_files != one_default,
-            cx.listener(move |this, _, _, cx| {
-                this.save_disk(cx, move |d| d.one_by_one = one_default)
-            }),
+        .flips(s.move_completed_files, one_default, cx, |this, cx, to| this.save_disk(cx, |d| to(&mut d.one_by_one)));
+        let parts = self.folder_row(
+            "set-parts-folder",
+            L("Folder for parts of unchosen files", "Папка для частей невыбранных файлов"),
+            s.parts_folder.clone(),
+            L(
+                "Where a file you chose meets one you didn't, both are downloaded a little. The part you don't need stays here, and the torrent's folder has only your files.",
+                "На стыке выбранного и\u{a0}невыбранного файла качается немного от обоих. Лишнее лежит здесь, а\u{a0}в папке раздачи только ваши файлы",
+            ),
+            Some(L(
+                "Off: such files appear in the torrent's folder, nearly empty.",
+                "Выключено: такие файлы появляются в\u{a0}папке раздачи, почти пустые",
+            )),
+            Rc::new(|this, f, cx| this.save_parts(f, cx)),
+            p,
+            cx,
         );
         let ext_default = d.incomplete_ext;
         let ext = ui::switch_row(
@@ -140,22 +148,13 @@ impl SettingsView {
             window,
             cx,
         )
-        .hint(match lang() {
-            Lang::En => format!(
-                "Until it's complete a file is named “name{}”, so nothing opens it by mistake.",
-                s.incomplete_suffix
-            ),
-            Lang::Ru => format!(
-                "Пока файл не докачан, он называется «имя{}», и его не откроют по ошибке",
-                s.incomplete_suffix
-            ),
-        })
+        .hint(Lf!(
+            "Until it's complete a file is named “name{incomplete_suffix}”, so nothing opens it by mistake.",
+            "Пока файл не докачан, он называется «имя{incomplete_suffix}», и его не откроют по ошибке",
+            incomplete_suffix = s.incomplete_suffix,
+        ))
         .help(Term::QbExt)
-        .on_click(cx.listener(|this, _, _, cx| this.save_disk(cx, |d| d.ext = !d.ext)))
-        .changed(
-            s.incomplete_ext != ext_default,
-            cx.listener(move |this, _, _, cx| this.save_disk(cx, move |d| d.ext = ext_default)),
-        );
+        .flips(s.incomplete_ext, ext_default, cx, |this, cx, to| this.save_disk(cx, |d| to(&mut d.ext)));
         let suffix = self.suffix_row(s, p, window, cx);
         let pre_default = d.preallocate;
         let prealloc = ui::switch_row(
@@ -171,16 +170,29 @@ impl SettingsView {
             "Каждый файл сразу занимает на диске весь свой размер, и место не кончится на середине. Пропущенные файлы места не занимают",
         ))
         .help(Term::Prealloc)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.save_disk(cx, |d| d.preallocate = !d.preallocate)
-        }))
-        .changed(
-            s.preallocate != pre_default,
-            cx.listener(move |this, _, _, cx| {
-                this.save_disk(cx, move |d| d.preallocate = pre_default)
-            }),
+        .flips(s.preallocate, pre_default, cx, |this, cx, to| this.save_disk(cx, |d| to(&mut d.preallocate)));
+        vec![folder, one_by_one, ext, suffix, parts, prealloc]
+    }
+
+    /// The folder for parts of files that are not chosen (issue #55): turned on, off, or where it
+    /// is now.
+    pub(super) fn save_parts(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        let Some(s) = self.engine(cx) else { return };
+        let old = s.parts_folder.clone();
+        if old == folder {
+            return;
+        }
+        let (shown, sent) = (folder.clone(), folder);
+        self.change_engine(
+            L(
+                "Couldn't change the folder for parts of files",
+                "Не удалось сменить папку для частей файлов",
+            ),
+            cx,
+            move |s| s.parts_folder.clone_from(&shown),
+            move |b| b.set_parts_folder(sent),
+            move |this, cx| this.save_parts(old, cx),
         );
-        vec![folder, one_by_one, ext, suffix, prealloc]
     }
 
     /// The ending itself (issue #37), under the switch: a box saved when left or on Enter. The

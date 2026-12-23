@@ -621,14 +621,18 @@ mod tests {
             },
             |_| {},
         ));
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Mapped at 0 s, renewed at 1 s and 2 s, later on a busy computer, then removed.
+        let began = std::time::Instant::now();
+        while map_requests(&seen) < 3 && began.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(began.elapsed() > Duration::from_millis(1500), "not sooner than at half of it");
         stop_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        // Mapped at 0 s, renewed at 1 s and 2 s, then removed.
         assert!(map_requests(&seen) >= 4, "{:?}", seen.lock().unwrap());
     }
 

@@ -67,6 +67,11 @@ impl Engine {
         if status.tracker_listening.is_some() {
             (status.tracker_torrents, status.tracker_peers) = sh.extras.tracker.counts();
         }
+        let intake = sh.view.lock().sessions.intake.clone();
+        if let Some(session) = intake {
+            let now = session.stats_snapshot();
+            (status.incoming, status.up_secs) = (now.counters.incoming, now.uptime_seconds);
+        }
         NetExtrasView {
             settings: sh.store.lock().settings.net.clone(),
             status,
@@ -656,7 +661,6 @@ fn intake_ipv4(binding: &Option<IntakeBinding>) -> Option<Ipv4Addr> {
     if let Some(b) = binding {
         return b.adapter.ipv4;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     {
         let adapters = librqbit::dualstack::list_adapters().ok()?;
         let index = librqbit::dualstack::ipv4_default_route(&adapters).ok()??;
@@ -665,8 +669,6 @@ fn intake_ipv4(binding: &Option<IntakeBinding>) -> Option<Ipv4Addr> {
             .find(|a| a.index == index)
             .and_then(|a| a.ipv4.first().copied())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    None
 }
 
 /// Where NAT-PMP asks: (this computer's address, the router), for Intake's adapter or the one
@@ -676,7 +678,6 @@ fn natpmp_route(
     air: Option<&AdapterInfo>,
     air_name: &str,
 ) -> Result<(Ipv4Addr, Ipv4Addr), String> {
-    #[cfg(any(windows, target_os = "macos"))]
     {
         let adapters = librqbit::dualstack::list_adapters().map_err(|e| e.to_string())?;
         let index = binding.as_ref().map(|b| b.adapter.index);
@@ -690,7 +691,7 @@ fn natpmp_route(
             .find(|a| a.index == index)
             .ok_or_else(|| "no router found on this network".to_owned())?;
         let is_air = air.is_some_and(|a| a.index == index)
-            || adapter.name.eq_ignore_ascii_case(air_name.trim());
+            || adapter.is_called(air_name);
         if is_air {
             return Err(
                 if cfg!(windows) {
@@ -707,11 +708,6 @@ fn natpmp_route(
             .ok_or_else(|| "the adapter has no IPv4 address".to_owned())?;
         Ok((local, gateway))
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (binding, air, air_name);
-        Err("NAT-PMP is not available on this system".to_owned())
-    }
 }
 
 /// Where the embedded tracker listens. Intake bound to an adapter: that adapter's IPv4
@@ -723,7 +719,6 @@ fn tracker_binds(binding: &Option<IntakeBinding>, air: Option<&AdapterInfo>) -> 
     if let Some(b) = binding {
         return b.adapter.ipv4.into_iter().collect();
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Ok(adapters) = librqbit::dualstack::list_adapters() {
         return addresses_but_air(
             adapters
@@ -842,7 +837,7 @@ mod tests {
                 ipv4: Some(lan[0]),
                 ipv6: None,
             },
-            dns: Vec::new(),
+            dns: None,
             addresses: Vec::new(),
         });
         assert_eq!(tracker_binds(&binding, None), vec![lan[0]]);

@@ -1,0 +1,9 @@
+---
+// The three downloads. The visitor's own system comes first: the head script has written it on <html>.
+import { builds } from '../data/site';
+const three = [builds.setup, builds.arm, builds.appimage];
+---
+<div class="get2">
+  {three.map((b) => <a class="btn solid" data-for={b.os} href={b.href}><span>Download for {b.label}</span><small>{b.mb}</small></a>)}
+</div>
+<p class="get-more"><a href={builds.portable.href}>Portable .zip</a><a href={builds.intel.href}>Mac with Intel</a><a href={builds.deb.href}>.deb</a><a href={builds.rpm.href}>.rpm</a><a href="/download/">All files</a></p>

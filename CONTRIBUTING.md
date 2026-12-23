@@ -3,6 +3,12 @@
 Thanks for taking the time. Bug reports, small fixes and translations are the easiest way in;
 for anything larger, open an issue first so we can agree on the shape before you write code.
 
+## Translating
+
+A language is one file in [languages/](languages/README.md), and it needs no programming: translate the texts in
+Poedit or in a text editor, try the file in the BoltTorrent you have installed, and open a pull request with it.
+[languages/README.md](languages/README.md) has every step.
+
 ## Reporting a bug, asking for something
 
 [New issue](https://github.com/Piwqust/BoltTorrent/issues/new/choose) offers three forms: a bug, a feature, a
@@ -66,15 +72,16 @@ tools\gpui-shots.ps1 -Exe target\release\bolttorrent.exe -Only air,intake,settin
 tools\gpui-film.ps1 -Exe target\release\bolttorrent.exe -Name menu -Act "800 menu 400,420; 1600 key escape"
 ```
 
-Every text of the window has to fit its place in each language, at the smallest and the default size, with 100%
+Every text of the window has to fit its place in English and Russian, at the smallest and the default size, with 100%
 and 125% text. The tests of `crates/bolttorrent_desktop/src/input_tests/fit.rs` lay out every page, dialog, tab and menu
 and name each text that is cut off, leaves its box or lies over another. The top of that file says how a new view
-or language gets in, and what to do about a failure. `node tools/webui-shots.mjs` does the same for the Web UI in a
+gets in, and what to do about a failure. With `BT_FIT_LANG=hu` (or `all`) in the environment they lay out a
+translation as well; CI does that in a job of its own. `node tools/webui-shots.mjs` does the same for the Web UI in a
 headless Chrome or Edge and saves the pictures.
 
 For layout changes, run `tools\gpui-languages.ps1 -Exe target\release\bolttorrent.exe` on Windows.
-It captures the settings pages and common dialogs in English and Russian, in both looks, at 960 × 640
-with 125% text. Use `-Quick` for the file check setting, download prompts and startup list.
+It captures the settings pages and common dialogs in every language, in both looks, at 960 × 640
+with 125% text. Use `-Lang hu` for one language, `-Quick` for the file check setting, download prompts and startup list.
 Choose **Run workflow → Capture the settings and dialogs** in CI to keep the PNGs as a review artifact.
 The script rejects missing or blank pictures. Inspect the text and spacing in the captures as well.
 
@@ -100,8 +107,12 @@ is free to take, and `needs info` what waits for an answer from the person who o
 
 - **Two networks, never mixed.** Anything that sends traffic must say which network it uses. Air's
   traffic goes only through the adapter; a new feature that cannot do that stays Intake-only.
-- **Texts in both languages**: `L("English", "Русский")`. If you do not write Russian, put the English
-  text in both places and say so in the pull request; a maintainer will translate it.
+- **Texts in both languages**: `L("English", "Русский")`, and `Lf!("{n} of {total}", "{n} из {total}")` for a
+  sentence with values in it, never one put together from pieces: other languages have another word order. Both texts
+  are literals, side by side, so that the list for the translators finds them. If you do not write Russian, put the
+  English text in both places and say so in the pull request; a maintainer will translate it. The other languages
+  follow by themselves: `cargo run -p bolttorrent-words` adds your texts to their files, and a maintainer runs it
+  before a version if you do not.
 - **Sizes and colours from the theme**: `theme::fs(..)` for text, `theme::r(..)` for radii, palette
   colours, so a change works in both looks, light and dark, and at 125 % text.
 - **Calm motion**: short animations for menus, dialogs and hover only; no animation on live data,
@@ -116,17 +127,16 @@ maintainers, [docs/RELEASING.md](docs/RELEASING.md) says how. If you change how 
 `tools\update-test.ps1`: it takes one version to the next in a sandbox, off screen. (It signs with the
 project's key; with your own, put its public half into `PUBLIC_KEYS` for the test.)
 
-## README pictures
+## The README and its pictures
 
-Everything under `docs/media` is rendered from the demo engine:
+The pictures of the README are drawn from code and are one animated SVG each. Their sources, and the README's own text, are in
+[tools/films](tools/films/README.md). One command makes all of them and writes README.md, so change the sources, never the files:
 
 ```powershell
-tools\readme-media.ps1 -Exe target\release\bolttorrent.exe            # docs\media
-tools\readme-media.ps1 -Exe target\release\bolttorrent.exe -Lang ru   # docs\media\ru
+py -3.12 tools\films\readme\folds\all.py
 ```
 
-It needs Python 3.12 with Pillow and ffmpeg on `PATH`. Regenerate after visible changes rather
-than editing the pictures by hand.
+When something in the window changes that a picture shows, change the picture too. The README is in English only.
 
 ## Licence
 

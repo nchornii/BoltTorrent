@@ -44,6 +44,9 @@ pub(crate) struct Peer {
     /// moved until the last of them ([`Self::call_back`]).
     call_backs: u32,
     moved_before: u64,
+    /// BoltTorrent (issue #51): the peer ID and the client of its last connection.
+    last_id: Option<Id20>,
+    pub last_client: Option<String>,
 }
 
 /// BoltTorrent: the least time before a peer that is named again is called back; it doubles each
@@ -55,6 +58,8 @@ pub const PEER_SOURCE_TRACKER: u8 = 1;
 pub const PEER_SOURCE_DHT: u8 = 2;
 pub const PEER_SOURCE_PEX: u8 = 4;
 pub const PEER_SOURCE_LSD: u8 = 8;
+/// BoltTorrent: it connected to us by itself. Only in the lists of useful peers (`peer_book`).
+pub const PEER_SOURCE_INCOMING: u8 = 16;
 
 impl Peer {
     pub fn new_live_for_incoming_connection(
@@ -80,6 +85,8 @@ impl Peer {
             retrying: false,
             call_backs: 0,
             moved_before: 0,
+            last_id: None,
+            last_client: None,
         }
     }
 
@@ -95,6 +102,8 @@ impl Peer {
             retrying: false,
             call_backs: 0,
             moved_before: 0,
+            last_id: None,
+            last_client: None,
         }
     }
 
@@ -107,11 +116,19 @@ impl Peer {
         counters: &PeerStates,
         finished: impl FnOnce() -> bool,
     ) -> bool {
-        if !self.is_idle() || self.retrying {
+        !self.retrying && self.call_again(counters, finished)
+    }
+
+    /// The same also for one that is to be tried again later by itself.
+    pub(crate) fn call_again(
+        &mut self,
+        counters: &PeerStates,
+        finished: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.is_idle() {
             return false;
         }
-        let c = &self.stats.counters;
-        let moved = c.uploaded_bytes.load(Ordering::Relaxed) + c.fetched_bytes.load(Ordering::Relaxed);
+        let moved = self.moved();
         if moved > self.moved_before {
             self.call_backs = 0;
         }
@@ -124,6 +141,77 @@ impl Peer {
         self.outgoing_address = Some(self.addr);
         self.set_state(PeerState::Queued, counters);
         true
+    }
+
+    /// BoltTorrent: the bytes of blocks that went between us, both ways.
+    pub(crate) fn moved(&self) -> u64 {
+        let c = &self.stats.counters;
+        c.uploaded_bytes.load(Ordering::Relaxed) + c.fetched_bytes.load(Ordering::Relaxed)
+    }
+
+    /// BoltTorrent: we have connected to it at its address.
+    pub(crate) fn reached(&self) -> bool {
+        self.stats.counters.outgoing_connections.load(Ordering::Relaxed) > 0
+    }
+
+    /// BoltTorrent: it has connected to us.
+    pub(crate) fn came_by_itself(&self) -> bool {
+        self.stats.counters.incoming_connections.load(Ordering::Relaxed) > 0
+    }
+
+    /// BoltTorrent: we have been connected, whoever had connected to whom.
+    pub(crate) fn was_met(&self) -> bool {
+        self.reached() || self.came_by_itself()
+    }
+
+    /// BoltTorrent (issue #53): it was not called again so often in vain that only somebody who
+    /// names it is a reason to try once more. The pauses reach an hour, so these are about a day.
+    pub(crate) fn may_yet_answer(&self) -> bool {
+        self.call_backs < 25
+    }
+
+    pub(crate) fn was_seed(&self) -> bool {
+        self.was_seed
+    }
+
+    pub(crate) fn last_id(&self) -> Option<Id20> {
+        self.last_id
+    }
+
+    /// BoltTorrent (issue #51): this peer, gone from the port it had come from, as it waits at the
+    /// address it is called at. Not counted in any statistics yet.
+    pub(crate) fn waiting_at(self, addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            state: PeerState::Dead,
+            outgoing_address: Some(addr),
+            idle_since: Some(Instant::now()),
+            retrying: false,
+            ..self
+        }
+    }
+
+    /// BoltTorrent (issue #51): `gone` was this very peer on another port. What is known of it
+    /// goes on here, unless this entry is busy with a connection.
+    pub(crate) fn take_over(&mut self, gone: Self, counters: &PeerStates) {
+        if !self.is_idle() {
+            return;
+        }
+        let (all, more) = (&self.stats.counters, &gone.stats.counters);
+        for (all, more) in [
+            (&all.uploaded_bytes, &more.uploaded_bytes),
+            (&all.fetched_bytes, &more.fetched_bytes),
+        ] {
+            all.fetch_add(more.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        let came = more.incoming_connections.load(Ordering::Relaxed);
+        all.incoming_connections.fetch_add(came, Ordering::Relaxed);
+        self.sources |= gone.sources;
+        self.was_seed = gone.was_seed;
+        self.last_id = gone.last_id;
+        self.last_client = gone.last_client;
+        self.outgoing_address = Some(self.addr);
+        self.set_state(PeerState::Dead, counters);
     }
 
     /// We neither talk to the peer nor are about to.
@@ -243,6 +331,8 @@ impl Peer {
         }
         if let PeerState::Live(l) = &self.state {
             self.was_seed = l.seeder;
+            self.last_id = Some(l.peer_id);
+            self.last_client = l.client();
         }
         match &new {
             PeerState::Dead | PeerState::NotNeeded => self.idle_since = Some(Instant::now()),
@@ -348,8 +438,9 @@ impl Peer {
 
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
-    #[allow(dead_code)]
-    peer_id: Id20,
+    pub peer_id: Id20,
+    /// BoltTorrent: since when it is connected.
+    pub since: Instant,
 
     pub client_name: Option<String>,
 
@@ -423,6 +514,7 @@ impl LivePeerState {
     ) -> Self {
         LivePeerState {
             peer_id,
+            since: Instant::now(),
             client_name: None,
             peer_interested: initial_interested,
             bitfield: BF::default(),
@@ -450,6 +542,12 @@ impl LivePeerState {
         }
     }
 
+    /// The client by the name it gave itself, or else by its peer ID.
+    pub fn client(&self) -> Option<String> {
+        let by_id = || stats::snapshot::client_from_peer_id(self.peer_id);
+        self.client_name.clone().or_else(by_id)
+    }
+
     pub fn has_full_torrent(&self, total_pieces: usize) -> bool {
         self.bitfield.get(0..total_pieces).is_some_and(|s| s.all())
     }
@@ -462,6 +560,32 @@ impl LivePeerState {
             return Some(0);
         }
         Some(self.bitfield.get(..total_pieces)?.count_ones())
+    }
+
+    /// Its part of the pieces, from 0 to 1. None while it has not said.
+    pub fn progress(&self, total_pieces: usize) -> Option<f32> {
+        if total_pieces == 0 {
+            return None;
+        }
+        self.pieces_have(total_pieces).map(|have| have as f32 / total_pieces as f32)
+    }
+
+    /// Adds one to the count of every piece it has. By bytes, eight counts at a time: it is asked of
+    /// each connected peer for every snapshot of the list, and bit by bit that was most of its row.
+    pub fn count_pieces(&self, counts: &mut [u32]) {
+        if self.bitfield.len() < counts.len() {
+            return;
+        }
+        let bytes = self.bitfield.as_raw_slice();
+        let (eights, rest) = counts.as_chunks_mut::<8>();
+        for (eight, byte) in eights.iter_mut().zip(bytes) {
+            for (i, count) in eight.iter_mut().enumerate() {
+                *count += u32::from(byte >> (7 - i) & 1);
+            }
+        }
+        for (i, count) in rest.iter_mut().enumerate() {
+            *count += u32::from(bytes[eights.len()] >> (7 - i) & 1);
+        }
     }
 
     pub fn request_slots_changed(&self) -> Arc<Notify> {
@@ -659,5 +783,24 @@ mod tests {
         assert_eq!(live.pieces_have(10), Some(0));
         live.bitfield = BF::from_boxed_slice(Box::new([0xff, 0xff]));
         assert_eq!(live.pieces_have(10), Some(10));
+    }
+
+    /// Issue #63: counted by bytes, the pieces are those of the bits, whatever their number and
+    /// whatever stands behind the last one.
+    #[test]
+    fn the_pieces_of_a_peer_are_counted_as_its_bits_say() {
+        let (tx, _) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::new([0; 20]), tx, false, ConnectionKind::Tcp);
+        let mut counts = vec![3; 5];
+        live.count_pieces(&mut counts);
+        assert_eq!(counts, [3; 5], "it has not said");
+        for total in [1usize, 7, 8, 9, 16, 23, 600, 1501] {
+            let bytes: Vec<u8> = (0..total.div_ceil(8)).map(|i| (i * 151 + 89).to_le_bytes()[0]).collect();
+            live.bitfield = BF::from_boxed_slice(bytes.into_boxed_slice());
+            let mut counts = vec![2; total];
+            live.count_pieces(&mut counts);
+            let by_bits: Vec<u32> = live.bitfield[..total].iter().map(|b| 2 + u32::from(*b)).collect();
+            assert_eq!(counts, by_bits, "{total} pieces");
+        }
     }
 }

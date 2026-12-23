@@ -6,15 +6,15 @@ use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AnyElement, AsyncApp, ClipboardItem, Context, Div, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, anchored, deferred, div,
-    point, px,
+    MouseDownEvent, ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, div, px,
 };
 
+use crate::views::after::After as _;
 use crate::{
     api::{DeletedFiles, FileDeletion, FileRow, Kind, StateName, Torrent},
     format::{bytes, count},
-    i18n::{L, here, plural},
+    i18n::{L, Lf, here, has_trash, plural},
     model::{AppModel, ToastRun, ToastTone},
     present::{after_colon, engine_text},
     theme::Palette,
@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    DetailsView, l2,
+    DetailsView,
     ui::{self, Variant, button},
 };
 
@@ -33,7 +33,9 @@ pub struct FileMenu {
     path: Option<Vec<String>>,
     /// Where it is on the disk (Copy path).
     disk: Option<PathBuf>,
-    /// The file, or every file in the folder.
+    /// Opened on a folder's line.
+    folder: bool,
+    /// The file, all the picked ones, or every file in the folder.
     files: Vec<u32>,
     /// It takes the focus when it is drawn, so Esc reaches it (`PeerMenu`).
     focus: FocusHandle,
@@ -63,66 +65,64 @@ fn may_be_there(f: &FileRow) -> bool {
 fn question(d: &FileDeletion, name: Option<&str>, seeding: bool, run: ToastRun) -> Confirm {
     let n = d.files.len();
     let title = match name.filter(|_| n == 1) {
-        Some(name) => l2(
-            format!("Delete “{name}” from the disk?"),
-            format!("Удалить «{name}» с\u{a0}диска?"),
-        ),
-        None => l2(
-            format!("Delete {} from the disk?", files_n(n)),
-            format!("Удалить {} с\u{a0}диска?", files_n(n)),
-        ),
+        Some(name) => Lf!("Delete “{name}” from the disk?", "Удалить «{name}» с\u{a0}диска?"),
+        None => Lf!("Delete {files} from the disk?", "Удалить {files} с\u{a0}диска?", files = files_n(n)),
     };
     let room = bytes(d.freed_bytes);
     let mut text = match (d.to_bin, d.on_disk) {
-        (true, 1) => here(l2(
-            format!("The file goes to the Recycle Bin. Emptying it frees {room}."),
-            format!("Файл уйдёт в\u{a0}корзину. Когда вы её очистите, освободится {room}."),
-        )),
-        (true, _) => here(l2(
-            format!("The files go to the Recycle Bin. Emptying it frees {room}."),
-            format!("Файлы уйдут в\u{a0}корзину. Когда вы её очистите, освободится {room}."),
-        )),
-        (false, 1) => l2(
-            format!("This frees {room}. The file can't be restored."),
-            format!("Освободится {room}. Вернуть файл будет нельзя."),
+        (true, 1) if has_trash() => Lf!(
+            "The file goes to the Trash. Emptying it frees {room}.",
+            "Файл уйдёт в\u{a0}корзину. Когда вы её очистите, освободится {room}.",
         ),
-        (false, _) => l2(
-            format!("This frees {room}. The files can't be restored."),
-            format!("Освободится {room}. Вернуть файлы будет нельзя."),
+        (true, _) if has_trash() => Lf!(
+            "The files go to the Trash. Emptying it frees {room}.",
+            "Файлы уйдут в\u{a0}корзину. Когда вы её очистите, освободится {room}.",
+        ),
+        (true, 1) => here(Lf!(
+            "The file goes to the Recycle Bin. Emptying it frees {room}.",
+            "Файл уйдёт в\u{a0}корзину. Когда вы её очистите, освободится {room}.",
+        )),
+        (true, _) => here(Lf!(
+            "The files go to the Recycle Bin. Emptying it frees {room}.",
+            "Файлы уйдут в\u{a0}корзину. Когда вы её очистите, освободится {room}.",
+        )),
+        (false, 1) => Lf!(
+            "This frees {room}. The file can't be restored.",
+            "Освободится {room}. Вернуть файл будет нельзя.",
+        ),
+        (false, _) => Lf!(
+            "This frees {room}. The files can't be restored.",
+            "Освободится {room}. Вернуть файлы будет нельзя.",
         ),
     };
-    let mut say = |en: String, ru: String| {
+    let mut say = |more: &str| {
         text.push(' ');
-        text.push_str(&l2(en, ru));
+        text.push_str(more);
     };
     let there = d.on_disk as usize;
     if there < n {
-        say(
-            format!("Of these, {} on the disk.", if there == 1 { "1 is".into() } else { format!("{there} are") }),
-            format!("Из них на\u{a0}диске только {there}."),
-        );
+        say(&Lf!(
+            "Of these, {there_are} on the disk.",
+            "Из них на\u{a0}диске только {there}.",
+            there_are = count(there as u64, ["is", "are"], ["", "", ""]),
+        ));
     }
     if d.kept_bytes > 0 {
         let kept = bytes(d.kept_bytes);
-        say(
-            format!("{kept} stays in a hidden folder: pieces shared with the files you keep."),
-            format!("{kept} останется в\u{a0}скрытой папке: это куски, общие с\u{a0}остальными файлами."),
-        );
+        say(&Lf!(
+            "{kept} stays in a hidden folder: pieces shared with the files you keep.",
+            "{kept} останется в\u{a0}скрытой папке: это куски, общие с\u{a0}остальными файлами.",
+        ));
     }
-    if seeding {
-        say(
-            "The other files stay and keep seeding.".into(),
-            "Остальные файлы останутся и\u{a0}продолжат раздаваться.".into(),
-        );
+    say(if seeding {
+        L("The other files stay and keep seeding.", "Остальные файлы останутся и\u{a0}продолжат раздаваться.")
     } else {
-        say("The other files stay.".into(), "Остальные файлы останутся.".into());
-    }
-    say(
-        "To download a deleted file again, tick it.".into(),
-        "Чтобы снова скачать удалённый файл, отметьте его.".into(),
-    );
+        L("The other files stay.", "Остальные файлы останутся.")
+    });
+    say(L("To download a deleted file again, tick it.", "Чтобы снова скачать удалённый файл, отметьте его."));
     Confirm {
         title,
+        about: None,
         text,
         ok: L("Delete", "Удалить").to_owned(),
         danger: !d.to_bin,
@@ -135,32 +135,28 @@ fn question(d: &FileDeletion, name: Option<&str>, seeding: bool, run: ToastRun) 
 /// those still on the disk with the reason.
 fn said(done: &DeletedFiles, bin: bool) -> (String, ToastTone) {
     let gone = files_n(done.deleted as usize);
-    let went = if bin {
-        here(l2(
-            format!("Moved to the Recycle Bin: {gone}"),
-            format!("Убрано в\u{a0}корзину: {gone}"),
-        ))
+    let went = if bin && has_trash() {
+        Lf!("Moved to the Trash: {gone}", "Убрано в\u{a0}корзину: {gone}")
+    } else if bin {
+        here(Lf!("Moved to the Recycle Bin: {gone}", "Убрано в\u{a0}корзину: {gone}"))
     } else {
-        l2(
-            format!("Deleted from the disk: {gone}"),
-            format!("Удалено с\u{a0}диска: {gone}"),
-        )
+        Lf!("Deleted from the disk: {gone}", "Удалено с\u{a0}диска: {gone}")
     };
     let Some(first) = done.kept.first() else {
         return (went, ToastTone::Ok);
     };
     let why = engine_text(first);
-    let why = why.trim_end_matches('.');
+    let why = why.trim_end_matches(crate::i18n::STOPS);
     let what = failed();
     let mut text = match done.kept.len() {
-        1 => format!("{}: {}.", L("Couldn't delete", "Не удалось удалить"), after_colon(why)),
-        n => l2(
-            format!("{what}: {n} stay on the disk. The first: {why}."),
-            format!("{what}: на\u{a0}диске остались {n}. Первый: {why}."),
+        1 => Lf!("Couldn't delete: {why}.", "Не удалось удалить: {why}.", why = after_colon(why)),
+        n => Lf!(
+            "{what}: {n} stay on the disk. The first: {why}.",
+            "{what}: на\u{a0}диске остались {n}. Первый: {why}.",
         ),
     };
     if done.deleted > 0 {
-        text = format!("{went}. {text}");
+        text = format!("{went}{stop}{text}", stop = crate::i18n::stop());
     }
     (text, ToastTone::Error)
 }
@@ -175,7 +171,11 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static {
         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-            this.open_file_menu(e.position, Some(path.clone()), Some(disk.clone()), vec![file], cx)
+            let files = this.menu_files(file);
+            // Of several picked, only what is done to all of them.
+            let one = files.len() == 1;
+            let (path, disk) = (one.then(|| path.clone()), one.then(|| disk.clone()));
+            this.open_file_menu(e.position, path, disk, false, files, cx)
         })
     }
 
@@ -190,7 +190,7 @@ impl DetailsView {
         let disk = path.as_ref().map(|p| super::copy_path::disk_path(folder, p));
         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
             let files = this.files_in(&id);
-            this.open_file_menu(e.position, path.clone(), disk.clone(), files, cx)
+            this.open_file_menu(e.position, path.clone(), disk.clone(), true, files, cx)
         })
     }
 
@@ -199,6 +199,7 @@ impl DetailsView {
         at: Point<Pixels>,
         path: Option<Vec<String>>,
         disk: Option<PathBuf>,
+        folder: bool,
         files: Vec<u32>,
         cx: &mut Context<Self>,
     ) {
@@ -206,6 +207,7 @@ impl DetailsView {
             at,
             path,
             disk,
+            folder,
             files,
             focus: cx.focus_handle(),
             focused: Cell::new(false),
@@ -249,7 +251,6 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.extra.file_menu.as_ref()?;
-        let vp = window.viewport_size();
         let item = |id: &'static str, label: &str| {
             ui::popup_item(id, label, false, true, p).debug_selector(move || id.into())
         };
@@ -270,19 +271,22 @@ impl DetailsView {
                     cx.write_to_clipboard(ClipboardItem::new_string(disk.display().to_string()));
                     this.close_file_menu(cx);
                     this.model.update(cx, |m, cx| {
-                        m.toast(L("Path copied", "Путь скопирован"), ToastTone::Ok, None, None, cx)
+                        m.say(L("Path copied", "Путь скопирован"), ToastTone::Ok, cx)
                     });
                 }),
             ));
+        }
+        for line in self.check_items(t, &menu.files, menu.folder, p, cx) {
+            card = card.child(line);
         }
         if t.kind == Kind::Intake {
             let these = self.deletable(Some(&menu.files));
             let unticked = self.deletable(None);
             let all = (unticked.len() > 1 && unticked != these).then(|| {
                 let n = unticked.len();
-                let label = l2(
-                    format!("Delete all unticked from disk ({n})…"),
-                    format!("Удалить с\u{a0}диска все неотмеченные ({n})…"),
+                let label = Lf!(
+                    "Delete all unticked from disk ({n})…",
+                    "Удалить с\u{a0}диска все неотмеченные ({n})…",
                 );
                 (label, unticked)
             });
@@ -306,51 +310,11 @@ impl DetailsView {
                 ));
             }
         }
-        if !menu.focused.replace(true) {
-            let f = menu.focus.clone();
-            cx.defer_in(window, move |_, window, cx| window.focus(&f, cx));
-        }
-        let card = card
-            .track_focus(&menu.focus)
-            .on_action(cx.listener(|this, _: &crate::app::CloseTop, window, cx| {
-                this.esc_file_menu(window, cx)
-            }))
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.esc_file_menu(window, cx);
-                }
-            }));
-        let close = |button| {
-            (button, cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
-                this.close_file_menu(cx);
-            }))
+        let menu = (menu.at, &menu.focus, &menu.focused);
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.close_file_menu(cx);
         };
-        let (left, right) = (close(MouseButton::Left), close(MouseButton::Right));
-        let smoke = div()
-            .id("file-menu-smoke")
-            .occlude()
-            .w(vp.width)
-            .h(vp.height)
-            .on_mouse_down(left.0, left.1)
-            .on_mouse_down(right.0, right.1);
-        Some(
-            div()
-                .child(
-                    deferred(anchored().position(point(px(0.), px(0.))).child(smoke))
-                        .with_priority(2),
-                )
-                .child(
-                    deferred(
-                        anchored()
-                            .position(menu.at)
-                            .snap_to_window_with_margin(px(4.))
-                            .child(card),
-                    )
-                    .with_priority(3),
-                )
-                .into_any_element(),
-        )
+        Some(ui::menu_at("file-menu", menu, card, Self::esc_file_menu, close, window, cx))
     }
 
     /// Beside Apply: files unticked now, with data on the disk, stay there unless they are deleted
@@ -372,10 +336,7 @@ impl DetailsView {
             ["неотмеченный файл", "неотмеченных файла", "неотмеченных файлов"],
         );
         let stay = plural(n, ["stays", "stay"], ["останется", "останутся", "останутся"]);
-        let words = l2(
-            format!("{what} ({size}) {stay} on the disk"),
-            format!("{what} ({size}) {stay} на\u{a0}диске"),
-        );
+        let words = Lf!("{what} ({size}) {stay} on the disk", "{what} ({size}) {stay} на\u{a0}диске");
         let delete =
             button("dt-delete-files", Variant::Ghost, true, None, delete_label(), false, p)
                 .debug_selector(|| "dt-delete-files".into())
@@ -399,26 +360,22 @@ impl DetailsView {
         let h = hash.clone();
         let look = self.call(failed(), move |b| b.file_deletion(&h, files), cx);
         let own_window = self.always_docked;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Some(d) = look.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                let view = cx.entity().downgrade();
-                // The question is the main window's: it comes up from under this one.
-                if own_window {
-                    cx.defer(crate::views::mini::show_main);
-                }
-                this.model.update(cx, |m, cx| {
-                    let seeding =
-                        m.torrent(&hash).is_some_and(|t| t.state == StateName::Seeding);
-                    let (files, bin) = (d.files.clone(), d.to_bin);
-                    let run: ToastRun = Rc::new(move |m, cx| {
-                        delete(m, hash.clone(), &files, bin, view.clone(), cx)
-                    });
-                    session_ctl::ask(m, question(&d, name.as_deref(), seeding, run), cx);
+        cx.after_ok(look, move |this, d, cx| {
+            let view = cx.entity().downgrade();
+            // The question is the main window's: it comes up from under this one.
+            if own_window {
+                cx.defer(crate::views::mini::show_main);
+            }
+            this.model.update(cx, |m, cx| {
+                let seeding =
+                    m.torrent(&hash).is_some_and(|t| t.state == StateName::Seeding);
+                let (files, bin) = (d.files.clone(), d.to_bin);
+                let run: ToastRun = Rc::new(move |m, cx| {
+                    delete(m, hash.clone(), &files, bin, view.clone(), cx)
                 });
+                session_ctl::ask(m, question(&d, name.as_deref(), seeding, run), cx);
             });
-        })
-        .detach();
+        });
     }
 
     /// The files as the engine has them after a deletion of `asked`. What went is not ticked;
@@ -455,7 +412,7 @@ fn delete(
         if let Some(done) = task.await {
             let _ = model.update(cx, |m, cx| {
                 let (text, tone) = said(&done, bin);
-                m.toast(text, tone, None, None, cx)
+                m.say(text, tone, cx)
             });
         }
         let Ok(rows) = b.files(&hash).await else { return };
@@ -472,6 +429,11 @@ fn delete(
 mod tests {
     use super::*;
     use crate::i18n::{Lang, TEST_LOCK, set_lang};
+
+    /// What stands here for the Recycle Bin.
+    fn bin(text: &str) -> String {
+        if has_trash() { text.replace("Recycle Bin", "Trash") } else { text.to_owned() }
+    }
 
     fn asked(d: FileDeletion, name: Option<&str>, seeding: bool) -> (String, String, bool) {
         let c = question(&d, name, seeding, Rc::new(|_, _| {}));
@@ -509,11 +471,10 @@ mod tests {
         assert_eq!(title, "Delete 5 files from the disk?");
         assert_eq!(
             text,
-            here(
+            bin(
                 "The files go to the Recycle Bin. Emptying it frees 1.0 GB. Of these, 2 are on the \
                  disk. 2.0 MB stays in a hidden folder: pieces shared with the files you keep. \
-                 The other files stay. To download a deleted file again, tick it."
-                    .into()
+                 The other files stay. To download a deleted file again, tick it.",
             )
         );
         assert!(!danger, "it can be taken back");
@@ -543,7 +504,7 @@ mod tests {
         let (text, tone) = said(&done(3, &[]), false);
         assert_eq!(text, "Deleted from the disk: 3 files");
         assert!(tone == ToastTone::Ok);
-        assert_eq!(said(&done(1, &[]), true).0, here("Moved to the Recycle Bin: 1 file".into()));
+        assert_eq!(said(&done(1, &[]), true).0, bin("Moved to the Recycle Bin: 1 file"));
         let (text, tone) = said(&done(1, &["D:\\a.mkv: it is in use"]), false);
         assert_eq!(
             text,

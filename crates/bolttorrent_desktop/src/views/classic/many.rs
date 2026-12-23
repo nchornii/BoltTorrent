@@ -4,17 +4,18 @@
 
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{Kind, Torrent},
     format::{bytes, percent, speed},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::AppModel,
     theme::{self, Palette},
-    views::list::{actions as row_actions, menu::RowAct, sort::starts},
+    views::list::{actions as row_actions, menu::RowAct, sort::{pauses, starts}},
 };
 
 use super::ui::{self, Btn, look_of, tok, two};
@@ -82,22 +83,18 @@ pub fn render<V: 'static>(
     list: &[&Torrent],
     width: f32,
     p: &Palette,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let s = Sum::of(list);
     let share = if s.size == 0 { 0. } else { s.here as f64 / s.size as f64 };
-    let title = match lang() {
-        Lang::En => format!("{} torrents selected", s.n),
-        Lang::Ru => format!("Выбрано раздач: {}", s.n),
-    };
+    let title = Lf!("{n} torrents selected", "Выбрано раздач: {n}", n = s.n);
     let mut chips = div().flex().flex_wrap().gap(px(6.));
     for (t, word, n) in states(list, p) {
         let lk = look_of(t, p);
         chips = chips.child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
+                .row(5.)
                 .h(px(24.))
                 .px(px(8.))
                 .rounded(theme::r(6.))
@@ -111,64 +108,43 @@ pub fn render<V: 'static>(
     }
 
     // One button does one thing to all of them; what would change nothing is asleep.
-    let button = |id: &'static str, icon: &'static str, label: &str, act: RowAct, on: bool, cx: &mut Context<V>| {
-        let m = model.clone();
-        ui::tool_button(id, Btn::Outline, icon, Some(label), on, p)
-            .debug_selector(move || id.to_owned())
-            .when(on, |b| {
-                b.on_click(cx.listener(move |_, _, _, cx| row_actions::run(&m, act, None, cx)))
-            })
-    };
     let can_start = list.iter().any(|t| starts(t));
-    let can_pause = list.iter().any(|t| !starts(t));
-    let buttons = div()
-        .flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .child(button("cl-many-start", "play", L("Start", "Старт"), RowAct::Resume, can_start, cx))
-        .child(button("cl-many-pause", "pause", L("Pause", "Пауза"), RowAct::Pause, can_pause, cx))
-        .child(button(
-            "cl-many-edit",
-            "square-pen",
-            L("Category, tags, limits…", "Категория, метки, пределы…"),
-            RowAct::Edit,
-            true,
-            cx,
-        ))
-        .child(button(
-            "cl-many-check",
-            "file-check",
-            L("Check files", "Проверить файлы"),
-            RowAct::Check,
-            true,
-            cx,
-        ))
-        .child(button(
-            "cl-many-magnets",
-            "magnet",
-            L("Copy magnet links", "Скопировать magnet-ссылки"),
-            RowAct::CopyMagnet,
-            true,
-            cx,
-        ))
-        .child(button(
-            "cl-many-remove",
-            "trash",
-            L("Remove…", "Удалить…"),
-            RowAct::Remove,
-            true,
-            cx,
-        ));
+    let can_pause = list.iter().any(|t| pauses(t));
+    let edit = L("Category, tags, limits…", "Категория, метки, пределы…");
+    let magnets = L("Copy magnet links", "Скопировать magnet-ссылки");
+    let all = [
+        ("cl-many-start", "play", L("Resume", "Продолжить"), RowAct::Resume, can_start),
+        ("cl-many-pause", "pause", L("Pause", "Пауза"), RowAct::Pause, can_pause),
+        ("cl-many-edit", "square-pen", edit, RowAct::Edit, true),
+        ("cl-many-check", "file-check", L("Check files", "Проверить файлы"), RowAct::Check, true),
+        ("cl-many-magnets", "magnet", magnets, RowAct::CopyMagnet, true),
+        ("cl-many-remove", "trash", L("Remove…", "Убрать…"), RowAct::Remove, true),
+    ];
+    let said = with_words(&all.map(|b| b.2), width - 2. * 16., window);
+    let mut buttons = div().flex().flex_wrap().gap(px(BETWEEN));
+    for ((id, icon, label, act, on), said) in all.into_iter().zip(said) {
+        let m = model.clone();
+        buttons = buttons.child(
+            ui::tool_button(id, Btn::Outline, icon, said.then_some(label), on, p)
+                .debug_selector(move || id.to_owned())
+                .when(!said, |b| b.tooltip(ui::tip(label.trim_end_matches('…'))))
+                .when(on, |b| {
+                    b.on_click(cx.listener(move |_, _, _, cx| row_actions::run(&m, act, None, cx)))
+                }),
+        );
+    }
 
+    // Two and two that belong together, read downwards as on «Общее»: what there is, what came,
+    // what went out, how it is given.
     let facts = [
         (L("Size", "Размер"), bytes(s.size)),
         (L("Left to download", "Осталось скачать"), if s.left > 0 { bytes(s.left) } else { "—".into() }),
-        (L("Connections", "Соединения"), s.peers.to_string()),
-        (L("Received", "Принято"), bytes(s.received)),
-        (L("Sent", "Отдано"), bytes(s.sent)),
-        (L("Ratio", "Рейтинг"), two(s.ratio())),
+        (L("Received", "Скачано"), bytes(s.received)),
         (L("Download", "Приём"), speed(s.down)),
+        (L("Sent", "Отдано"), bytes(s.sent)),
         (L("Upload", "Отдача"), speed(s.up)),
+        (L("Ratio", "Рейтинг"), two(s.ratio())),
+        (L("Connections", "Соединения"), s.peers.to_string()),
     ];
     let cols = if width >= 860. * ui::text_scale() {
         4
@@ -178,25 +154,19 @@ pub fn render<V: 'static>(
         1
     };
     let mut grid = div().flex().gap(px(26.));
-    for col in 0..cols {
-        let mut c = div().flex_1().min_w_0().flex().flex_col();
-        for (name, value) in facts.iter().skip(col).step_by(cols) {
-            c = c.child(fact(name, value, p));
-        }
-        grid = grid.child(c);
+    for part in facts.chunks(facts.len() / cols) {
+        grid = grid.child(column(part, p));
     }
 
     div()
-        .id("cl-many")
-        .debug_selector(|| "cl-many".to_owned())
+        .named("cl-many")
         .size_full()
         .overflow_y_scroll()
         .child(
             div()
                 .px(px(16.))
                 .py(px(14.))
-                .flex()
-                .flex_col()
+                .col()
                 .gap(px(12.))
                 .child(
                     div()
@@ -216,9 +186,7 @@ pub fn render<V: 'static>(
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
+                        .row(12.)
                         .child(
                             div()
                                 .flex_1()
@@ -248,23 +216,50 @@ pub fn render<V: 'static>(
         .into_any_element()
 }
 
-fn fact(name: &str, value: &str, p: &Palette) -> Div {
+/// The room between two buttons.
+const BETWEEN: f32 = 8.;
+
+/// Which of the buttons have their words where they stand in one line `room` px wide: a second line
+/// lay under the status bar in a low window. The three that say what one signs for («Категория…»,
+/// the check, the links) are signs first, then all of them.
+fn with_words(labels: &[&str; 6], room: f32, window: &mut Window) -> [bool; 6] {
+    // As `ui::tool_button` draws them: the sides, the hairlines, the sign and the gap.
+    let sign = theme::ctl(32.).as_f32();
+    let size = theme::fs(12.5).as_f32();
+    let words = labels.map(|l| {
+        2. * 11. + 2. + 16. + 7. + ui::text_w_in(window, l, size, FontWeight::MEDIUM).ceil()
+    });
+    let gaps = BETWEEN * (labels.len() - 1) as f32;
+    [[true; 6], [true, true, false, false, false, true]]
+        .into_iter()
+        .find(|said| {
+            let need: f32 = said.iter().zip(words).map(|(on, w)| if *on { w } else { sign }).sum();
+            need + gaps <= room
+        })
+        .unwrap_or([false; 6])
+}
+
+/// A column of facts: the values begin right after the longest label.
+fn column(facts: &[(&'static str, String)], p: &Palette) -> Div {
+    let line = || div().py(px(2.)).whitespace_nowrap();
     div()
+        .rest()
         .flex()
-        .justify_between()
-        .gap(px(10.))
-        .py(px(4.))
-        .border_b_1()
-        .border_color(p.line)
-        .child(div().flex_shrink_0().text_color(p.text_3).child(name.to_owned()))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(p.text_3)
+                .children(facts.iter().map(|f| line().child(f.0))),
+        )
         .child(
             div()
                 .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
                 .font_features(theme::tnum())
-                .text_color(p.text)
-                .child(value.to_owned()),
+                .children(facts.iter().map(|f| {
+                    let ink = if f.1 == "—" { p.text_3 } else { p.text };
+                    line().truncate().text_color(ink).child(f.1.clone())
+                })),
         )
 }
 

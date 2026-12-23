@@ -1,21 +1,56 @@
 //! Where this BoltTorrent runs from, and starting the installer.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Child,
+};
 
 use serde::Deserialize;
 
+use super::{Package, UpdatePlace};
+
 /// `bolttorrent_setup::state::UNINSTALL_KEY`: the Settings > Apps entry.
+#[cfg(windows)]
 const UNINSTALL_KEY: &str = "Microsoft\\Windows\\CurrentVersion\\Uninstall\\BoltTorrent";
 /// `bolttorrent_setup::state::RECORD`: what the installer leaves beside the app.
 const RECORD: &str = "install.json";
 
+/// Each system has some of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Place {
     /// The installer put it here, so the installer can update it. `sandbox`: it did so inside a
     /// folder of its own (`--root`, checks), and stays in it.
     Installed { sandbox: Option<PathBuf> },
+    /// A Mac: `BoltTorrent.app` in a folder where apps stay, which this user may change.
+    Bundle { app: PathBuf },
+    /// A Mac: it runs from the disk image, from Downloads or the desktop, or from the hidden copy
+    /// macOS makes of a download (`app`; `from` is where that one lies). `can_move`: there is a
+    /// folder for apps to put it in.
+    Passing { app: PathBuf, from: PathBuf, can_move: bool },
+    /// Linux: the program is this one file, in a folder this user may change.
+    AppImage { file: PathBuf },
+    /// Linux: it came from a package.
+    Package(Package),
+    /// Somebody else's app on a Mac, or an administrator's folder.
+    NoRight,
     /// A portable copy or a build: never changed by itself.
     Loose,
+}
+
+impl Place {
+    /// As the window knows it.
+    pub fn shown(&self) -> UpdatePlace {
+        match self {
+            Place::Installed { .. } | Place::Bundle { .. } | Place::AppImage { .. } => {
+                UpdatePlace::Installed
+            }
+            Place::Package(from) => UpdatePlace::Package(*from),
+            Place::Passing { can_move, .. } => UpdatePlace::Image { can_move: *can_move },
+            Place::NoRight => UpdatePlace::NoRight,
+            Place::Loose => UpdatePlace::Portable,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -24,6 +59,12 @@ struct Record {
     sandbox: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
+pub use super::linux::place as of;
+#[cfg(target_os = "macos")]
+pub use super::mac::place as of;
+
+#[cfg(windows)]
 pub fn of(exe: &Path) -> Place {
     let entry = crate::winint::Root::user();
     let dir = entry.reg().get(&entry.at(UNINSTALL_KEY), "InstallLocation");
@@ -31,6 +72,7 @@ pub fn of(exe: &Path) -> Place {
 }
 
 /// `entry`: the folder Settings > Apps names for BoltTorrent.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn of_with(exe: &Path, entry: Option<&str>) -> Place {
     let Some(dir) = exe.parent() else {
         return Place::Loose;
@@ -55,7 +97,7 @@ fn of_with(exe: &Path, entry: Option<&str>) -> Place {
 
 /// Starts the installer on its own: it outlives this process.
 #[cfg(windows)]
-pub fn start(setup: &Path, args: &[String]) -> std::io::Result<()> {
+pub fn start(setup: &Path, args: &[String]) -> std::io::Result<Child> {
     use std::{
         os::windows::process::CommandExt as _,
         process::{Command, Stdio},
@@ -72,14 +114,14 @@ pub fn start(setup: &Path, args: &[String]) -> std::io::Result<()> {
         if let Some(dir) = setup.parent() {
             cmd.current_dir(dir);
         }
-        cmd.spawn().map(|_| ())
+        cmd.spawn()
     };
     // A job that does not let its processes go refuses the first.
     run(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| run(CREATE_NO_WINDOW))
 }
 
 #[cfg(not(windows))]
-pub fn start(_setup: &Path, _args: &[String]) -> std::io::Result<()> {
+pub fn start(_setup: &Path, _args: &[String]) -> std::io::Result<Child> {
     Err(std::io::Error::other("only on Windows"))
 }
 

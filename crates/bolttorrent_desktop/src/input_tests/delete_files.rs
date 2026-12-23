@@ -30,7 +30,7 @@ fn files_of(w: &mut Win, look: Look, like: impl Fn(&Torrent) -> bool) -> String 
         Look::Tablo => column(w, DetailsTab::Files, like),
     };
     w.tick_until("the files are drawn", |w| w.drawn("ft-line-0") || w.drawn("ft-dname-root.0.0"));
-    t.info_hash
+    t.info_hash.clone()
 }
 
 fn rows(w: &mut Win, hash: &str) -> Vec<FileRow> {

@@ -1,12 +1,18 @@
 //! A starting Intake session and its list (issues #11, #12). The session is published as soon as
-//! it listens, and the list goes into it a batch at a time in the background: each batch is looked
-//! at on the disk without `op_lock`, then attached under it, so the window, the Web API, Air's
-//! kill switch and every command get the lock in between. Until a download is in, its row says
-//! "Waiting to load", not "Waiting for network": the network is up, and nothing of it is lost.
+//! it listens, and the list goes into it in the background: each download is looked at on the disk
+//! without `op_lock`, then attached under it one by one, so the window, the Web API, Air's kill switch
+//! and every command get the lock in between. Until a download is in, its row says "Waiting to load",
+//! not "Waiting for network": the network is up, and nothing of it is lost.
+//!
+//! Each drive has a lane of its own (issue #62). A hard disk that something else keeps busy answers
+//! after seconds, and a download needs a dozen answers of it: that holds up the downloads of that
+//! drive, not those of the others. In a lane a batch is looked at together, so that a folder its
+//! downloads share is read once, and each of them goes in as soon as it has been looked at. The
+//! checks that would read a drive for hours wait until its lane is empty (`check_queue.rs`).
 //!
 //! What keeps this safe:
 //! * each start and stop of the session has a generation of its own: a load begun for another
-//!   session stops at its next batch and attaches nothing to this one;
+//!   session stops at its next download and attaches nothing to this one;
 //! * a download is attached only while it still waits (`pending`), as the list has it then: a
 //!   command that put it into the session already (a recheck, a start by the user), a removal or
 //!   a move takes it off the wait, and one changed since its look at the disk is looked at again;
@@ -15,8 +21,9 @@
 //!   Air may have taken a torrent since the batch before.
 
 use super::*;
+use crate::status::Startup;
 
-/// How many downloads go into the session at a time.
+/// How many downloads of a drive are looked at together.
 const BATCH: usize = 32;
 
 /// The downloads of the Intake session that are not in it yet.
@@ -43,7 +50,11 @@ pub(super) struct IntakeLoad {
     /// Air's files, and the downloads that write the same file, as last looked up: each with the
     /// print of the list it came from (`list_print`), and looked up again when that changes.
     air: Option<(u64, Arc<paths::Owned>)>,
-    conflicts: Option<(u64, Arc<HashMap<String, PathBuf>>)>,
+    names: Option<(u64, Arc<paths::ListedNames>)>,
+    /// Of the downloads looked at so far that lie behind a link: whose their real names are, by print.
+    behind_links: HashMap<u64, String>,
+    /// Downloads that turned out to share a file with one behind a link, and the file.
+    blocked: HashMap<String, PathBuf>,
 }
 
 impl Shared {
@@ -183,9 +194,42 @@ impl Shared {
         Some(startup)
     }
 
-    async fn load_list(self: Arc<Self>, generation: u64, session: Arc<Session>) {
-        let order = self.load_order().await;
-        for chunk in order.chunks(BATCH) {
+    pub(super) async fn load_list(self: Arc<Self>, generation: u64, session: Arc<Session>) {
+        let mut lanes: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for (hash, drive) in self.load_order().await {
+            match lanes.iter_mut().find(|(d, _)| *d == drive) {
+                Some((_, lane)) => lane.push(hash),
+                None => lanes.push((drive, vec![hash])),
+            }
+        }
+        let lanes = lanes.iter().map(|(_, lane)| self.load_lane(generation, &session, lane));
+        futures::future::join_all(lanes).await;
+        let _guard = self.op_lock.lock().await;
+        let (total, began) = {
+            let mut load = self.intake_load.lock();
+            if load.generation != generation || self.shutdown.is_cancelled() {
+                return;
+            }
+            // Only ones gone from the list can be left: a removal takes them off the wait.
+            load.pending.clear();
+            // Megabytes with thousands of downloads, and only the load asks for them.
+            (load.names, load.air) = (None, None);
+            (load.behind_links, load.blocked) = Default::default();
+            (load.total, load.began)
+        };
+        self.collect(Kind::Intake, &session);
+        self.reconcile(Kind::Intake, Some(&session)).await;
+        self.save_logged().await;
+        self.publish();
+        tracing::info!(
+            "The download session took its list of {total} in {:.1} s",
+            began.map_or(0.0, |b| b.elapsed().as_secs_f32())
+        );
+    }
+
+    /// The downloads of one drive, in this order.
+    async fn load_lane(&self, generation: u64, session: &Arc<Session>, lane: &[String]) {
+        for chunk in lane.chunks(BATCH) {
             if self.shutdown.is_cancelled() {
                 return;
             }
@@ -200,60 +244,53 @@ impl Shared {
                 let store = self.store.lock();
                 waiting.iter().filter_map(|h| store.find(h).cloned()).collect()
             };
-            let Some(first) = looked.first() else {
+            if looked.is_empty() {
                 continue;
-            };
-            {
-                let mut load = self.intake_load.lock();
-                if load.generation != generation {
-                    return;
-                }
-                load.current = Some(first.name.clone());
             }
-            // The disk is asked without the lock; closing the program does not wait for it.
-            let prepared = tokio::select! {
-                prepared = self.prepare_many(&looked) => prepared,
-                () = self.shutdown.cancelled() => return,
-            };
+            // The disk is asked without the lock; closing the program does not wait for it. One at
+            // a time goes in (issue #50), as each is looked at: a command of the user, or the look
+            // of every second, goes in between, not after the whole batch.
+            let mut left: Vec<Seed> = looked.clone();
+            let mut prepared = self.prepare_lane(looked);
+            loop {
+                let next = tokio::select! {
+                    next = prepared.recv() => next,
+                    () = self.shutdown.cancelled() => return,
+                };
+                // Closed before all of them came: the look at one of them ended in a bug. The others
+                // are looked at one by one, and it gets its error.
+                let (seed, prepared) = match next {
+                    Some((seed, prepared)) => (seed, Some(prepared)),
+                    None if left.is_empty() => break,
+                    None => (left[0].clone(), None),
+                };
+                left.retain(|s| s.info_hash != seed.info_hash);
+                let _guard = self.op_lock.lock().await;
+                {
+                    let mut load = self.intake_load.lock();
+                    if self.shutdown.is_cancelled() || load.generation != generation {
+                        return;
+                    }
+                    load.current = Some(seed.name.clone());
+                }
+                self.attach_waiting(session, vec![(seed, prepared)]).await;
+            }
             let _guard = self.op_lock.lock().await;
             if self.shutdown.is_cancelled() || self.intake_load.lock().generation != generation {
                 return;
             }
-            let batch = looked.into_iter().zip(prepared.into_iter().map(Some)).collect();
-            self.attach_waiting(&session, batch).await;
             // The ones in now take their places in the queue, the ones with checks to make
             // start them: the first seed comes within seconds, not after the whole list.
-            self.collect(Kind::Intake, &session);
-            self.reconcile(Kind::Intake, Some(&session)).await;
+            self.collect(Kind::Intake, session);
+            self.reconcile(Kind::Intake, Some(session)).await;
         }
-        let _guard = self.op_lock.lock().await;
-        let (total, began) = {
-            let mut load = self.intake_load.lock();
-            if load.generation != generation {
-                return;
-            }
-            // Only ones gone from the list can be left: a removal takes them off the wait.
-            load.pending.clear();
-            (load.total, load.began)
-        };
-        if self.shutdown.is_cancelled() {
-            return;
-        }
-        self.collect(Kind::Intake, &session);
-        self.reconcile(Kind::Intake, Some(&session)).await;
-        self.save_logged().await;
-        self.publish();
-        tracing::info!(
-            "The download session took its list of {total} in {:.1} s",
-            began.map_or(0.0, |b| b.elapsed().as_secs_f32())
-        );
     }
 
     /// The list in the order it goes into the session (issue #11): what seeds soonest first. One
     /// with saved check data reads a sample of its pieces, any other all of them; a finished one
     /// seeds at once, an unfinished one waits for a place in the queue; what the user stopped, or
-    /// what is at its limits, comes last. Within each, the order of the queue.
-    async fn load_order(&self) -> Vec<String> {
+    /// what is at its limits, comes last. Within each, the order of the queue. Each with its drive.
+    async fn load_order(&self) -> Vec<(String, PathBuf)> {
         let dir = self.data_dir.join("session-intake");
         // One look at the folder, not one at each download.
         let saved: HashSet<String> = tokio::task::spawn_blocking(move || {
@@ -269,7 +306,7 @@ impl Shared {
         .await
         .unwrap_or_default();
         let pending = self.unloaded();
-        let mut order: Vec<(u8, u32, String)> = self
+        let mut order: Vec<(u8, u32, String, PathBuf)> = self
             .store
             .lock()
             .seeds
@@ -280,11 +317,12 @@ impl Shared {
                 let sample = Id20::from_str(&s.info_hash).is_ok_and(|id| {
                     ["bitv", "part"].iter().any(|end| saved.contains(&format!("{id:?}.{end}")))
                 });
-                (load_class(s, sample), s.queue_pos, s.info_hash.clone())
+                let drive = crate::disk::volume_root(&s.folder);
+                (load_class(s, sample), s.queue_pos, s.info_hash.clone(), drive)
             })
             .collect();
         order.sort();
-        order.into_iter().map(|(_, _, hash)| hash).collect()
+        order.into_iter().map(|(_, _, hash, drive)| (hash, drive)).collect()
     }
 
     /// Puts downloads of the list into the Intake session, with `op_lock` held: each one only
@@ -297,7 +335,7 @@ impl Shared {
         batch: Vec<(Seed, Option<anyhow::Result<attach::Prepared>>)>,
     ) {
         let _air = self.remember_these_air_files(self.air_files_now());
-        let conflicts = self.conflicts_now();
+        let names = self.names_now();
         for (looked, prepared) in batch {
             if self.shutdown.is_cancelled() {
                 return;
@@ -311,16 +349,11 @@ impl Shared {
                 self.loaded(hash);
                 continue;
             };
-            let prepared = prepared.filter(|_| same_record(&looked, &seed));
-            match conflicts.get(hash) {
+            let prepared = prepared.filter(|_| looked == seed);
+            let blocked = self.intake_load.lock().blocked.get(hash).cloned();
+            match names.conflicts.get(hash).cloned().or(blocked) {
                 Some(path) => {
-                    self.record_fault(
-                        &seed,
-                        anyhow!(
-                            "Two downloads use {}. Remove one from the list and keep its files",
-                            path.display()
-                        ),
-                    );
+                    self.record_fault(&seed, two_downloads_use(&path));
                     self.loaded(hash);
                 }
                 None => {
@@ -367,6 +400,21 @@ impl Shared {
         }
     }
 
+    /// The torrent in its session, for a click that needs it there now.
+    pub(super) fn opened(
+        &self,
+        session: &Arc<Session>,
+        hash: &str,
+    ) -> anyhow::Result<Arc<ManagedTorrent>> {
+        torrent_handle(Some(session), hash).with_context(|| {
+            if self.waits_to_load(hash) {
+                self.not_open(hash)
+            } else {
+                "The torrent is not open in the session yet. Try again in a moment"
+            }
+        })
+    }
+
     /// Air's files for the list as it is now: looked up again only when Air's list changed.
     pub(super) fn air_files_now(&self) -> Arc<paths::Owned> {
         let print = self.list_print(Kind::Air);
@@ -381,15 +429,15 @@ impl Shared {
         files
     }
 
-    /// The downloads that write the same file as another (`saved_download_conflicts`), for the
-    /// list as it is now: both are kept out of the session.
-    fn conflicts_now(&self) -> Arc<HashMap<String, PathBuf>> {
+    /// The names the downloads write to, for the list as it is now: two that share one are both kept out
+    /// of the session.
+    fn names_now(&self) -> Arc<paths::ListedNames> {
         let print = self.list_print(Kind::Intake);
-        let known = self.intake_load.lock().conflicts.clone();
-        if let Some((was, conflicts)) = known
+        let known = self.intake_load.lock().names.clone();
+        if let Some((was, names)) = known
             && was == print
         {
-            return conflicts;
+            return names;
         }
         let seeds: Vec<Seed> = self
             .store
@@ -399,23 +447,75 @@ impl Shared {
             .filter(|s| s.kind == Kind::Intake)
             .cloned()
             .collect();
-        let conflicts = Arc::new(self.saved_download_conflicts(&seeds));
-        self.intake_load.lock().conflicts = Some((print, conflicts.clone()));
-        conflicts
+        let names = Arc::new(self.names_in_list(&seeds));
+        self.intake_load.lock().names = Some((print, names.clone()));
+        names
+    }
+
+    /// The files of a download of the starting list whose folder is behind a link (`keys`, as `prepare`
+    /// found them) may be those of another download, which the names in the list do not tell. Both
+    /// are kept out then: this one here, the other when its turn comes, or it leaves the session.
+    /// Call with `op_lock` held.
+    pub(super) async fn apart_behind_links(
+        &self,
+        seed: &Seed,
+        keys: &anyhow::Result<Vec<(PathBuf, PathBuf)>>,
+    ) -> anyhow::Result<()> {
+        let Ok(keys) = keys else { return Ok(()) };
+        if !self.waits_to_load(&seed.info_hash) {
+            return Ok(());
+        }
+        let linked = |(path, key): &&(PathBuf, PathBuf)| {
+            paths::listed_key(path).is_ok_and(|listed| listed != *key)
+        };
+        let real: Vec<&PathBuf> = keys.iter().filter(linked).map(|(_, key)| key).collect();
+        if real.is_empty() {
+            return Ok(());
+        }
+        let names = self.names_now();
+        let shared = {
+            let mut load = self.intake_load.lock();
+            let mut shared = None;
+            for key in real {
+                let print = paths::name_print(key);
+                let other = names.owner(print).or(load.behind_links.get(&print).map(String::as_str));
+                if let Some(other) = other.filter(|o| *o != seed.info_hash) {
+                    shared = Some((other.to_owned(), key.clone()));
+                }
+                load.behind_links.insert(print, seed.info_hash.clone());
+            }
+            if let Some((other, key)) = &shared {
+                load.blocked.insert(other.clone(), key.clone());
+            }
+            shared
+        };
+        let Some((other, key)) = shared else {
+            return Ok(());
+        };
+        if !self.waits_to_load(&other)
+            && let Ok(other) = self.seed(&other)
+        {
+            self.leave_session(&other.info_hash, true).await;
+            self.record_fault(&other, two_downloads_use(&key));
+        }
+        Err(two_downloads_use(&key))
     }
 
     /// A print of what says whose files are where in one network's list: each torrent, its
     /// folders, its renamed files and the endings of its unfinished ones.
-    fn list_print(&self, kind: Kind) -> u64 {
+    pub(super) fn list_print(&self, kind: Kind) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut print = std::collections::hash_map::DefaultHasher::new();
         for seed in self.store.lock().seeds.iter().filter(|s| s.kind == kind) {
             seed.info_hash.hash(&mut print);
-            seed.folder.hash(&mut print);
+            // By its letters: a `Path` is taken apart to be hashed, and this is done for the whole
+            // list with each download that goes in.
+            seed.folder.as_os_str().hash(&mut print);
             if let Some(split) = &seed.split {
-                split.folder.hash(&mut print);
+                split.folder.as_os_str().hash(&mut print);
                 split.files.hash(&mut print);
             }
+            seed.names.hash(&mut print);
             seed.renames.hash(&mut print);
             seed.deleted_files.keys().for_each(|index| index.hash(&mut print));
             seed.incomplete_suffix.hash(&mut print);
@@ -423,6 +523,10 @@ impl Shared {
         }
         print.finish()
     }
+}
+
+fn two_downloads_use(path: &Path) -> anyhow::Error {
+    anyhow!("Two downloads use {}. Remove one from the list and keep its files", path.display())
 }
 
 /// Where a download goes in the order of `load_order`: 0 first.
@@ -452,14 +556,6 @@ fn eta(began: Option<Instant>, done: usize, total: usize) -> Option<u64> {
         .then(|| (secs / done as f64 * (total - done) as f64).round() as u64)
 }
 
-/// Whether the list still has a download as it was when it was looked at.
-fn same_record(looked: &Seed, now: &Seed) -> bool {
-    match (serde_json::to_vec(looked), serde_json::to_vec(now)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// How a download that is not loaded yet shows in the list: held by the user or at its limits as
 /// it was, otherwise waiting for its turn (a place in the queue is given after it is loaded).
 pub(super) fn unloaded_state(seed: &Seed) -> SeedState {
@@ -475,15 +571,6 @@ pub(super) fn unloaded_state(seed: &Seed) -> SeedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn offline(root: &Path) -> Engine {
-        let config = Config {
-            data_dir: Some(root.join("state")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-    }
 
     /// A download of one 4-byte file `<name>` into `root/in`, put into the list as a start finds
     /// it: not in any session.
@@ -512,6 +599,101 @@ mod tests {
         sh.metadata.lock().insert(seed.info_hash.clone(), Arc::new(meta));
         sh.store.lock().seeds.push(seed.clone());
         seed
+    }
+
+    /// Two downloads of the list have one file, and only the disk knows: the folder of one is a link to
+    /// the folder of the other. Neither stays in the session, whichever was looked at first, as when
+    /// the names in the list say so. Those tell it with no question to the disk (issue #62).
+    #[tokio::test]
+    async fn downloads_that_meet_behind_a_link_are_both_kept_out() {
+        for link_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let engine = offline(root);
+            let sh = engine.shared.clone();
+            let (real, link) = (root.join("real"), root.join("link"));
+            std::fs::create_dir(&real).unwrap();
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .args([&link, &real])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let folders = if link_first { [&link, &real] } else { [&real, &link] };
+            let mut hashes = Vec::new();
+            for (i, folder) in (1..).zip(folders) {
+                let seed = listed(&engine, root, "same", i);
+                let mut store = sh.store.lock();
+                let listed = store.find_mut(&seed.info_hash).unwrap();
+                (listed.folder, listed.queue_pos) = (folder.clone(), u32::from(i));
+                hashes.push(seed.info_hash);
+            }
+            let alone = listed(&engine, root, "alone", 3);
+            sh.store.lock().find_mut(&alone.info_hash).unwrap().queue_pos = 3;
+            assert!(sh.saved_download_conflicts(&sh.store.lock().seeds.clone()).is_empty());
+            let session = quiet_session(root).await;
+            sh.view.lock().sessions.intake = Some(session.clone());
+            let all = hashes.iter().chain([&alone.info_hash]).cloned().collect();
+            let generation = sh.wait_for_load(all);
+            sh.clone().load_list(generation, session.clone()).await;
+            let errors = sh.seed_errors.lock().clone();
+            for hash in &hashes {
+                assert!(errors[hash].starts_with("Two downloads use"), "{link_first}: {errors:?}");
+                assert!(torrent_handle(Some(&session), hash).is_none(), "{link_first}");
+            }
+            assert!(!errors.contains_key(&alone.info_hash));
+            assert!(torrent_handle(Some(&session), &alone.info_hash).is_some());
+            session.stop().await;
+        }
+    }
+
+    /// Issue #62: a drive that does not answer (a check reads it, say) holds up what is on it and nothing
+    /// else. The downloads of the other drive all go in, more than one batch of them, and of its own
+    /// those that it has answered for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_drive_holds_up_its_own_downloads_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let engine = offline(root);
+        let sh = engine.shared.clone();
+        let drives = [root.join("busy"), root.join("free")];
+        crate::disk::MORE_DRIVES.lock().extend(drives.clone());
+        let mut of: [Vec<String>; 2] = Default::default();
+        for i in 0..50 {
+            let on = usize::from(i >= 4);
+            let mut seed = listed(&engine, root, &format!("d{i}"), i);
+            seed.folder = drives[on].join(format!("d{i}"));
+            seed.queue_pos = u32::from(i);
+            std::fs::create_dir_all(&seed.folder).unwrap();
+            *sh.store.lock().find_mut(&seed.info_hash).unwrap() = seed.clone();
+            of[on].push(seed.info_hash);
+        }
+        let stands = attach::slow::busy(&drives[0].join("d1"));
+        let session = quiet_session(root).await;
+        let generation = sh.wait_for_load(of.concat().into_iter().collect());
+        let load = tokio::spawn(sh.clone().load_list(generation, session.clone()));
+        let until = async |left: &[String]| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while sh.unloaded() != left.iter().cloned().collect() {
+                assert!(Instant::now() < end, "still waiting: {}", sh.unloaded().len());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        until(&of[0][1..]).await;
+        assert!(!load.is_finished());
+        drop(stands);
+        until(&[]).await;
+        load.await.unwrap();
+        assert_eq!(session.with_torrents(|all| all.count()), 50);
+        assert!(sh.seed_errors.lock().is_empty());
+        crate::disk::MORE_DRIVES.lock().retain(|d| !drives.contains(d));
+        session.stop().await;
     }
 
     /// A session of its own, for nothing but taking torrents: no ports, no DHT; its saved piece
@@ -733,8 +915,11 @@ mod tests {
             .collect();
         let up = IntakeLink::Up { listen_port: None };
         let row = |i: usize, state: SeedState| TorrentRow {
-            info_hash: seeds[i].info_hash.clone(),
-            name: seeds[i].name.clone(),
+            record: Arc::new(crate::status::TorrentRecord {
+                info_hash: seeds[i].info_hash.clone(),
+                name: seeds[i].name.clone(),
+                ..Default::default()
+            }),
             kind: Kind::Intake,
             state,
             ..Default::default()

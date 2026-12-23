@@ -35,6 +35,23 @@ impl SpeedEstimator {
         }
     }
 
+    /// BoltTorrent (issue #46): what is measured starts anew, maybe from a smaller number.
+    pub fn reset(&self) {
+        self.latest_per_second_snapshots.lock().clear();
+        self.bytes_per_second.store(0, Ordering::Relaxed);
+        self.time_remaining_millis.store(0, Ordering::Relaxed);
+    }
+
+    /// BoltTorrent: something moves at `now` after a rest longer than the window, whose steps were
+    /// not told (`add_snapshot`): as if each had been, with nothing moved in it.
+    pub fn rested(&self, progress_bytes: u64, now: Instant, step: Duration) {
+        let mut g = self.latest_per_second_snapshots.lock();
+        let steps = u32::try_from(g.capacity()).unwrap_or(u32::MAX);
+        g.clear();
+        let told = |i| Some(ProgressSnapshot { progress_bytes, instant: now.checked_sub(step * i)? });
+        g.extend((1..=steps).rev().filter_map(told));
+    }
+
     pub fn time_remaining(&self) -> Option<Duration> {
         let tr = self.time_remaining_millis.load(Ordering::Relaxed);
         if tr == 0 {
@@ -91,5 +108,30 @@ impl SpeedEstimator {
         self.time_remaining_millis
             .store(time_remaining_millis_rounded, Ordering::Relaxed);
         self.bytes_per_second.store(bps as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first speed after a rest is the one an estimator told of every step has.
+    #[test]
+    fn a_rest_needs_no_steps() {
+        const STEP: Duration = Duration::from_millis(100);
+        let (told, rested) = (SpeedEstimator::default(), SpeedEstimator::default());
+        let start = Instant::now();
+        let at = |i: u32| start + STEP * i;
+        for i in 0..40 {
+            told.add_snapshot(700, Some(9_000), at(i));
+        }
+        rested.rested(700, at(40), STEP);
+        for (i, bytes) in [(40, 1_000), (41, 1_900), (42, 1_900), (43, 5_000)] {
+            told.add_snapshot(bytes, Some(9_000), at(i));
+            rested.add_snapshot(bytes, Some(9_000), at(i));
+            assert!(told.bps() > 0);
+            assert_eq!(told.bps(), rested.bps(), "at {i}");
+            assert_eq!(told.time_remaining(), rested.time_remaining(), "at {i}");
+        }
     }
 }

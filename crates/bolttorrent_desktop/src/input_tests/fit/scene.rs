@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -292,6 +292,8 @@ impl Reader {
     fn read(&self, scene: &Scene, scale: f32) -> Frame {
         let rect = |b| Rect::of(b, scale);
         let mut frame = Frame::default();
+        // Where the pieces of a box are kept: by its corners as they were painted, and its colour.
+        let mut boxes: HashMap<[u32; 8], usize> = HashMap::new();
         for q in &scene.quads {
             let fill = q.background.as_solid().map_or(1., |c| c.a);
             let w = q.border_widths;
@@ -302,17 +304,26 @@ impl Reader {
             }
             let at = rect(q.bounds);
             let seen = at.and(&rect(q.content_mask.bounds));
-            // GPUI paints a box with round corners in pieces: the sides, then the middle.
-            match frame.panels.last_mut() {
-                Some(p) if p.at == at && p.order == q.order && p.fill == fill => {
+            // GPUI paints a box with round corners in pieces: the sides, then the middle. A piece with
+            // no letters under it may be a layer lower than the rest, so the box is where its
+            // highest piece is: its sides alone would be a box under the very text it covers.
+            let c = q.background.as_solid().unwrap_or_default();
+            let key = [at.l, at.t, at.r, at.b, c.h, c.s, c.l, c.a].map(f32::to_bits);
+            let near = boxes.get(&key).map(|&i| &mut frame.panels[i]);
+            match near.filter(|p| p.fill == fill && p.order + 1 >= q.order) {
+                Some(p) => {
                     p.seen = p.seen.or(&seen);
+                    p.order = p.order.max(q.order);
                 }
-                _ => frame.panels.push(Panel {
-                    order: q.order,
-                    at,
-                    seen,
-                    fill,
-                }),
+                None => {
+                    boxes.insert(key, frame.panels.len());
+                    frame.panels.push(Panel {
+                        order: q.order,
+                        at,
+                        seen,
+                        fill,
+                    });
+                }
             }
         }
         // The letters of one painted text come one after another, in their order (GPUI paints a

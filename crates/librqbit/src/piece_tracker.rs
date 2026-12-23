@@ -19,7 +19,7 @@ use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use peer_binary_protocol::Piece;
 
 use crate::{
-    chunk_tracker::{ChunkMarkingResult, ChunkTracker},
+    chunk_tracker::{ChunkMarkingResult, ChunkTracker, Found},
     file_info::{FileInfo, PieceOrder},
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
@@ -147,6 +147,7 @@ impl PieceTracker {
     /// This is used when pausing a torrent - any pieces that were being downloaded
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
+        self.chunks.let_go_of_held();
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
         for piece in self.inflight.into_keys() {
             self.chunks.mark_piece_broken_if_not_have(piece);
@@ -187,6 +188,8 @@ impl PieceTracker {
         for piece in &mut req.priority_pieces {
             if self.chunks.is_piece_have(piece)
                 || self.chunks.is_unread(piece)
+                || self.chunks.is_held(piece)
+                || self.chunks.is_barred(piece.get_usize())
                 || !(req.peer_has_piece)(piece)
             {
                 continue;
@@ -370,6 +373,51 @@ impl PieceTracker {
     pub(crate) fn claims_failed(&mut self) {
         let inflight = &self.inflight;
         self.chunks.claims_failed(|piece| inflight.contains_key(&piece));
+    }
+
+    /// BoltTorrent (issue #54): see [`ChunkTracker::retain_borders`].
+    pub(crate) fn retain_borders(
+        &mut self,
+        file_infos: &FileInfos,
+        keep: &crate::chunk_tracker::Vouched,
+    ) -> bool {
+        self.chunks.retain_borders(file_infos, keep)
+    }
+
+    /// BoltTorrent (issue #54): see [`ChunkTracker::note_part_sums`].
+    pub(crate) fn note_part_sums(
+        &mut self,
+        piece: ValidPieceIndex,
+        sums: std::collections::BTreeMap<usize, librqbit_core::Id20>,
+    ) {
+        self.chunks.note_part_sums(piece, sums);
+    }
+
+    /// BoltTorrent (issue #42): a check of chosen files is about to read this piece. Whether it
+    /// may: a piece that is on its way from a peer, or whose hash is being checked, is left to
+    /// the download. One we lack is asked of nobody until `settle_checked` or `let_go_of_held`.
+    pub(crate) fn may_check(&mut self, piece: ValidPieceIndex) -> bool {
+        !self.inflight.contains_key(&piece) && self.chunks.hold_for_check(piece)
+    }
+
+    /// BoltTorrent (issue #42): see [`ChunkTracker::settle_checked`].
+    pub(crate) fn settle_checked(
+        &mut self,
+        piece: ValidPieceIndex,
+        whole: bool,
+        file_infos: &FileInfos,
+    ) -> Found {
+        self.chunks.settle_checked(piece, whole, file_infos)
+    }
+
+    /// BoltTorrent (issue #42): the check of chosen files will not read this piece after all.
+    pub(crate) fn let_go_of(&mut self, piece: ValidPieceIndex) {
+        self.chunks.let_go_of(piece);
+    }
+
+    /// BoltTorrent (issue #42): the check of chosen files is over, whatever it has read.
+    pub(crate) fn let_go_of_held(&mut self) {
+        self.chunks.let_go_of_held();
     }
 
     /// Release all pieces owned by a peer (on peer death).

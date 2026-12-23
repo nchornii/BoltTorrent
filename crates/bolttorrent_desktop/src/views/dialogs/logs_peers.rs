@@ -4,7 +4,7 @@
 
 use crate::{
     api::LogLine,
-    i18n::{L, Lang, lang},
+    i18n::L,
 };
 
 /// One refused address.
@@ -16,6 +16,11 @@ pub struct Banned {
 }
 
 const MARK: &str = "Banned peer ";
+
+/// Whether anybody was refused.
+pub fn any(lines: &[LogLine]) -> bool {
+    lines.iter().any(|l| l.text.contains(MARK))
+}
 
 /// The refusals in `lines`, oldest first, those matching `q` (address or reason) only.
 pub fn banned(lines: &[LogLine], q: &str) -> Vec<Banned> {
@@ -41,13 +46,15 @@ pub fn banned(lines: &[LogLine], q: &str) -> Vec<Banned> {
 
 /// The engine's reason in the window's language.
 fn reason(what: &str) -> String {
-    match (what, lang()) {
-        ("incoming connection refused", Lang::Ru) => "входящее соединение отклонено".to_owned(),
-        ("incoming connection refused", Lang::En) => "incoming connection refused".to_owned(),
-        ("not connecting to it", _) => {
+    match what {
+        "incoming connection refused" => L(
+            "incoming connection refused",
+            "входящее соединение отклонено",
+        ).to_owned(),
+        "not connecting to it" => {
             L("we don't connect to it", "соединение не устанавливается").to_owned()
-        }
-        (other, _) => other.to_owned(),
+        },
+        other => other.to_owned(),
     }
 }
 
@@ -56,7 +63,7 @@ mod tests {
     use super::*;
     use crate::{
         api::LogLevel,
-        i18n::{TEST_LOCK, set_lang},
+        i18n::{Lang, TEST_LOCK, set_lang},
     };
 
     fn line(at_ms: u64, text: &str) -> LogLine {

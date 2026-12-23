@@ -16,29 +16,21 @@
 //! * `api*` — the WebAPI endpoints; `qb` maps BoltTorrent's data to qBittorrent's fields.
 //! * `dyndns` — DynDNS / No-IP updates.
 
-#[cfg(not(target_family = "wasm"))]
 mod api;
-#[cfg(not(target_family = "wasm"))]
 mod api_app;
-#[cfg(not(target_family = "wasm"))]
 mod api_extra;
-#[cfg(not(target_family = "wasm"))]
 mod api_torrents;
 pub(crate) mod auth;
-#[cfg(not(target_family = "wasm"))]
 mod bencode;
-#[cfg(not(target_family = "wasm"))]
 mod complete;
-#[cfg(not(target_family = "wasm"))]
 mod delete_files;
-#[cfg(not(target_family = "wasm"))]
+mod recheck_files;
 mod dyndns;
 mod form;
-#[cfg(not(target_family = "wasm"))]
 mod http;
-#[cfg(not(target_family = "wasm"))]
+mod look;
 pub(crate) mod password;
-#[cfg(not(target_family = "wasm"))]
+mod preferences;
 mod qb;
 mod search;
 mod settings;
@@ -56,24 +48,15 @@ use std::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use api::all_tags;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use settings::address_choices;
 
-#[cfg(not(target_family = "wasm"))]
 use crate::state::AppState;
 
 pub use search::{
-    Engines,
-    SearchCategory,
-    SearchFuture,
-    SearchRun,
-    WebSearchPlugin,
+    Engines, SearchCategory, SearchFuture, SearchProvider, SearchRun, WebSearchPlugin,
     WebSearchResult,
 };
-#[cfg(not(target_family = "wasm"))]
-pub use search::SearchProvider;
 pub use settings::{AddressChoice, DynDnsService, WebUiSettings, WebUiStatus, WebUiView};
 
 /// The WebAPI version qBittorrent 5.3.1 reports.
@@ -90,7 +73,6 @@ struct Saved {
     tags: Vec<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// The Web UI's state inside the app.
 pub struct WebUi {
     pub settings: Mutex<WebUiSettings>,
@@ -116,38 +98,12 @@ pub struct WebUi {
     air_cache: Mutex<Option<(std::time::Instant, Vec<IpAddr>)>>,
     /// Air's adapter as last listed for `arrived_on_air`.
     air_link: Mutex<Option<AirLinkCache>>,
-    /// The window for browsers, when this program has one (`WindowDoor`).
-    pub(crate) door: std::sync::OnceLock<Arc<dyn WindowDoor>>,
+    /// Stopped for good (`stop_listening`): nothing starts it again.
+    closed: std::sync::atomic::AtomicBool,
+    /// The hash of a password made for this run only (`keep_for_this_run`), else empty.
+    one_time: Mutex<String>,
 }
 
-/// The window of the app in a browser: its files, and its calls to the engine. They come
-/// through the Web UI's port, behind its sign-in.
-#[cfg(not(target_family = "wasm"))]
-pub trait WindowDoor: Send + Sync + 'static {
-    /// The answer to `POST /api/window/<path>`, JSON.
-    fn call(
-        &self,
-        path: &str,
-        body: bytes::Bytes,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<Vec<u8>>>;
-    /// A file of `/window/` ("": the page itself), or the page for `/` when `name` is that.
-    /// `takes` says whether the browser unpacks a coding. They hold no secrets: anybody may
-    /// have them.
-    fn file(&self, name: &str, takes: &dyn Fn(&str) -> bool) -> Option<WindowFile>;
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub struct WindowFile {
-    /// Its name, for the kind of the contents.
-    pub name: String,
-    pub bytes: bytes::Bytes,
-    /// How it is packed ("br", "gzip").
-    pub coding: Option<&'static str>,
-    /// Another number for other contents.
-    pub mark: u64,
-}
-
-#[cfg(not(target_family = "wasm"))]
 impl WebUi {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join("webui.json");
@@ -180,7 +136,8 @@ impl WebUi {
             creator: Arc::new(Mutex::new(Default::default())),
             air_cache: Mutex::new(None),
             air_link: Mutex::new(None),
-            door: Default::default(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            one_time: Mutex::default(),
         };
         if plain_on_disk && let Err(e) = web.save() {
             tracing::warn!("Web UI: could not rewrite webui.json: {e:#}");
@@ -207,6 +164,9 @@ impl WebUi {
             // DPAPI could not encrypt an old file's plain password: it is written back as it
             // was rather than lost
             json["settings"]["dyndns_password"] = serde_json::Value::String(plain.to_owned());
+        }
+        if self.is_one_time(&saved.settings.password_hash) {
+            json["settings"]["password_hash"] = serde_json::Value::String(String::new());
         }
         crate::files::save(&self.file, &json)?;
         // The version before is kept beside it. An old one with the DynDNS password in plain text
@@ -265,6 +225,30 @@ impl WebUi {
         Ok(restart)
     }
 
+    /// The password with this hash is good for this run only (a server's first start): it never
+    /// gets into `webui.json`, and the next start makes another one.
+    pub(crate) fn keep_for_this_run(&self, hash: &str) {
+        hash.clone_into(&mut self.one_time.lock());
+    }
+
+    /// Whether `hash` is of the password made for this run.
+    pub(crate) fn is_one_time(&self, hash: &str) -> bool {
+        !hash.is_empty() && *self.one_time.lock() == hash
+    }
+
+    /// Stops the listener and every connection (the server on its way out). A change of the
+    /// settings that is under way finishes first.
+    pub(crate) async fn stop_listening(&self) {
+        let _turn = self.turn.lock().await;
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let running = self.running.lock().take();
+        if let Some(running) = running {
+            self.status.lock().listening.clear();
+            running.stop().await;
+            tracing::info!("Web UI: stopped");
+        }
+    }
+
     pub(crate) fn save_tags(&self) {
         if let Err(e) = self.save() {
             tracing::warn!("Web UI: could not save the tags: {e:#}");
@@ -297,7 +281,7 @@ impl WebUi {
     /// may block on the adapter list: call it off the async threads.
     pub(crate) fn arrived_on_air(&self, state: &AppState, local: std::net::SocketAddr) -> bool {
         let ip = auth::canonical(local.ip());
-        let up = match &state.engine.snapshot().link {
+        let up = match &state.engine.torrents_snapshot().link {
             bolttorrent_core::Link::Up { adapter, .. } => Some(adapter.clone()),
             _ => None,
         };
@@ -358,10 +342,9 @@ impl AirLinkCache {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn air_addresses_now(state: &AppState) -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if let bolttorrent_core::Link::Up { adapter, .. } = &state.engine.snapshot().link {
+    if let bolttorrent_core::Link::Up { adapter, .. } = &state.engine.torrents_snapshot().link {
         ips.extend(adapter.ipv4.map(IpAddr::V4));
         ips.extend(adapter.ipv6.map(IpAddr::V6));
     }
@@ -388,7 +371,6 @@ fn air_addresses_now(state: &AppState) -> Vec<IpAddr> {
     ips
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// What the listener has to become, with everything that can fail already done: the
 /// certificate is read, the address and the port are taken.
 enum Ready {
@@ -413,7 +395,6 @@ pub(crate) enum Origin {
     Api,
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn get_ready(web: &WebUi, settings: &WebUiSettings) -> Ready {
     if !settings.enabled {
         return Ready::Off;
@@ -431,7 +412,6 @@ async fn get_ready(web: &WebUi, settings: &WebUiSettings) -> Ready {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// New settings on their way in: checked, with the listener they need ready. Nothing is saved
 /// and nothing has changed until `save` and `switch`; dropped, it leaves everything as it was.
 pub(crate) struct Change {
@@ -443,7 +423,6 @@ pub(crate) struct Change {
     _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Lays an edit over the settings and gets what they need ready. Refused when the listener
 /// would not work with them, so a mistyped port or certificate sent from afar does not shut the
 /// Web UI off for good: it goes on as it was. Only one that does not work now anyway takes any
@@ -492,7 +471,6 @@ pub(crate) async fn prepare(
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Change {
     pub(crate) fn save(&self) -> anyhow::Result<()> {
         self.state.webui.store_settings(self.next.clone())?;
@@ -576,7 +554,6 @@ impl Change {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Puts `next` in place of the settings (a copy brought in, `backup`): refused like an edit when
 /// the listener would not work with them. It switches a moment later, as after a WebAPI call.
 pub(crate) async fn replace(state: &Arc<AppState>, next: WebUiSettings) -> anyhow::Result<()> {
@@ -590,11 +567,13 @@ pub(crate) async fn replace(state: &Arc<AppState>, next: WebUiSettings) -> anyho
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Turns the Web UI on or off to match its settings. Errors are kept in the status for Settings.
 pub(crate) async fn sync(state: &Arc<AppState>) {
     let web = &state.webui;
     let turn = web.turn.clone().lock_owned().await;
+    if web.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let next = web.settings.lock().clone();
     let ready = get_ready(web, &next).await;
     Change {
@@ -611,7 +590,6 @@ pub(crate) async fn sync(state: &Arc<AppState>) {
 /// How often the Web UI looks after itself (`upkeep`).
 const UPKEEP_EVERY: Duration = Duration::from_secs(15);
 
-#[cfg(not(target_family = "wasm"))]
 /// Forgets old sessions; tries again while the Web UI is on but does not listen (Wi-Fi gets its
 /// address after BoltTorrent started with Windows, another program gives the port back); takes
 /// a renewed certificate.
@@ -654,7 +632,6 @@ async fn upkeep(state: &Arc<AppState>) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Background work of the Web UI: Dynamic DNS and `upkeep`.
 pub(crate) fn start_jobs(state: &Arc<AppState>) {
     state.rt.spawn(dyndns::run(state.clone()));
@@ -667,7 +644,6 @@ pub(crate) fn start_jobs(state: &Arc<AppState>) {
     });
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     /// The Web UI's settings (the password hash left out) and what it is doing.
     pub fn webui(&self) -> WebUiView {
@@ -708,48 +684,6 @@ impl crate::Services {
                 anyhow::Ok(())
             })
             .await?
-    }
-
-    /// Lets browsers have the app's own window. Once, before the services start.
-    pub fn set_window_door(&self, door: Arc<dyn WindowDoor>) {
-        let _ = self.state.webui.door.set(door);
-    }
-
-    /// For a server without a window, whose only door is the Web UI: turns it on, with what is
-    /// given here in place of what is saved. Without any password it makes one up and returns it,
-    /// this once: only its hash is kept.
-    pub async fn open_webui(
-        &self,
-        port: Option<u16>,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> anyhow::Result<Option<String>> {
-        let now = self.state.webui.settings.lock().clone();
-        let mut next = now.clone();
-        next.enabled = true;
-        next.port = port.unwrap_or(next.port);
-        next.username = username.unwrap_or(next.username);
-        let (new, made_up) = match password {
-            // The same one at every start: nobody has to sign in again.
-            Some(p) => {
-                let (typed, stored) = (p.clone(), now.password_hash.clone());
-                let same = !stored.is_empty()
-                    && tokio::task::spawn_blocking(move || password::verify(&typed, &stored)).await?;
-                ((!same).then_some(p), None)
-            }
-            None if now.password_hash.is_empty() => {
-                let p: String = auth::random_token().chars().take(12).collect();
-                (Some(p.clone()), Some(p))
-            }
-            None => (None, None),
-        };
-        if new.is_some() || next != now {
-            self.set_webui(next, new).await?;
-        }
-        if let Some(e) = self.state.webui.status.lock().error.clone() {
-            anyhow::bail!("The Web UI could not start: {e}");
-        }
-        Ok(made_up)
     }
 
     /// Replaces what the Web UI's `search/*` searches with.

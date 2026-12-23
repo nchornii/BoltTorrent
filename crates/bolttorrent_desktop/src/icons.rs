@@ -14,14 +14,15 @@
 //!
 //! [`Assets`] serves these files before gpui-kit's own catalogue, so every `icons/…` path, ours
 //! and the ones gpui-kit's controls draw (menus, selects, inputs, the menu check), comes from the
-//! set; only a path the set does not hold falls through to Lucide.
+//! set; only a path the set does not hold falls through to its Lucide.
 //!
 //! Sizes snap to 12 / 16 / 20 / 24 px ([`snap`]): only multiples of 4 stay whole pixels at 100,
 //! 125, 150, 175 and 200 % (GPUI rounds an icon's box to device pixels edge by edge, so a 13 px
 //! icon is 16 px at one place and 17 at the next).
 //!
 //! The window caption buttons (minimise, maximise, close) are not part of the set: they stay
-//! Segoe Fluent glyphs like every Windows 11 window (`theme::caption_icon`).
+//! Segoe Fluent glyphs like every Windows 11 window (`theme::caption_icon`); Linux has its own four
+//! (`chrome::linux`).
 
 use std::borrow::Cow;
 
@@ -70,8 +71,8 @@ pub fn path(key: &str, filled: bool) -> SharedString {
     format!("icons/{dir}{key}.svg").into()
 }
 
-/// The window's asset source: the bundled set and the logo (crate::brand) first, then gpui-kit's
-/// full catalogue.
+/// The window's asset source: the bundled set and the logo (crate::brand) first, then the icons
+/// gpui-kit's own controls draw (`AllAssets`, its catalogue of 1800, is a megabyte nobody saw).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Assets;
 
@@ -83,18 +84,15 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = crate::brand::FILES.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        // In a browser the kit would fetch the rest from its makers' server: never do that.
-        #[cfg(target_family = "wasm")]
-        return Ok(None);
-        #[cfg(not(target_family = "wasm"))]
-        gpui_kit::assets::AllAssets.load(path)
+        #[cfg(target_os = "linux")]
+        if let Some((_, bytes)) = crate::chrome::FILES.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        #[cfg(target_family = "wasm")]
-        let mut all: Vec<SharedString> = Vec::new();
-        #[cfg(not(target_family = "wasm"))]
-        let mut all = gpui_kit::assets::AllAssets.list(path)?;
+        let mut all = gpui_kit::assets::Assets.list(path)?;
         for (p, _) in FILES {
             if p.starts_with(path) && !all.iter().any(|a| a.as_ref() == *p) {
                 all.push((*p).into());

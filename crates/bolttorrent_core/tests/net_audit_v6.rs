@@ -3,7 +3,6 @@
 //!
 //! The only test in this file on purpose, like `net_audit.rs`: the socket table is the whole
 //! process's.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

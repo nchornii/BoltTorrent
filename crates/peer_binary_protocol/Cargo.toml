@@ -19,7 +19,6 @@ clone_to_owned.workspace = true
 librqbit-core.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
-itertools.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

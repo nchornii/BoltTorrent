@@ -38,7 +38,7 @@ use gpui_kit::{
 use bolttorrent_setup::{
     Action, Outcome, Request, SetupError,
     error::code,
-    i18n::L,
+    i18n::{L, Lf},
     payload::Payload,
     run::Event,
     selfremove,
@@ -542,11 +542,7 @@ impl SetupView {
         if let (Some(sys), Some(app)) = (&self.sys, &self.state.app)
             && let Err(e) = sys.shell.launch(app)
         {
-            self.state.notes.push(format!(
-                "{} {}: {e}",
-                L("Could not start", "Не удалось запустить"),
-                app.display()
-            ));
+            self.state.notes.push(Lf!("Could not start {app}: {e}", "Не удалось запустить {app}: {e}", app = app.display()));
             cx.notify();
             return;
         }

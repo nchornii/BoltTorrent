@@ -1,13 +1,45 @@
-//! What the engine and the services say in English, in Russian: the reasons the user meets when
-//! something cannot be done. `present::engine_text` cuts a message at ": " and asks here for each
+//! What the engine and the services say in English, in the reader's words: the reasons the user meets
+//! when something cannot be done, with their Russian; another language has them in its file. `present::engine_text` cuts a message at ": " and asks here for each
 //! part; a part nobody knows here keeps its English words. `{}` stands for what the message
 //! carries (a name, a path, a number) and goes into the Russian in the same order.
 
+use crate::i18n::L;
+
 const SAYS: &[(&str, &str)] = &[
-    // ---- the window in a browser
+    // ---- Linux: what opens files and folders
     (
-        "This is on the server's disk, a browser cannot open it",
-        "Это на диске сервера, браузер не может его открыть",
+        "No program on this computer opens it. Install one, for a folder a file manager",
+        "На этом компьютере это нечем открыть. Установите подходящую программу, для папок файловый менеджер",
+    ),
+    ("Could not change \"Start when you sign in\"", "Не удалось изменить «Запускать при входе в\u{a0}систему»"),
+    ("The program that opens it did not start", "Программа, которая это открывает, не запустилась"),
+    // ---- files from links (issue #46)
+    ("The server has no such file any more (HTTP {})", "На сервере больше нет этого файла (HTTP {})"),
+    (
+        "The server refused the file (HTTP {}). The link may have expired or need a sign-in",
+        "Сервер не отдаёт файл (HTTP {}). Возможно, ссылка устарела или нужен вход на сайт",
+    ),
+    ("The server is busy or has a problem (HTTP {})", "Сервер занят или неисправен (HTTP {})"),
+    ("The server answered with HTTP status {}", "Сервер ответил кодом HTTP {}"),
+    (
+        "The link opens a web page now, not the file. It may have expired or need a sign-in",
+        "По ссылке теперь открывается страница, а не файл. Возможно, ссылка устарела или нужен вход на сайт",
+    ),
+    ("Not enough space on the disk for the file", "На диске не хватает места для файла"),
+    ("The server did not answer within 60 seconds", "Сервер не ответил за минуту"),
+    ("The server sent nothing for 60 seconds", "Сервер минуту ничего не присылал"),
+    ("The connection broke", "Связь прервалась"),
+    ("The connection ended before the file did", "Связь прервалась раньше, чем файл скачался"),
+    ("Could not open the link", "Не удалось открыть ссылку"),
+    ("Could not give the file its name in {}", "Не удалось дать файлу его имя в папке {}"),
+    ("This download is already in the list", "Эта загрузка уже есть в списке"),
+    ("Choose a folder for the download", "Выберите папку для загрузки"),
+    ("\"{}\" cannot be a file's name", "Файл нельзя назвать «{}»"),
+    ("The file is there already", "Файл уже на месте"),
+    ("Removed from the list, but {} stays", "Убрано из списка, но {} остался"),
+    (
+        "It came from a link and is no torrent, so this is not for it",
+        "Это файл по ссылке, а не торрент: для него этого нет",
     ),
     // ---- torrents and their commands
     (
@@ -41,6 +73,14 @@ const SAYS: &[(&str, &str)] = &[
     (
         "The files of this download are being moved. Wait until the move finishes",
         "Файлы этой загрузки переносятся. Дождитесь конца переноса",
+    ),
+    (
+        "The files were not deleted, because the torrent \"{}\" uses them too. To take this one off the list, remove it without its files",
+        "Файлы не удалены: они нужны и раздаче «{}». Чтобы убрать эту из списка, удалите её без файлов",
+    ),
+    (
+        "{} belongs to the download \"{}\". Choose a different folder",
+        "{} принадлежит загрузке «{}». Выберите другую папку",
     ),
     (
         "Files seeded in Air cannot be deleted",
@@ -131,9 +171,9 @@ const SAYS: &[(&str, &str)] = &[
     ),
     (
         "Saved, but the torrent could not switch to the new web seeds. Pause and resume it",
-        "Сохранено, но раздача не перешла на новые веб-сиды. Поставьте её на паузу и продолжите",
+        "Сохранено, но раздача не перешла на новые HTTP-источники. Поставьте её на паузу и продолжите",
     ),
-    ("Air does not use web seeds", "Эфир не берёт веб-сиды"),
+    ("Air does not use web seeds", "Эфир не берёт файлы с HTTP-источников"),
     (
         "they would go around the adapter",
         "они пошли бы мимо адаптера",
@@ -312,6 +352,46 @@ const SAYS: &[(&str, &str)] = &[
         "Не удалось открыть {}. Подключён ли этот диск?",
     ),
     (
+        "The files are not in {}, but {} found in {}. Put them back and check again, choose the folder they are in, or download them again",
+        "Файлов нет в {}, зато нашлось {} в {}. Верните их и проверьте снова, укажите папку, где они лежат, или скачайте их заново",
+    ),
+    (
+        "{} of {} files are not in {}, but {} found in {}. Put them back and check again, choose the folder they are in, or download them again",
+        "Не хватает файлов ({} из {}) в {}, зато нашлось {} в {}. Верните их и проверьте снова, укажите папку, где они лежат, или скачайте их заново",
+    ),
+    // In a torrent's journal: its files were found under other names (issues #43 and #44).
+    (
+        "Its files were found under the names they have on the disk in {}, {} of {}. Nothing was renamed or moved. What lies under the names it had before was left alone, {} files, such as {}",
+        "Файлы нашлись под теми именами, какие у них на диске, в {}, {} из {}. Ничего не переименовано и не перенесено. То, что лежит под прежними именами, не тронуто, файлов {}, например {}",
+    ),
+    (
+        "Its files were found under the names they have on the disk in {}, {} of {}. Nothing was renamed or moved",
+        "Файлы нашлись под теми именами, какие у них на диске, в {}, {} из {}. Ничего не переименовано и не перенесено",
+    ),
+    // The same for parts of files that are not downloaded (issue #54).
+    (
+        "Parts of {} files that are not downloaded were found in the folder .unwanted, pieces that need no download {}. Second copies made by BoltTorrent deleted {}",
+        "Части файлов, которые не качаются, нашлись в папке .unwanted. Таких файлов {}, кусков качать не нужно {}. Вторых копий от BoltTorrent удалено {}",
+    ),
+    (
+        "Parts of {} files that are not downloaded were found in the folder .unwanted, pieces that need no download {}",
+        "Части файлов, которые не качаются, нашлись в папке .unwanted. Таких файлов {}, кусков качать не нужно {}",
+    ),
+    // A check that could not hash the pieces chosen files share with files that are gone.
+    (
+        "File check complete. Everything that could be checked is fine. Pieces that could not be checked {}, because they also hold bytes of files that are not downloaded and not on the disk. They will be downloaded again. If you know that your files are whole, choose \"Mark as complete\"",
+        "Файлы проверены. Всё, что можно было проверить, в порядке. Не удалось проверить кусков {}, потому что в них есть и байты файлов, которые не качаются и которых нет на диске. Эти куски скачаются заново. Если вы знаете, что ваши файлы целые, выберите «Отметить завершённой»",
+    ),
+    (
+        "The files are not in {}. Put them back and check again, choose the folder they are in, or download them again",
+        "Файлов нет в {}. Верните их и проверьте снова, укажите папку, где они лежат, или скачайте их заново",
+    ),
+    (
+        "{} of {} files are not in {}. Put them back and check again, choose the folder they are in, or download them again",
+        "Не хватает файлов ({} из {}) в {}. Верните их и проверьте снова, укажите папку, где они лежат, или скачайте их заново",
+    ),
+    // The same up to 2.6.0: journals keep it.
+    (
         "The files are not in {}. Put them back and check again. A check without them downloads them once more",
         "Файлов нет в {}. Верните их на место и проверьте снова. Проверка без них скачает их заново",
     ),
@@ -331,6 +411,7 @@ const SAYS: &[(&str, &str)] = &[
         "Could not remove at its share limit",
         "Не удалось убрать по пределу раздачи",
     ),
+    ("its drive has no Recycle Bin", "на его диске нет корзины"),
     (
         "it does not fit into the Recycle Bin",
         "он не помещается в корзину",
@@ -525,10 +606,6 @@ const SAYS: &[(&str, &str)] = &[
         "в нём нет диапазонов IP",
     ),
     (
-        "Enter the address of the tracker list",
-        "Введите адрес списка трекеров",
-    ),
-    (
         "The tracker list address must be an http:// or https:// link",
         "Адрес списка трекеров — ссылка http:// или https://",
     ),
@@ -627,6 +704,30 @@ const SAYS: &[(&str, &str)] = &[
         "The saved password is damaged, or was saved on another Mac",
         "Сохранённый пароль повреждён или сохранён на другом Маке",
     ),
+    (
+        "The saved password is damaged, or was saved on another computer",
+        "Сохранённый пароль повреждён или сохранён на другом компьютере",
+    ),
+    (
+        "The key of the saved passwords is damaged ({}). Put the file back from a copy, or delete it and enter the passwords again",
+        "Ключ сохранённых паролей повреждён ({}). Верните файл из копии или удалите его и введите пароли заново",
+    ),
+    (
+        "The key of the saved passwords is gone ({}). Enter the passwords again",
+        "Ключ сохранённых паролей пропал ({}). Введите пароли заново",
+    ),
+    (
+        "No program is set to open .m3u8 files. Install a player such as VLC or mpv",
+        "Файлы .m3u8 нечем открыть. Установите плеер, например VLC или mpv",
+    ),
+    (
+        "The name of the folder {} is not in UTF-8. Rename it or choose another one",
+        "Название папки {} записано не в UTF-8. Переименуйте её или выберите другую",
+    ),
+    (
+        "the desktop's list still names another program",
+        "в списке рабочего стола по-прежнему другая программа",
+    ),
     ("Could not write playlist", "Не удалось записать плейлист"),
     // ---- mail and passwords
     (
@@ -682,7 +783,7 @@ const SAYS: &[(&str, &str)] = &[
     ),
     (
         "The indexer answered with error {}",
-        "Индексатор ответил ошибкой {}",
+        "Место поиска ответило ошибкой {}",
     ),
     ("the address is not valid", "адрес неверный"),
     ("the server answered {}", "сервер ответил {}"),
@@ -718,13 +819,13 @@ const SAYS: &[(&str, &str)] = &[
     ("\"{}\" is not a rule", "«{}» — не правило"),
     (
         "No search indexers are switched on. Add a Jackett or Prowlarr indexer in Settings",
-        "Ни один индексатор не включён. Добавьте Jackett или Prowlarr в настройках",
+        "Все места поиска выключены. Добавьте Jackett или Prowlarr в настройках",
     ),
     (
         "the indexer did not answer in time",
-        "индексатор не ответил вовремя",
+        "ответ не пришёл вовремя",
     ),
-    ("Indexer \"{}\"", "Индексатор «{}»"),
+    ("Indexer \"{}\"", "Место поиска «{}»"),
     (
         "use the http:// address of its Torznab feed",
         "нужен адрес http:// его ленты Torznab",
@@ -734,6 +835,23 @@ const SAYS: &[(&str, &str)] = &[
         "the plugin didn't finish in {} s",
         "плагин не ответил за {} с",
     ),
+    // ---- a source of Search or a feed that did not answer
+    ("could not connect to the server", "нет связи с сервером"),
+    ("the server did not answer in time", "сервер не ответил вовремя"),
+    ("the answer broke off", "ответ оборвался"),
+    ("the request failed", "запрос не удался"),
+    ("didn't finish in {} s", "не ответил за {} с"),
+    ("the plugin stopped with an error", "плагин остановился с ошибкой"),
+    ("the plugin doesn't load ({})", "плагин не запускается ({})"),
+    (
+        "Search plugins need Python {} or later, and it isn't installed",
+        "плагинам нужен Python {} или новее, а он не установлен",
+    ),
+    (
+        "Search plugins need Python {} or later; found {}",
+        "плагинам нужен Python {} или новее, а здесь {}",
+    ),
+    ("\"{}\" doesn't run Python", "«{}» не запускает Python"),
     // ---- the settings in a file
     (
         "This is not a file of BoltTorrent's settings, or it is damaged",
@@ -882,6 +1000,36 @@ const SAYS: &[(&str, &str)] = &[
     ),
     ("Could not check {}", "Не удалось проверить {}"),
     ("Files deleted from the disk", "Удалено файлов с\u{a0}диска"),
+    // A check of chosen files (issue #42).
+    ("Chosen files checked", "Проверено выбранных файлов"),
+    ("{}, whole", "{}, целы"),
+    ("{}, damaged and downloaded again", "{}, повреждено и\u{a0}скачивается снова"),
+    ("Extra bytes cut off the end of a file", "Отрезано лишнее от конца файла, байт"),
+    ("Choose the files to check", "Выберите файлы для проверки"),
+    (
+        "Air seeds your own files and never changes one",
+        "Эфир раздаёт ваши файлы и не меняет их",
+    ),
+    ("Check the file first", "Сначала проверьте файл"),
+    (
+        "Only a file that was found whole, with something after its end, can be cut",
+        "Отрезать можно только от файла, который целиком цел и длиннее нужного",
+    ),
+    ("{} is a link", "{} это ссылка на другой файл"),
+    (
+        "{} changed since it was checked. Check it again",
+        "{} изменился после проверки. Проверьте его ещё раз",
+    ),
+    (
+        "{} is open in another program. Close it and try again",
+        "{} открыт в другой программе. Закройте её и попробуйте снова",
+    ),
+    ("{} is not longer than it should be", "{} не длиннее, чем нужно"),
+    ("Could not cut {}", "Не удалось обрезать {}"),
+    (
+        "Of {} only {} bytes of {} are whole",
+        "В {} целы только {} байт из {}",
+    ),
     ("the file was deleted from the disk", "файл удалён с\u{a0}диска"),
     ("{} was deleted from the disk", "{} удалён с\u{a0}диска"),
     ("the file got shorter meanwhile", "файл за это время стал короче"),
@@ -896,6 +1044,51 @@ const SAYS: &[(&str, &str)] = &[
         "Удалённый файл возвращался в раздачу. Подключён ли диск с {}?",
     ),
     ("The files of \"{}\" are not known", "Файлы раздачи «{}» неизвестны"),
+    // ---- adapters, the port, names (bolttorrent_core)
+    ("Adapter \"{}\" not found", "Адаптер {} не найден"),
+    ("Adapter \"{}\" is down", "Адаптер {} отключён"),
+    ("Adapter \"{}\" is another VPN than before", "За адаптером {} теперь другой VPN"),
+    (
+        "The adapter has changed again. Look at it once more",
+        "Адаптер снова сменился: посмотрите на него ещё раз",
+    ),
+    ("Adapter \"{}\" has no IP address", "У адаптера {} нет IP-адреса"),
+    ("Adapter \"{}\" has no IPv4 address", "У адаптера {} нет IP-адреса"),
+    ("Adapter \"{}\"", "Адаптер {}"),
+    (
+        "The system does not let BoltTorrent keep its connections to one adapter, so it opens none. Linux 5.7 or newer lets it; a container needs the right NET_RAW",
+        "Система не даёт BoltTorrent держать соединения в\u{a0}одном адаптере, поэтому он не открывает ни одного. Это умеет Linux 5.7 и новее, а контейнеру нужно право NET_RAW",
+    ),
+    (
+        "The port is set in config.toml ({}). Change it there and restart BoltTorrent",
+        "Порт задан в\u{a0}config.toml ({}). Смените его там и перезапустите BoltTorrent",
+    ),
+    ("error opening {} in read/write mode", "Не удалось открыть {}"),
+    ("The torrent already has a file named \"{}\"", "В торренте уже есть файл «{}»"),
+    ("\"{}\" would be both a file and a folder", "«{}» стал бы сразу и файлом, и папкой"),
+    ("\"{}\" is reserved by Windows", "Имя «{}» занято Windows"),
+    ("\"{}\" cannot be used as a name", "«{}» не годится в имя"),
+    (
+        "Every file the magnet link chooses has an excluded name, so there is nothing to download",
+        "Все файлы, выбранные в магнет-ссылке, попадают под исключённые имена — скачивать нечего",
+    ),
+    (
+        "{} is on a drive without a Recycle Bin, so nothing was deleted. Delete the files by hand, or choose \"Permanently, at once\" in Settings → Downloads",
+        "{} на диске без корзины, поэтому ничего не удалено. Удалите файлы вручную или выберите «Сразу насовсем» в\u{a0}настройках загрузок",
+    ),
+    ("{} already exists. Choose a different name", "{} уже есть. Выберите другое имя"),
+    (
+        "{} is being seeded in Air ({}). Choose a different name",
+        "{} раздаётся в Эфире («{}»). Выберите другое имя",
+    ),
+    (
+        "{} is being seeded in Air ({}). The download would overwrite it. Choose a different folder",
+        "{} раздаётся в Эфире («{}»): загрузка перезапишет его. Выберите другую папку",
+    ),
+    (
+        "{} belongs to the download \"{}\". Remove it from the list first and keep its files",
+        "{} принадлежит загрузке «{}». Сначала уберите её из списка, оставив файлы",
+    ),
 ];
 
 /// `s` by a pattern of `SAYS`: what it has in place of the `{}`s, if it is that message.
@@ -917,18 +1110,11 @@ fn parts<'a>(pattern: &str, s: &'a str) -> Option<Vec<&'a str>> {
     (rest.is_empty() && found.iter().all(|x| !x.is_empty())).then_some(found)
 }
 
-/// A part of the engine's message in Russian, if it is known here.
+/// A part of the engine's message in the reader's words, if it is known here.
 pub fn say(s: &str) -> Option<String> {
     SAYS.iter().find_map(|(en, ru)| {
         let found = parts(en, s)?;
-        let mut out = String::new();
-        let mut pieces = ru.split("{}");
-        out.push_str(pieces.next().unwrap_or_default());
-        for (piece, x) in pieces.zip(found) {
-            out.push_str(x);
-            out.push_str(piece);
-        }
-        Some(out)
+        Some(bolttorrent_lang::fill_in_order(L(en, ru), &found))
     })
 }
 
@@ -957,7 +1143,7 @@ mod tests {
             assert_eq!(said, ru.replace("{}", "D7"), "{en:?}");
             // As it comes: with a full stop, and after another reason.
             let after = engine_text(&format!("Torrent error: {}.", en.replace("{}", "D7")));
-            let after = after.strip_prefix("Ошибка торрента: ").expect(en);
+            let after = after.strip_prefix("Ошибка раздачи: ").expect(en);
             assert!(
                 after.to_lowercase() == said.to_lowercase(),
                 "{en:?}: {after}"

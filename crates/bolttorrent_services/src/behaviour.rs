@@ -35,6 +35,48 @@ pub struct WindowBehaviour {
     pub log_file: LogFileSettings,
     /// What to do about new versions of BoltTorrent (`update`).
     pub updates: crate::update::UpdateMode,
+    /// The ready-made speeds of the menus.
+    pub speeds: SpeedLists,
+}
+
+/// The limits the menus offer, KiB/s, from the slowest on (issue #60). «No limit» is no number: the
+/// menus have it whatever is here.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpeedLists {
+    pub down: Vec<u32>,
+    pub up: Vec<u32>,
+    /// Those of one torrent, both ways.
+    pub torrent: Vec<u32>,
+}
+
+impl Default for SpeedLists {
+    fn default() -> Self {
+        Self {
+            down: vec![1024, 2048, 5120, 10240, 20480],
+            up: vec![256, 512, 1024, 2048, 5120],
+            torrent: vec![128, 512, 1024, 2048, 5120, 10240],
+        }
+    }
+}
+
+impl SpeedLists {
+    /// The most speeds of one list: a menu is read at a glance.
+    pub const MOST: usize = 8;
+
+    /// Each list in order, without repeats, within what the engine takes.
+    pub fn tidied(mut self) -> Self {
+        for list in [&mut self.down, &mut self.up, &mut self.torrent] {
+            list.retain(|k| *k > 0);
+            for k in list.iter_mut() {
+                *k = (*k).clamp(bolttorrent_core::LEAST_LIMIT_KIB, bolttorrent_core::MOST_LIMIT_KIB);
+            }
+            list.sort_unstable();
+            list.dedup();
+            list.truncate(Self::MOST);
+        }
+        self
+    }
 }
 
 pub const DEFAULT_REFRESH_MS: u32 = 500;
@@ -52,6 +94,7 @@ impl Default for WindowBehaviour {
             refresh_ms: DEFAULT_REFRESH_MS,
             log_file: LogFileSettings::default(),
             updates: Default::default(),
+            speeds: SpeedLists::default(),
         }
     }
 }
@@ -68,11 +111,11 @@ impl WindowBehaviour {
             );
         }
         self.log_file = self.log_file.tidied();
+        self.speeds = self.speeds.tidied();
         Ok(self)
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     /// Pauses or resumes the session of `kind` (or both); see `Engine::pause_session`.
     pub async fn pause_session(
@@ -195,6 +238,15 @@ mod tests {
         .tidied()
         .unwrap();
         assert_eq!((t.refresh_ms, t.shutdown_timeout_secs), (500, Some(1)));
+        // Issue #60: a list with one of them is whole without the others; one emptied stays so.
+        let b: WindowBehaviour =
+            serde_json::from_str(r#"{"speeds":{"up":[40960,0,8,40960,750],"torrent":[]}}"#).unwrap();
+        let s = b.tidied().unwrap().speeds;
+        assert_eq!(s.up, [bolttorrent_core::LEAST_LIMIT_KIB, 750, 40960]);
+        assert_eq!((s.down, s.torrent.len()), (SpeedLists::default().down, 0));
+        let many = SpeedLists { down: (20..60).collect(), ..Default::default() };
+        assert_eq!(many.tidied().down.len(), SpeedLists::MOST);
+        assert_eq!(SpeedLists::default().tidied(), SpeedLists::default());
         let bad = WindowBehaviour {
             lock_hash: Some("secret".into()),
             ..Default::default()

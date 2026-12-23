@@ -33,6 +33,10 @@ pub const APP_NAME: &str = "BoltTorrent";
 
 const PROG_TORRENT: &str = "BoltTorrent.torrent";
 const PROG_MAGNET: &str = "BoltTorrent.magnet";
+/// Which icon of the program stands for a class: the first one is the program's own, minus two is
+/// the resource 2, the sheet with a lightning for `.torrent` files (crates/windows_app.rs).
+const APP_ICON: &str = "0";
+const FILE_ICON: &str = "-2";
 /// The name of the value under the Run key.
 pub const RUN_VALUE: &str = "BoltTorrent";
 
@@ -121,6 +125,10 @@ fn quoted(exe: &Path) -> String {
 
 fn open_command(exe: &Path) -> String {
     format!("{} \"%1\"", quoted(exe))
+}
+
+fn icon_of(exe: &Path, which: &str) -> String {
+    format!("{},{which}", quoted(exe))
 }
 
 fn points_to(command: Option<String>, exe: &Path) -> bool {
@@ -239,6 +247,7 @@ fn write_class(
     class: &str,
     title: &str,
     exe: &Path,
+    icon: &str,
     url: bool,
 ) -> std::io::Result<()> {
     let reg = root.reg();
@@ -249,7 +258,7 @@ fn write_class(
     reg.set(
         &root.classes(&format!("{class}\\DefaultIcon")),
         "",
-        &format!("{},0", quoted(exe)),
+        &icon_of(exe, icon),
     )?;
     reg.set(
         &root.classes(&format!("{class}\\shell\\open\\command")),
@@ -342,7 +351,7 @@ pub fn set_associations(root: &Root, exe: &Path, want: Assoc) -> std::io::Result
     let caps = root.capabilities();
     if want.torrent {
         remember_torrent(root)?;
-        write_class(root, PROG_TORRENT, "Torrent file", exe, false)?;
+        write_class(root, PROG_TORRENT, "Torrent file", exe, FILE_ICON, false)?;
         reg.set(&root.classes(".torrent"), "", PROG_TORRENT)?;
         reg.set(
             &root.classes(".torrent"),
@@ -364,8 +373,8 @@ pub fn set_associations(root: &Root, exe: &Path, want: Assoc) -> std::io::Result
     }
     if want.magnet {
         remember_magnet(root, exe)?;
-        write_class(root, "magnet", "URL:Magnet link", exe, true)?;
-        write_class(root, PROG_MAGNET, "URL:Magnet link", exe, true)?;
+        write_class(root, "magnet", "URL:Magnet link", exe, APP_ICON, true)?;
+        write_class(root, PROG_MAGNET, "URL:Magnet link", exe, APP_ICON, true)?;
         reg.set(&format!("{caps}\\URLAssociations"), "magnet", PROG_MAGNET)?;
     } else {
         restore_magnet(root, exe)?;
@@ -388,6 +397,17 @@ pub fn set_associations(root: &Root, exe: &Path, want: Assoc) -> std::io::Result
         reg.delete_value(&registered, "BoltTorrent")?;
     }
     Ok(())
+}
+
+/// Gives `.torrent` files their icon where this BoltTorrent was registered by a version that had only
+/// the program's own (before 2.7). Says whether it changed anything: then `refresh_shell`.
+pub fn update_file_icon(root: &Root, exe: &Path) -> std::io::Result<bool> {
+    let (key, icon) = (root.classes(&format!("{PROG_TORRENT}\\DefaultIcon")), icon_of(exe, FILE_ICON));
+    if !registered(root, exe).torrent || root.reg.get(&key, "").as_deref() == Some(&*icon) {
+        return Ok(false);
+    }
+    root.reg.set(&key, "", &icon)?;
+    Ok(true)
 }
 
 /// Tells Explorer to read the associations again (icons, "Open with").
@@ -657,6 +677,32 @@ pub(crate) mod tests {
             assert!(!reg.exists(&r.classes("magnet")));
             assert!(!reg.exists(&r.capabilities()));
             assert!(reg.get(&r.at("RegisteredApplications"), "BoltTorrent").is_none());
+        });
+    }
+
+    #[test]
+    fn torrent_files_have_an_icon_of_their_own() {
+        on_both(|r| {
+            let exe = Path::new("C:\\Apps\\BoltTorrent\\bolttorrent.exe");
+            let icon = |class: &str| r.reg().get(&r.classes(&format!("{class}\\DefaultIcon")), "");
+            // nothing is written for a program that is not registered
+            assert!(!update_file_icon(r, exe).unwrap());
+            assert!(!r.reg().exists(&r.classes(PROG_TORRENT)));
+
+            set_associations(r, exe, BOTH).unwrap();
+            let own = "\"C:\\Apps\\BoltTorrent\\bolttorrent.exe\",-2";
+            assert_eq!(icon(PROG_TORRENT).as_deref(), Some(own));
+            assert_eq!(icon("magnet").as_deref(), Some("\"C:\\Apps\\BoltTorrent\\bolttorrent.exe\",0"));
+            assert!(!update_file_icon(r, exe).unwrap(), "it is there already");
+
+            // as versions before 2.7 wrote it
+            let old = "\"C:\\Apps\\BoltTorrent\\bolttorrent.exe\",0";
+            r.reg().set(&r.classes(&format!("{PROG_TORRENT}\\DefaultIcon")), "", old).unwrap();
+            // another copy does not touch what this one registered
+            assert!(!update_file_icon(r, Path::new("D:\\Other\\bolttorrent.exe")).unwrap());
+            assert_eq!(icon(PROG_TORRENT).as_deref(), Some(old));
+            assert!(update_file_icon(r, exe).unwrap());
+            assert_eq!(icon(PROG_TORRENT).as_deref(), Some(own));
         });
     }
 

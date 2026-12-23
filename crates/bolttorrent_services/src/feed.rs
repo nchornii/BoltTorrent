@@ -32,6 +32,8 @@ pub struct ParsedItem {
     /// `link` is only the article's own address (no magnet, enclosure or .torrent link was
     /// found): most likely a web page about the torrent rather than the torrent.
     pub page_link: bool,
+    /// The info hash the item names beside its link (Torznab's `infohash`), in small letters.
+    pub info_hash: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -56,6 +58,7 @@ struct Raw {
     seeders: Option<u32>,
     peers: Option<u32>,
     leechers: Option<u32>,
+    info_hash: Option<String>,
     /// description, content:encoded, Atom content or summary: where torrent links hide.
     content: String,
 }
@@ -167,6 +170,7 @@ impl Raw {
             leechers,
             content_links,
             page_link,
+            info_hash: self.info_hash,
         })
     }
 }
@@ -432,6 +436,11 @@ fn on_element(
                 "seeders" => raw.seeders = number(value),
                 "peers" => raw.peers = number(value),
                 "leechers" => raw.leechers = number(value),
+                "infohash" => {
+                    let h = value.trim().to_ascii_lowercase();
+                    let hex = matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit());
+                    raw.info_hash = hex.then_some(h);
+                }
                 _ => {}
             }
         }
@@ -566,6 +575,31 @@ async fn get(
     known: Option<&Version>,
     timeout: Duration,
 ) -> anyhow::Result<Option<(ParsedFeed, Version)>> {
+    let Some((text, version)) = get_text(http, url, query, known, timeout).await? else {
+        return Ok(None);
+    };
+    let feed = parse(&text).context("could not read the answer")?;
+    Ok(Some((feed, version)))
+}
+
+/// Downloads a text (at most 8 MiB).
+pub async fn fetch_text(
+    http: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let got = get_text(http, url, query, None, timeout).await?;
+    Ok(got.context("the server sent no answer")?.0)
+}
+
+async fn get_text(
+    http: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+    known: Option<&Version>,
+    timeout: Duration,
+) -> anyhow::Result<Option<(String, Version)>> {
     use reqwest::{StatusCode, header};
     let mut url =
         reqwest::Url::parse(url.trim()).map_err(|_| anyhow!("the address is not valid"))?;
@@ -615,9 +649,7 @@ async fn get(
     if body.starts_with(&[0x1f, 0x8b]) {
         body = unpack(&body)?;
     }
-    let text = to_utf8(&body, content_type.as_deref());
-    let feed = parse(&text).context("could not read the answer")?;
-    Ok(Some((feed, version)))
+    Ok(Some((to_utf8(&body, content_type.as_deref()), version)))
 }
 
 fn unpack(packed: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -712,6 +744,7 @@ mod tests {
 <link>http://127.0.0.1:9117/dl/x/?file=1</link><comments>https://idx/details/9</comments>
 <size>2000</size>
 <torznab:attr name="seeders" value="12"/><torznab:attr name="peers" value="20"/>
+<torznab:attr name="infohash" value="0123456789ABCDEF0123456789abcdef01234567"/>
 <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:bb"/></item>
 </channel></rss>"#;
         let f = parse(xml).unwrap();
@@ -722,6 +755,7 @@ mod tests {
             (i.size, i.seeders, i.leechers),
             (Some(2000), Some(12), Some(8))
         );
+        assert_eq!(i.info_hash.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
 
         let err =
             parse(r#"<?xml version="1.0"?><error code="100" description="Invalid API Key"/>"#)

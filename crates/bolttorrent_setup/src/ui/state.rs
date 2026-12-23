@@ -8,7 +8,7 @@ use std::{path::PathBuf, time::Instant};
 
 use bolttorrent_setup::{
     Action, Options, SetupError,
-    i18n::L,
+    i18n::{L, Lf},
     plan::Step,
     run::Event,
     state::{DataSummary, Status},
@@ -109,20 +109,20 @@ impl Problem {
             SetupError::NotInstalled => Problem::NotInstalled,
             SetupError::Cancelled => return None,
             SetupError::Disk { path, source } => Problem::Failed {
-                text: format!(
-                    "{} {}: {}",
-                    L("Couldn't write", "Не получилось записать"),
-                    path.file_name()
+                text: Lf!(
+                    "Couldn't write {file}: {why}",
+                    "Не получилось записать {file}: {why}",
+                    file = path.file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.display().to_string()),
-                    words::reason(source)
+                    why = words::reason(source),
                 ),
             },
             SetupError::Registry { what, source } => Problem::Failed {
-                text: format!(
-                    "{} «{what}»: {}",
-                    L("Couldn't change", "Не получилось изменить"),
-                    words::reason(source)
+                text: Lf!(
+                    "Couldn't change “{what}”: {why}",
+                    "Не получилось изменить «{what}»: {why}",
+                    why = words::reason(source),
                 ),
             },
             SetupError::Shortcut { path, source } => {

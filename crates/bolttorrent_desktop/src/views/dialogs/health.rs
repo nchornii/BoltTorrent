@@ -6,12 +6,13 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, AnyView, App, AsyncApp, Context, Div, Entity, FontWeight, Hsla,
+    AnyElement, AnyView, App, AsyncApp, ClipboardItem, Context, Div, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, component::tooltip::Tooltip,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     div, prelude::FluentBuilder as _, px, relative,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{Kind, SessionStats},
     format::{bytes, clock},
@@ -19,17 +20,17 @@ use crate::{
         Act, Check, Day, Health, Hour, Input, Level, Line, Row, Run, Sign, State, Verdict,
         hour_tip, line_time,
     },
-    i18n::{L, Lang, lang, plural},
-    model::{AppModel, SettingsSection},
+    i18n::{L, Lf, plural},
+    model::{AppModel, SettingsSection, ToastTone},
     theme::{self, Palette},
     trouble,
     views::{
-        dialogs::{Btn, DialogFocus, Frame, Shown, Size, btn, dialog_acting, svg_btn, tip},
+        dialogs::{Btn, DialogFocus, Frame, Shown, Size, dialog_acting, svg_btn, tip},
         hero::since,
     },
 };
 
-const WIDTH: f32 = 980.;
+const WIDTH: f32 = super::TABLE_W;
 /// The column of the checks and the room between it and the day.
 const CHECKS_W: f32 = 430.;
 const COLUMNS_GAP: f32 = 28.;
@@ -119,6 +120,11 @@ impl HealthView {
             Act::RestorePort(_) => trouble::restore_port(m, Kind::Air, cx),
             Act::RemoveTracker { host, hashes, .. } => trouble::remove_tracker(m, host, hashes, cx),
             Act::AskAgain(hashes) => trouble::ask_again(m, hashes, cx),
+            Act::AllowVpn(vpn) => m.allow_air_vpn(vpn, cx),
+            Act::CopyCommand(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+                m.toast(L("Command copied", "Команда скопирована"), ToastTone::Ok, None, None, cx);
+            }
         });
     }
 
@@ -132,23 +138,27 @@ impl HealthView {
             Act::RestorePort(port) => (
                 Btn::Primary,
                 "rotate-ccw",
-                format!("{} {port}", L("Go back to port", "Вернуть порт")),
+                Lf!("Go back to port {port}", "Вернуть порт {port}"),
             ),
             Act::RemoveTracker { hashes, all, .. } => (
                 Btn::Ghost,
                 "trash",
-                match (hashes.len(), *all, lang()) {
-                    (1, true, _) => L("Remove it", "Убрать").to_owned(),
-                    (n, true, Lang::En) => format!("Remove from all {n}"),
-                    (n, true, Lang::Ru) => format!("Убрать у всех {n}"),
-                    (n, false, Lang::En) => format!("Remove from {n}"),
-                    (n, false, Lang::Ru) => format!("Убрать у {n}"),
+                match (hashes.len(), *all) {
+                    (1, true) => L("Remove it", "Убрать").to_owned(),
+                    (n, true) => Lf!("Remove from all {n}", "Убрать у всех {n}"),
+                    (n, false) => Lf!("Remove from {n}", "Убрать у {n}"),
                 },
             ),
             Act::AskAgain(_) => (
                 Btn::Ghost,
                 "refresh-cw",
                 L("Ask again", "Обновить").to_owned(),
+            ),
+            Act::AllowVpn(_) => (Btn::Primary, "check", crate::health::it_is_mine().to_owned()),
+            Act::CopyCommand(_) => (
+                Btn::Primary,
+                "copy",
+                L("Copy the command", "Скопировать команду").to_owned(),
             ),
         };
         let some = matches!(act, Act::RemoveTracker { all: false, .. });
@@ -184,18 +194,14 @@ impl HealthView {
                     .size(px(22.))
                     .flex_shrink_0()
                     .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .middle()
                     .bg(bg)
                     .child(theme::svg_icon(icon, 12., fg)),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
+                    .rest()
+                    .col()
                     .child(
                         div()
                             .flex()
@@ -204,8 +210,7 @@ impl HealthView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .rest()
                                     .text_size(theme::fs(13.))
                                     .child(c.title),
                             )
@@ -224,13 +229,11 @@ impl HealthView {
                     )
                     .children(c.parts.into_iter().enumerate().map(|(i, part)| {
                         div()
-                            .flex()
-                            .flex_col()
+                            .col()
                             .mt(px(if i == 0 { 2. } else { 8. }))
                             .child(
                                 div()
-                                    .text_size(theme::fs(12.))
-                                    .line_height(theme::fs(17.))
+                                    .text(12., 17.)
                                     .text_color(p.text_2)
                                     .child(part.text),
                             )
@@ -276,20 +279,17 @@ fn verdict(v: Verdict, p: &Palette) -> Div {
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .rest()
                 .child(
                     div()
-                        .text_size(theme::fs(14.))
-                        .line_height(theme::fs(20.))
+                        .text(14., 20.)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(v.title),
                 )
                 .child(
                     div()
                         .mt(px(3.))
-                        .text_size(theme::fs(12.5))
-                        .line_height(theme::fs(17.5))
+                        .text(12.5, 17.5)
                         .text_color(p.text_2)
                         .child(v.text),
                 ),
@@ -301,11 +301,8 @@ fn verdict(v: Verdict, p: &Palette) -> Div {
 /// A row of the day: its name, what it draws, its figure on the right.
 fn day_row(name: &str, chart: impl IntoElement, figure: Option<(String, Hsla)>, p: &Palette) -> Div {
     div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .text_size(theme::fs(12.))
-        .line_height(theme::fs(16.))
+        .row(10.)
+        .text(12., 16.)
         .child(
             div()
                 .w(px(with_text(NAME_W)))
@@ -314,7 +311,7 @@ fn day_row(name: &str, chart: impl IntoElement, figure: Option<(String, Hsla)>, 
                 .text_color(p.text_2)
                 .child(name.to_owned()),
         )
-        .child(div().flex_1().min_w_0().child(chart))
+        .child(div().rest().child(chart))
         .child(
             div()
                 .w(px(with_text(FIGURE_W)))
@@ -338,17 +335,12 @@ fn with_text(w: f32) -> f32 {
 
 /// A tooltip of several lines.
 fn lines_tip(lines: Vec<String>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| {
-        let lines = lines.clone();
-        Tooltip::element(move |_, _| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(lines.iter().map(|l| div().child(l.clone())))
-        })
-        .build(window, cx)
-    }
+    crate::views::tip::tip_of(move |_, _| {
+        div()
+            .col()
+            .gap(px(2.))
+            .children(lines.iter().map(|l| div().child(l.clone())))
+    })
 }
 
 fn sign(s: Sign, p: &Palette) -> Div {
@@ -372,9 +364,7 @@ fn marks(d: &Day, p: &Palette) -> Div {
                 .left(relative(*x))
                 .ml(px(-8.))
                 .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
+                .middle()
                 .child(sign(*s, p))
                 .tooltip(lines_tip(lines.clone()))
         }))
@@ -497,8 +487,7 @@ fn incoming(d: &Day, p: &Palette) -> Div {
                 .border_b_1()
                 .border_color(p.line)
                 .pb(px(4.))
-                .text_size(theme::fs(11.))
-                .line_height(theme::fs(14.))
+                .text(11., 14.)
                 .text_color(p.text_3)
                 .truncate()
                 .child(L("not counted yet", "ещё не считали")),
@@ -514,8 +503,7 @@ fn axis(d: &Day, room: f32, p: &Palette) -> Div {
     div()
         .relative()
         .h(theme::fs(14.))
-        .text_size(theme::fs(11.))
-        .line_height(theme::fs(14.))
+        .text(11., 14.)
         .text_color(p.text_3)
         .font_features(theme::tnum())
         .children(
@@ -550,14 +538,13 @@ fn day(h: &Health, up_since: Option<u64>, now: u64, room: f32, p: &Palette) -> D
     let up: u64 = d.hours.iter().map(|h| h.up).sum();
     let counted: Vec<u64> = d.hours.iter().filter_map(|h| h.air).map(|a| a.incoming).collect();
     let came = match up_since.filter(|_| h.unreached) {
-        Some(t) => Some((format!("0 {} {}", L("since", "с"), since(t, now)), p.red)),
+        Some(t) => Some((Lf!("{n} since {when}", "{n} с {when}", n = 0, when = since(t, now)), p.red)),
         None => (!counted.is_empty())
             .then(|| (counted.iter().sum::<u64>().to_string(), p.text)),
     };
     let charts = room - with_text(NAME_W + FIGURE_W) - 20.;
     div()
-        .flex()
-        .flex_col()
+        .col()
         .gap(px(10.))
         .when(!d.signs.is_empty(), |t| {
             t.child(day_row(L("Events", "События"), marks(d, p), None, p))
@@ -596,11 +583,11 @@ fn story(lines: Vec<Line>, now: u64, p: &Palette) -> Div {
             .text_size(theme::fs(12.))
             .text_color(p.text_3)
             .child(L(
-                "The journal has no losses of the adapter, moved ports or silent trackers.",
+                "The log has no losses of the adapter, moved ports or silent trackers.",
                 "В журнале нет пропаж адаптера, смен порта и молчащих трекеров.",
             ));
     }
-    div().flex().flex_col().children(lines.into_iter().map(|l| {
+    div().col().children(lines.into_iter().map(|l| {
         div()
             .flex()
             .items_start()
@@ -608,19 +595,16 @@ fn story(lines: Vec<Line>, now: u64, p: &Palette) -> Div {
             .py(px(6.))
             .border_b_1()
             .border_color(p.line)
-            .text_size(theme::fs(12.))
-            .line_height(theme::fs(16.))
+            .text(12., 16.)
             .child(
                 div()
                     .w(px(16.))
                     .h(theme::fs(16.))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .middle()
                     .child(sign(l.sign, p)),
             )
-            .child(div().flex_1().min_w_0().child(l.text))
+            .child(div().rest().child(l.text))
             .child(
                 div()
                     .flex_shrink_0()
@@ -657,7 +641,7 @@ impl Render for HealthView {
             })
         });
 
-        let card = WIDTH.min(window.viewport_size().width.as_f32() - 2. * super::DIALOG_EDGE);
+        let card = WIDTH.min(crate::chrome::room(window).width.as_f32() - 2. * super::DIALOG_EDGE);
         let right = card - 2. - 2. * 24. - CHECKS_W - COLUMNS_GAP;
         let mut running = Vec::new();
         let body = match health {
@@ -670,8 +654,7 @@ impl Render for HealthView {
                 let last = checks.len().saturating_sub(1);
                 let lines = std::mem::take(&mut h.story);
                 div()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .gap(px(6.))
                     .pb(px(6.))
                     .child(verdict(h.verdict.clone(), &p))
@@ -684,8 +667,7 @@ impl Render for HealthView {
                                 div()
                                     .w(px(CHECKS_W))
                                     .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
+                                    .col()
                                     .children(
                                         checks
                                             .into_iter()
@@ -695,11 +677,9 @@ impl Render for HealthView {
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .rest()
                                     .pt(px(12.))
-                                    .flex()
-                                    .flex_col()
+                                    .col()
                                     .gap(px(12.))
                                     .child(theme::caps(L("24 hours", "Сутки"), &p))
                                     .child(day(&h, up_since, now, right, &p))
@@ -747,7 +727,7 @@ impl Render for HealthView {
                 Btn::Ghost,
                 Size::Md,
                 "history",
-                L("Journal", "Журнал"),
+                L("Log", "Журнал"),
                 false,
                 &p,
             )
@@ -769,19 +749,6 @@ impl Render for HealthView {
                     m.open_settings(true, Some(SettingsSection::Network), cx)
                 });
             }))
-            .into_any_element(),
-            div().flex_1().into_any_element(),
-            btn(
-                "health-done",
-                Btn::Ghost,
-                Size::Md,
-                None,
-                L("Close", "Закрыть"),
-                false,
-                &p,
-            )
-            .debug_selector(|| "health-done".into())
-            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .into_any_element(),
         ];
         dialog_acting(

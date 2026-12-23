@@ -11,20 +11,25 @@ use std::{cell::Cell, rc::Rc};
 use chrono::{Datelike as _, NaiveDate};
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Styled as _, canvas, div, point, prelude::FluentBuilder as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, canvas, div,
+    point, prelude::FluentBuilder as _,
     px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{EngineEvent, EventKind, Kind, Torrent},
-    format::{clock, day, local},
+    format::{clock, day, day_year, local},
     i18n::L,
     miles::Rank,
     model::AppModel,
     prefs::{JournalCleared, JournalKey},
-    present::{copies_given, event_text},
+    present::{copies_given, event_icon, event_text},
     theme::{self, Palette},
-    views::dialogs::{clear_all, clear_row},
+    views::{
+        dialogs::clear_row,
+        session_ctl::{Confirm, ask},
+    },
 };
 
 use super::{DetailsView, ui, unix_now};
@@ -67,6 +72,8 @@ pub(crate) fn shows(e: &Entry, t: &Torrent, cleared: Option<&JournalCleared>) ->
 pub struct Lit {
     at: Option<(String, EngineEvent)>,
     scroll: Rc<Cell<bool>>,
+    /// The entries drawn last: up to when, and how many.
+    clears: Option<(u64, usize)>,
 }
 
 /// How far from an event an entry may be and still be its own (a copy milestone is kept by the
@@ -118,7 +125,7 @@ pub fn entries(t: &Torrent, events: &[EngineEvent]) -> Vec<Entry> {
     }
     out.push(entry(
         t.added_unix,
-        "circle-plus",
+        event_icon(EventKind::Added),
         match t.kind {
             Kind::Air => L("Added to Air (VPN seeding)", "Добавлена в Эфир (раздачу через VPN)"),
             Kind::Intake => L("Added", "Добавлена"),
@@ -141,23 +148,20 @@ pub fn entries(t: &Torrent, events: &[EngineEvent]) -> Vec<Entry> {
         if !(ours || adapter) {
             continue;
         }
-        let (icon, mark) = match e.kind {
+        let mark = match e.kind {
             // From the torrent itself, above.
             EventKind::Copies | EventKind::FirstCopy | EventKind::Added | EventKind::Removed => {
                 continue;
             }
-            EventKind::Upload => ("upload", Mark::Plain),
-            EventKind::AdapterLost => ("unplug", Mark::Warn),
-            EventKind::AdapterBack => ("plug", Mark::Plain),
-            EventKind::TrackerError => ("server-off", Mark::Warn),
-            EventKind::CheckDone => ("badge-check", Mark::Plain),
+            EventKind::Upload | EventKind::AdapterBack | EventKind::CheckDone => Mark::Plain,
+            EventKind::AdapterLost | EventKind::TrackerError => Mark::Warn,
             EventKind::DownloadDone => {
                 // Cleared in Events too: «Скачана» of the torrent below does not stand in.
                 done_seen = true;
-                ("package-check", Mark::Plain)
+                Mark::Plain
             }
-            EventKind::RatioReached => ("medal", Mark::Mile),
-            EventKind::TorrentError => ("circle-alert", Mark::Bad),
+            EventKind::RatioReached => Mark::Mile,
+            EventKind::TorrentError => Mark::Bad,
             EventKind::PortFallback | EventKind::SessionError => continue,
         };
         let text = match e.kind {
@@ -169,12 +173,12 @@ pub fn entries(t: &Torrent, events: &[EngineEvent]) -> Vec<Entry> {
             EventKind::AdapterBack => L("The adapter is back", "Адаптер вернулся").to_owned(),
             _ => event_text(e),
         };
-        out.push(entry(e.at_unix, icon, text, mark, e.kind, e.hidden));
+        out.push(entry(e.at_unix, event_icon(e.kind), text, mark, e.kind, e.hidden));
     }
     if !done_seen && let Some(at) = t.finished_unix.filter(|_| t.kind == Kind::Intake) {
         out.push(entry(
             at,
-            "package-check",
+            event_icon(EventKind::DownloadDone),
             L("Downloaded", "Скачана").to_owned(),
             Mark::Plain,
             EventKind::DownloadDone,
@@ -203,7 +207,7 @@ pub(super) fn day_title(d: NaiveDate, today: NaiveDate) -> String {
         0 => return L("Today", "Сегодня").to_owned(),
         1 => return L("Yesterday", "Вчера").to_owned(),
         _ if d.year() == today.year() => day(d),
-        _ => format!("{} {}", day(d), d.year()),
+        _ => day_year(d),
     };
     // A heading starts with a capital like "Today" above it: «Ср, 9 дек», not «ср, 9 дек».
     let mut c = title.chars();
@@ -227,14 +231,48 @@ fn icon_dot(icon: &'static str, mark: Mark, p: &Palette) -> AnyElement {
         .size(px(28.))
         .rounded_full()
         .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
+        .middle()
         .child(theme::svg_icon_as(icon, 16., fg, solid))
         .into_any_element()
 }
 
 impl DetailsView {
+    /// «Очистить» at the end of the tab's switch: seldom wanted, so a quiet icon, and it asks.
+    pub(super) fn clear_journal(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (upto, n) = self.journal.clears?;
+        let hash = self.hash.clone()?;
+        let label = L("Clear this torrent’s log…", "Очистить журнал раздачи…");
+        Some(
+            ui::icon_button("journal-clear-all", crate::theme::glyph::DELETE, false, label, p)
+                .debug_selector(|| "journal-clear-all".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let hash = hash.clone();
+                    let question = Confirm {
+                        about: this.model.read(cx).torrent(&hash).map(|t| t.name.clone()),
+                        title: L(
+                            "Clear this torrent’s log?",
+                            "Очистить журнал этой раздачи?",
+                        )
+                        .into(),
+                        text: L(
+                            "The entries leave this tab only: the event log, the charts and the statistics keep them.",
+                            "Записи уйдут только с этой вкладки: в журнале событий, на графиках и в статистике они останутся.",
+                        )
+                        .into(),
+                        ok: L("Clear", "Очистить").into(),
+                        danger: true,
+                        other: None,
+                        // New ones that come while the question is open stay.
+                        run: Rc::new(move |m: &mut AppModel, cx: &mut Context<AppModel>| {
+                            m.clear_journal_upto(&hash, upto, n, cx)
+                        }),
+                    };
+                    this.model.update(cx, |m, cx| ask(m, question, cx));
+                }))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_journal(
         &mut self,
         t: &Torrent,
@@ -278,27 +316,9 @@ impl DetailsView {
             .and_then(|i| list.iter().position(|x| x.key == all[i].key));
         let me = cx.entity().downgrade();
         let today = local(unix_now()).date_naive();
-        let mut body = div().flex().flex_col().px(px(16.)).pt(px(12.)).pb(px(16.));
-        if let Some(upto) = list.iter().map(|e| e.at).max() {
-            let (hash, n) = (t.info_hash.clone(), list.len());
-            body = body.child(div().flex().justify_end().child(clear_all(
-                "journal-clear-all",
-                L("Clear all", "Очистить всё"),
-                L(
-                    "Clear this torrent’s journal?",
-                    "Очистить журнал этой раздачи?",
-                ),
-                L(
-                    "The entries leave this tab only: the event journal, the charts and the statistics keep them.",
-                    "Записи уйдут только с этой вкладки: в журнале событий, на графиках и в статистике они останутся.",
-                ),
-                self.model.clone(),
-                Rc::new(move |m: &mut AppModel, cx: &mut Context<AppModel>| {
-                    m.clear_journal_upto(&hash, upto, n, cx)
-                }),
-                p,
-            )));
-        }
+        let mut body = div().col().px(px(16.)).pt(px(12.)).pb(px(16.));
+        // What «Очистить» of the head takes: the entries drawn now (`log_head`).
+        self.journal.clears = list.iter().map(|e| e.at).max().map(|upto| (upto, list.len()));
         let mut i = 0;
         while i < list.len() {
             let d = local(list[i].at).date_naive();
@@ -353,11 +373,9 @@ impl DetailsView {
                         .child(icon_dot(e.icon, e.mark, p))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .rest()
                                 .pt(px(4.))
-                                .text_size(theme::fs(12.5))
-                                .line_height(theme::fs(17.5))
+                                .text(12.5, 17.5)
                                 .text_color(p.text)
                                 .child(e.text.clone()),
                         )
@@ -440,10 +458,7 @@ impl DetailsView {
             },
             |_, _, _, _| {},
         )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+        .cover()
     }
 }
 

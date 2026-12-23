@@ -80,15 +80,6 @@ async fn make(root: &Path, name: &str, files: &[(&str, Vec<u8>)]) -> (PathBuf, S
     (file, created.as_info().info_hash.as_string())
 }
 
-fn offline(root: &Path) -> Engine {
-    let config = Config {
-        data_dir: Some(root.join("state")),
-        ..Config::default()
-    };
-    let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-    Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-}
-
 async fn add(engine: &Engine, torrent: &Path, kind: Kind, folder: PathBuf) -> String {
     engine
         .add_request(AddRequest {

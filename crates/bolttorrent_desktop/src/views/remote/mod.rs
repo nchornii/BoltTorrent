@@ -43,6 +43,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::views::after::After as _;
+use crate::theme::Words as _;
 use crate::{
     api::{
         RemoteAct, RemoteApi, RemoteAuth, RemoteConnected, RemoteEdit, RemoteFault, RemoteServer,
@@ -447,21 +449,17 @@ impl RemoteScreen {
         };
         self.connecting = Some((name, by_form));
         let (id, call) = (edit.id.clone(), self.api.connect(edit, accept));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.run != run {
-                    return;
-                }
-                this.connecting = None;
-                match got {
-                    Ok(c) => this.entered(c, cx),
-                    Err(f) => this.not_let_in(id, f, cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        cx.after(call, move |this, got, cx| {
+            if this.run != run {
+                return;
+            }
+            this.connecting = None;
+            match got {
+                Ok(c) => this.entered(c, cx),
+                Err(f) => this.not_let_in(id, f, cx),
+            }
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -807,7 +805,7 @@ impl RemoteScreen {
 
     fn toast(&self, text: String, tone: ToastTone, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
-            m.toast(text, tone, None, None, cx);
+            m.say(text, tone, cx);
         });
     }
 
@@ -830,25 +828,21 @@ impl RemoteScreen {
             return;
         };
         let (run, call) = (self.run, self.api.act(id, hashes, act));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.run != run {
-                    return;
-                }
-                match got {
-                    Ok(()) => {
-                        if let Some(text) = done {
-                            this.toast(text, ToastTone::Ok, cx);
-                        }
-                        this.details.stale();
-                        this.refresh_now(cx);
+        cx.after(call, move |this, got, cx| {
+            if this.run != run {
+                return;
+            }
+            match got {
+                Ok(()) => {
+                    if let Some(text) = done {
+                        this.toast(text, ToastTone::Ok, cx);
                     }
-                    Err(f) => this.failed(f, cx),
+                    this.details.stale();
+                    this.refresh_now(cx);
                 }
-            });
-        })
-        .detach();
+                Err(f) => this.failed(f, cx),
+            }
+        });
     }
 
     /// `act` on the picked torrents that `takes` it.
@@ -889,22 +883,18 @@ impl RemoteScreen {
             return;
         };
         let (run, call) = (self.run, self.api.server_act(id, act));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.run != run {
-                    return;
+        cx.after(call, move |this, got, cx| {
+            if this.run != run {
+                return;
+            }
+            match got {
+                Ok(()) => {
+                    then(this, cx);
+                    this.refresh_now(cx);
                 }
-                match got {
-                    Ok(()) => {
-                        then(this, cx);
-                        this.refresh_now(cx);
-                    }
-                    Err(f) => this.failed(f, cx),
-                }
-            });
-        })
-        .detach();
+                Err(f) => this.failed(f, cx),
+            }
+        });
     }
 
     // ---- what the window hands over ------------------------------------------------------------
@@ -1068,12 +1058,10 @@ impl Render for RemoteScreen {
         let menu = self.menu_el(window, cx);
         let ask = self.render_ask(&p, window, cx);
         div()
-            .id("remote-page")
-            .debug_selector(|| "remote-page".into())
+            .named("remote-page")
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .col()
             .track_focus(&self.focus.handle)
             .on_action(cx.listener(|this, _: &CloseTop, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &FindTorrent, window, cx| {
@@ -1106,7 +1094,7 @@ fn gutter(look: Look) -> f32 {
 
 /// A panel of the page: Tablo's rounded card, or Classic's plain ground.
 fn panel(look: Look, p: &Palette) -> Div {
-    div().flex().flex_col().min_w_0().min_h_0().map(|d| match look {
+    div().col().min_w_0().min_h_0().map(|d| match look {
         Look::Tablo => d
             .bg(p.raise)
             .border_1()

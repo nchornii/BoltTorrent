@@ -1,0 +1,32 @@
+/* "What to fix" under the red number (views/fixes.rs), lengths on whole pixels of the screen as in settings.css */
+.wf-panel { position: absolute; left: 449.6px; top: 40.6px; width: 469.6px; height: 709.6px; padding: 11.8px 13.6px 0 13.4px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--menu); box-shadow: var(--shadow); font-size: 13px; line-height: 18.4px; white-space: nowrap; --wf-soft: 10%; }
+[data-theme="night"] .app:not([data-side="light"]) .wf-panel, .app[data-side="dark"] .wf-panel { --wf-soft: 13%; }
+.wf-head { display: flex; align-items: center; gap: 9.4px; height: 28px; padding-bottom: 5.6px; border-bottom: 1px solid var(--line); color: var(--text-3); }
+.wf-head b { font-size: 15.5px; font-weight: 600; color: var(--text); }
+.wf-head .i { margin: 0 6px 0 auto; }
+.wf-caps { height: 26.4px; padding-top: 9px; font-size: 11.5px; font-weight: 600; color: var(--text-3); }
+.wf-caps span { margin-left: 2.6px; font-weight: 400; }
+.wf-fix { display: flex; gap: 11.2px; padding: 9.6px 0; }
+.wf-fix + .wf-fix { border-top: 1px solid var(--line); padding-top: 9.4px; }
+.wf-fix > i { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: color-mix(in srgb, var(--amber) var(--wf-soft), transparent); color: var(--amber); }
+.wf-fix > .wf-red { background: var(--red-soft); color: var(--red); }
+.wf-fix > div { flex: 1; min-width: 0; }
+.wf-words { white-space: pre; display: flex; justify-content: space-between; min-height: 43.2px; }
+.wf-words :is(b, small) { position: relative; top: .8px; }
+.wf-words b { display: block; margin-bottom: 3.2px; font-size: 14.5px; font-weight: 600; }
+.wf-words > :first-child > span { display: block; color: var(--text-2); }
+.wf-words small { flex: none; font-size: 12.5px; color: var(--text-3); text-align: right; font-feature-settings: "tnum"; }
+.wf-acts { display: flex; gap: 5.6px; margin-top: 8px; }
+.wf-acts > span { display: flex; align-items: center; gap: 5.6px; height: 28px; padding: 0 9.9px; border-radius: 8px; background: var(--raise-2); font-weight: 600; }
+.wf-acts > .wf-main { background: var(--k); color: var(--k-ink); }
+.wf-acts > .wf-quiet { padding: 0 9px; border: 1px solid var(--line-2); background: none; }
+
+/* What is other in the window behind it */
+.a-hero .wf-nets { margin-right: -3.4px; display: flex; gap: 1.6px; padding: 1.6px; border: 1px solid var(--line); border-radius: 9px; }
+.wf-nets i { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--text-2); }
+.wf-nets i:first-child { background: var(--raise-2); color: var(--text); }
+.a-hero .chart .wf-x { left: 212.6px; color: var(--red); }
+.a-list.wf-list { position: relative; }
+.wf-bad .a-st, .wf-bad .l { color: var(--red); }
+.wf-do { display: flex; align-items: center; height: 28px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--raise-2); font-size: 13px; font-weight: 600; }
+.a-chip.wf-chip small { color: var(--red); }

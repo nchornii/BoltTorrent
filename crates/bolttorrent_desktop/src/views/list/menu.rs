@@ -7,13 +7,13 @@ use crate::{
     api::{ContentHint, Kind, StateName, Torrent},
     i18n::L,
     layout::{Column, GroupBy, ListTable},
-    model::{Filter, SortKey},
+    model::{Filter, Order, SortKey, ViewMode},
     theme::glyph,
 };
 
 use super::{
     dht_search::can_search_dht,
-    sort::{filter_label_in, sort_label, sorts, starts},
+    sort::{filter_label_in, sort_label_in, sorts_in, starts},
 };
 
 /// What a torrent command does. The row menu offers most of them; the rest (`CopyHash`,
@@ -78,6 +78,55 @@ pub enum RowAct {
     MarkComplete,
     /// The start of the tracker addresses of all the targets changes, keys kept (issue #28).
     ReplaceTrackers,
+}
+
+/// The commands that mean something for a file from a link (issue #46), too: it has no pieces, no
+/// peers, no trackers and no place among the torrents of the queue, and it stays where it was put.
+pub fn for_a_file(act: RowAct) -> bool {
+    use RowAct::*;
+    matches!(
+        act,
+        Pause | Resume | Details | DetailsWindow | OpenFolder | Options | Rename | Force | CopyMagnet
+            | Remove | CopyName | Edit | Play | CopyMenu | CopyPath
+    )
+}
+
+/// The menu of a file from a link.
+fn file_menu(t: &Torrent) -> Vec<Entry> {
+    let mut items = Vec::new();
+    if !super::sort::rests(t) {
+        let start = starts(t);
+        items.push(hinted(
+            pause_label(t),
+            if start { glyph::PLAY } else { glyph::PAUSE },
+            if start { RowAct::Resume } else { RowAct::Pause },
+            L("Space", "Пробел"),
+        ));
+        if waits(t) || t.forced {
+            items.push(force_entry(t));
+        }
+    }
+    items.push(hinted(L("Open folder", "Открыть папку"), glyph::FOLDER_OPEN, RowAct::OpenFolder, "Ctrl+E"));
+    if playable(t) {
+        items.push(Entry::Item(row(L("Play in your player", "Смотреть в плеере"), glyph::PLAYER, RowAct::Play)));
+    }
+    items.extend([
+        hinted(L("Details", "Подробнее"), glyph::INFO, RowAct::Details, "Enter"),
+        Entry::Sep,
+        hinted(L("Category and tags…", "Категория и метки…"), glyph::EDIT, RowAct::Edit, "Alt+Enter"),
+        hinted(L("Rename in the list…", "Переименовать в списке…"), glyph::RENAME, RowAct::Rename, "F2"),
+        Entry::Sep,
+        hinted(L("Copy link", "Скопировать ссылку"), glyph::COPY, RowAct::CopyMagnet, "Ctrl+Shift+C"),
+        hinted(L("Copy name", "Скопировать название"), glyph::COPY, RowAct::CopyName, "Ctrl+C"),
+        Entry::Item(row(L("Copy the path", "Скопировать путь"), glyph::PATH, RowAct::CopyPath)),
+        Entry::Sep,
+        Entry::Item(Item {
+            hint: Some("Del"),
+            danger: true,
+            ..row(L("Remove…", "Убрать…"), glyph::DELETE, RowAct::Remove)
+        }),
+    ]);
+    items
 }
 
 /// "Copy ›" (qBittorrent 5.3): name, info hashes v1 and v2, magnet link, comment, content
@@ -157,6 +206,8 @@ fn order_toggles(t: &Torrent) -> Vec<Entry> {
 pub fn playable(t: &Torrent) -> bool {
     matches!(t.content, ContentHint::Video | ContentHint::Audio)
         && (t.kind == Kind::Air || t.progress_bytes > 0)
+        // A file from a link (issue #46) is opened as it is, once it is whole.
+        && (t.direct.is_none() || t.finished)
 }
 
 /// Super seeding is for torrents that are complete: Air's, and downloads once finished.
@@ -172,7 +223,7 @@ pub fn can_mark_complete(t: &Torrent) -> bool {
 
 /// Force start jumps the queue, and Air never waits in one.
 pub fn can_force(t: &Torrent) -> bool {
-    t.kind == Kind::Intake
+    t.kind == Kind::Intake && !super::sort::rests(t)
 }
 
 /// It has a place in the queue of downloads.
@@ -382,6 +433,10 @@ pub enum Pick {
     /// From a list in the row menu's place back to the menu.
     Back,
     Sort(SortKey),
+    /// The order turned round.
+    Turn,
+    /// The column beside the table.
+    Side,
     Cat(Cat),
     Filter(Filter),
     /// The table's columns (`columns_menu`).
@@ -513,6 +568,9 @@ pub fn with_details_shown(mut menu: Vec<Entry>) -> Vec<Entry> {
 /// the window's (`actions::bind_keys`); a command picked on one of several picked rows applies
 /// to all of them.
 pub fn row_menu(t: &Torrent, kind: Kind) -> Vec<Entry> {
+    if t.direct.is_some() {
+        return file_menu(t);
+    }
     let start = starts(t);
     let mut items = vec![if t.found_part.is_some() {
         // A download pointed at a folder that holds a part of its files goes on only when it is
@@ -612,7 +670,7 @@ pub fn row_menu(t: &Torrent, kind: Kind) -> Vec<Entry> {
             if kind == Kind::Air {
                 L("Remove from Air…", "Убрать из Эфира…")
             } else {
-                L("Remove or delete…", "Убрать или удалить…")
+                L("Remove…", "Убрать…")
             },
             glyph::DELETE,
             RowAct::Remove,
@@ -654,16 +712,34 @@ pub fn filter_menu(scope: Option<Kind>, chips: &[(Filter, usize)], current: Filt
         .collect()
 }
 
-/// The choices of the sort select; the order of a table's column that has no line here comes last
-/// while it is on.
-pub fn sort_menu(kind: Kind, current: SortKey) -> Vec<Entry> {
-    let mut keys = sorts(kind);
-    if !keys.contains(&current) {
-        keys.push(current);
+/// The menu of the order: the orders (that of a table's column with no line here comes last while it
+/// is on), the other way round, and beside the table the summary. The view has its own switch.
+pub fn order_menu(scope: Option<Kind>, now: Order, view: ViewMode, side: bool) -> Vec<Entry> {
+    let mut keys = sorts_in(scope);
+    if !keys.contains(&now.by) {
+        keys.push(now.by);
     }
-    keys.into_iter()
-        .map(|k| choice(sort_label(k).to_owned(), k == current, Pick::Sort(k)))
-        .collect()
+    let mut v = vec![Entry::Head(L("Order", "Порядок"))];
+    v.extend(
+        keys.into_iter()
+            .map(|k| choice(capital(sort_label_in(scope, k)), k == now.by, Pick::Sort(k))),
+    );
+    v.push(Entry::Sep);
+    v.push(choice(
+        L("The other way round", "В обратном порядке").to_owned(),
+        now.turned,
+        Pick::Turn,
+    ));
+    if view == ViewMode::Table {
+        v.push(Entry::Sep);
+        v.push(choice(L("Summary and queue beside it", "Сводка и очередь рядом").to_owned(), side, Pick::Side));
+    }
+    v
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |a| a.to_uppercase().chain(c).collect())
 }
 
 /// The menu of the table's heading, all of it in sight: the columns in the groups Classic's menu
@@ -746,7 +822,7 @@ pub fn cat_menu(
         Pick::Cat(Cat::None),
     ));
     if !trackers.is_empty() {
-        v.push(Entry::Sep);
+        v.push(Entry::Head(L("Trackers", "Трекеры")));
         for (f, n) in trackers {
             let cat = Cat::Tracker(f.clone());
             v.push(Entry::Item(Item {
@@ -891,7 +967,7 @@ mod tests {
             !whole(&t).contains(&"Start super seeding".to_owned()),
             "super seeding waits for the download to finish"
         );
-        assert_eq!(got.last().unwrap(), "Remove or delete…");
+        assert_eq!(got.last().unwrap(), "Remove…");
         let queue = submenu(&t, RowAct::QueueMenu).unwrap();
         assert_eq!(
             labels(&queue),
@@ -1149,9 +1225,25 @@ mod tests {
     fn selects_mark_the_current_choice() {
         let _g = TEST_LOCK.lock();
         set_lang(Lang::En);
-        let s = sort_menu(Kind::Air, SortKey::Name);
-        assert_eq!(s.len(), 6);
-        assert!(matches!(&s[1], Entry::Item(i) if i.on));
+        let now = Order { by: SortKey::Name, turned: true };
+        let s = order_menu(Some(Kind::Air), now, ViewMode::Rows, true);
+        assert_eq!(
+            labels(&s),
+            [
+                "—", "By state", "By name", "By speed", "By size", "By amount shared", "By date added",
+                "—", "The other way round"
+            ]
+        );
+        let on = |v: &[Entry]| {
+            let on = v.iter().filter_map(|e| e.item()).filter(|i| i.on);
+            on.map(|i| i.label.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(on(&s), ["By name", "The other way round"]);
+        // The queue is seen in the order by state; the table's own column has a line while it is on.
+        let peers = Order { by: SortKey::Col(Column::Peers), turned: false };
+        let s = order_menu(None, peers, ViewMode::Table, true);
+        assert_eq!(labels(&s)[1], "By state and queue");
+        assert_eq!(on(&s), ["By peers", "Summary and queue beside it"]);
         let c = cat_menu(&["Linux".to_owned()], &Cat::None, &[]);
         assert_eq!(labels(&c), ["All categories", "Linux", "No category"]);
         assert!(matches!(&c[2], Entry::Item(i) if i.on));

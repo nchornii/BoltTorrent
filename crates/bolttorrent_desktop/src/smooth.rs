@@ -1,4 +1,4 @@
-//! Smooth scrolling for the mouse wheel. GPUI moves a scrolled box by the whole notch at once
+//! Smooth scrolling for the mouse wheel, and what every window hears of its pointer. GPUI moves a scrolled box by the whole notch at once
 //! (three lines, about 68 px at 14 px text); here every notch becomes a short run of small
 //! precise steps that glide to the same place, quick at first and slowing at the end, like the
 //! wheel in Edge or Explorer.
@@ -14,13 +14,13 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use gpui_kit::{
-    App, DispatchPhase, IntoElement, Modifiers, Pixels, PlatformInput, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, Styled as _, TouchPhase, Window, canvas, point, px,
+    App, DispatchPhase, IntoElement, Modifiers, MouseDownEvent, MouseMoveEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, Styled as _, TouchPhase, Window,
+    canvas, point, px,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -97,6 +97,19 @@ pub fn layer() -> impl IntoElement {
                 Rc::new(RefCell::new(Glide::default()))
             });
             let glide = glide.read(cx).clone();
+            // Wherever the pointer presses and moves, over boxes that take the mouse for
+            // themselves too (an element hears nothing from under those).
+            window.on_mouse_event(|e: &MouseDownEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture {
+                    crate::views::tip::pressed(e.position);
+                    crate::theme::end_walk(window);
+                }
+            });
+            window.on_mouse_event(|e: &MouseMoveEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture {
+                    crate::views::tip::moved(e.position);
+                }
+            });
             window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || !enabled() || !takes(e) {
                     return;

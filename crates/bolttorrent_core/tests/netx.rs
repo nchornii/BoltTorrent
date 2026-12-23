@@ -2,7 +2,6 @@
 //! serving two rqbit sessions, anonymous mode on the wire, trackers added to new downloads.
 //! Everything runs on 127.0.0.1. Air's adapter is "down" in these tests, so the loopback
 //! address is Intake's alone.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -37,14 +36,6 @@ async fn engine_with(dir: &std::path::Path, edit: impl FnOnce(&mut Store)) -> En
     })
     .await;
     engine
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn torrent_with_tracker(
@@ -272,6 +263,11 @@ async fn anonymous_mode_sends_no_client_name_or_prefix() {
             !head.to_ascii_lowercase().contains("user-agent"),
             "no User-Agent: {head}"
         );
+        // Its answer has no numbers, so it is asked for them alone (issue #56): without a peer id.
+        if head.starts_with("GET /scrape?") {
+            assert!(!head.contains("peer_id"), "{head}");
+            continue;
+        }
         assert!(
             head.contains(&format!("peer_id={}", String::from_utf8_lossy(peer_id))),
             "{head}"

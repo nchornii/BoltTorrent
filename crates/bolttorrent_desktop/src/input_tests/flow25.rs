@@ -8,7 +8,7 @@ use crate::{
     api::{Kind, Source, SpeedMode},
     i18n::L,
     layout::PaneDock,
-    model::{AppModel, DetailsTab, Gate, PaneTab, SettingsSection},
+    model::{AppModel, DetailsTab, Gate, PaneTab, SettingsSection, ToastTone},
     prefs::Look,
 };
 
@@ -113,7 +113,7 @@ fn the_palette_finds_the_rows_of_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_rocket_opens_the_speed_menu(cx: &mut TestAppContext) {
+fn the_gauge_opens_the_speed_menu(cx: &mut TestAppContext) {
     let limits = |w: &mut Win| {
         w.read(|m| {
             let s = m.engine_now().unwrap();
@@ -122,7 +122,6 @@ fn the_rocket_opens_the_speed_menu(cx: &mut TestAppContext) {
     };
     let mut w = open(cx, Look::Tablo);
     assert_eq!(limits(&mut w), (SpeedMode::Full, None, None));
-    assert!(!w.drawn("sb-limits"));
     w.click_at("tb-speed");
     assert!(w.drawn("speed-menu"), "a press opens it");
     assert_eq!(limits(&mut w).0, SpeedMode::Full, "and changes nothing");
@@ -139,11 +138,6 @@ fn the_rocket_opens_the_speed_menu(cx: &mut TestAppContext) {
     w.wait(|m| m.snap.as_ref().unwrap().settings.speed_mode == SpeedMode::Quiet);
     w.frames(2);
     assert!(!w.drawn("speed-menu"));
-    // The status bar says the limits, and they open the same menu.
-    w.click_at("sb-limits");
-    assert!(w.drawn("speed-menu"));
-    w.keys("escape");
-    w.frames(2);
     // A limit picked while Quiet mode holds the upload is meant to work now.
     w.update_model(|m, cx| m.set_speed_limit(true, Some(2048), cx));
     assert_eq!(limits(&mut w), (SpeedMode::Full, Some(2048), None));
@@ -182,16 +176,18 @@ fn a_magnet_is_downloaded_before_its_files_are_found(cx: &mut TestAppContext) {
     assert!(w.drawn("g-more") && w.drawn("g-folder"), "where it goes is asked already");
     assert!(!w.drawn("g-all"), "the files are not known yet");
     w.click_at("g-start");
-    assert!(w.read(|m| m.gate.is_none()), "the dialog does not keep one waiting");
-    assert!(w.read(|m| m.toasts.iter().any(|t| t.text.contains("Wiki dump"))));
-    assert_eq!(w.read(count), had);
+    // The dialog does not keep one waiting for the files.
+    w.wait(|m| m.gate.is_none());
     w.wait(move |m| count(m) == had + 1);
     // A link whose files nobody has comes back.
     w.update_model(|m, cx| m.receive(link("nobody"), cx));
     w.click_at("g-start");
-    w.wait(|m| m.toasts.iter().any(|t| t.action.is_some()));
+    let failed = |m: &AppModel| m.toasts.iter().find(|t| t.tone == ToastTone::Error).cloned();
+    w.wait(|m| failed(m).is_some());
+    let notes = |m: &AppModel| m.toasts.iter().filter(|t| t.tone == ToastTone::Info).count();
+    assert_eq!(w.read(notes), 0, "the note about the search has gone");
     w.update_model(|m, cx| {
-        let back = m.toasts.iter().find_map(|t| t.action.clone()).unwrap();
+        let back = failed(m).and_then(|t| t.action).unwrap();
         (back.run)(m, cx)
     });
     let source = w.read(|m| m.gate.clone().and_then(|g| g.source));

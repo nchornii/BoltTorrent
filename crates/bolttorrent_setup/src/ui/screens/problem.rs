@@ -11,7 +11,7 @@ use crate::ui::{
     state::{Problem, Screen, State},
     words,
 };
-use bolttorrent_setup::{Action, i18n::L};
+use bolttorrent_setup::{Action, i18n::{L, Lf}};
 
 /// The page of the newest version.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/Piwqust/bolttorrent/releases/latest";
@@ -88,7 +88,7 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             writing,
         } => {
             let title = match drive {
-                Some(d) => format!("{} {d}", L("Not enough space on drive", "Не хватает места на диске")),
+                Some(d) => Lf!("Not enough space on drive {d}", "Не хватает места на диске {d}"),
                 None => L("Not enough disk space", "Не хватает места на диске").to_owned(),
             };
             let text = if *writing {
@@ -98,20 +98,19 @@ fn spec(s: &State, problem: &Problem) -> Spec {
                 )
                 .to_owned()
             } else {
-                format!(
-                    "{} {}, {} {}. {}",
-                    L("Needs", "Нужно"),
-                    words::size(*need),
-                    L("free", "свободно"),
-                    words::size(*free),
-                    if fresh {
+                Lf!(
+                    "Needs {need}, free {free}. {advice}",
+                    "Нужно {need}, свободно {free}. {advice}",
+                    need = words::size(*need),
+                    free = words::size(*free),
+                    advice = if fresh {
                         L(
                             "Free up space or pick a folder on another drive",
                             "Освободите место или выберите папку на другом диске",
                         )
                     } else {
                         L("Free up space and press Retry", "Освободите место и нажмите «Повторить»")
-                    }
+                    },
                 )
             };
             let mut buttons = vec![("retry", L("Retry", "Повторить"), Kind::Primary, retry())];
@@ -158,11 +157,10 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             icon: "triangle-alert",
             tone: Tone::Warn,
             title: L("This folder has other files", "В\u{a0}этой папке чужие файлы").into(),
-            text: format!(
-                "{} {}. {}",
-                L("BoltTorrent would replace some of the files in", "BoltTorrent заменил\u{a0}бы часть файлов в"),
-                words::short_path(path, 3),
-                L("Pick another folder", "Выберите другую папку"),
+            text: Lf!(
+                "BoltTorrent would replace some of the files in {folder}. Pick another folder",
+                "BoltTorrent заменил\u{a0}бы часть файлов в {folder}. Выберите другую папку",
+                folder = words::short_path(path, 3),
             ),
             foot: Some(nothing_done(s)),
             buttons: pick_another(),
@@ -172,12 +170,9 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             icon: "lock",
             tone: Tone::Warn,
             title: L("A file is in use", "Файл занят").into(),
-            text: format!(
-                "{file} {}",
-                L(
-                    "is held by another program. Close whatever may hold it (an antivirus, an archiver) and press Retry",
-                    "открыт в другой программе. Закройте то, что может его держать (антивирус, архиватор), и нажмите «Повторить»",
-                )
+            text: Lf!(
+                "{file} is held by another program. Close whatever may hold it (an antivirus, an archiver) and press Retry",
+                "{file} открыт в другой программе. Закройте то, что может его держать (антивирус, архиватор), и нажмите «Повторить»",
             ),
             foot: Some(nothing_done(s)),
             buttons: vec![
@@ -190,14 +185,10 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             icon: "lock",
             tone: Tone::Warn,
             title: L("No access to this folder", "Нет доступа к папке").into(),
-            text: format!(
-                "{} {} {}",
-                L("Windows doesn't allow writing to", "Windows не даёт записывать в"),
-                words::short_path(path, 3),
-                L(
-                    "without administrator rights. Pick a folder in your profile",
-                    "без прав администратора. Выберите папку в своём профиле",
-                )
+            text: Lf!(
+                "Windows doesn't allow writing to {folder} without administrator rights. Pick a folder in your profile",
+                "Windows не даёт записывать в {folder} без прав администратора. Выберите папку в своём профиле",
+                folder = words::short_path(path, 3),
             ),
             foot: Some(nothing_done(s)),
             buttons: pick_another(),
@@ -207,14 +198,10 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             icon: "lock",
             tone: Tone::Warn,
             title: L("No access to a file", "Нет доступа к файлу").into(),
-            text: format!(
-                "{} {}. {}",
-                L("Windows didn't allow writing", "Windows не дала записать"),
-                words::short_path(path, 2),
-                L(
-                    "Close the programs that may hold it and press Retry",
-                    "Закройте программы, которые могут его держать, и нажмите «Повторить»",
-                )
+            text: Lf!(
+                "Windows didn't allow writing {folder}. Close the programs that may hold it and press Retry",
+                "Windows не дала записать {folder}. Закройте программы, которые могут его держать, и нажмите «Повторить»",
+                folder = words::short_path(path, 2),
             ),
             foot: Some(nothing_done(s)),
             buttons: vec![
@@ -227,16 +214,11 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             icon: "arrow-circle-up",
             tone: Tone::Mute,
             title: L("A newer version is installed", "Уже стоит более новая версия").into(),
-            text: format!(
-                "{} {}{} {}. {}",
-                L("You have BoltTorrent", "У вас BoltTorrent"),
-                words::version(installed),
-                L("; this file has", ", в этом файле"),
-                words::version(ours),
-                L(
-                    "Installing it would replace the newer version with an older one",
-                    "Установка заменила бы новую версию старой",
-                )
+            text: Lf!(
+                "You have BoltTorrent {installed}; this file has {ours}. Installing it would replace the newer version with an older one",
+                "У вас BoltTorrent {installed}, в этом файле {ours}. Установка заменила бы новую версию старой",
+                installed = words::version(installed),
+                ours = words::version(ours),
             ),
             foot: None,
             buttons: vec![
@@ -295,12 +277,9 @@ fn spec(s: &State, problem: &Problem) -> Spec {
             text: if s.action == Action::Uninstall {
                 text.clone()
             } else {
-                format!(
-                    "{text}. {}",
-                    L(
-                        "Everything changed so far was put back",
-                        "Всё, что успели изменить, вернули как было",
-                    )
+                Lf!(
+                    "{text}. Everything changed so far was put back",
+                    "{text}. Всё, что успели изменить, вернули как было",
                 )
             },
             foot: None,
@@ -352,7 +331,7 @@ pub fn page(s: &State, ui: &mut Ui) -> Page {
     };
     let sp = spec(s, &problem);
     // a new error is said at once (a live region) with its title and text
-    let said = SharedString::from(format!("{}. {}", sp.title, sp.text));
+    let said = SharedString::from(format!("{}{stop}{}", sp.title, sp.text, stop = bolttorrent_lang::numbers::stop()));
     let body = div()
         .id("problem")
         .role(Role::Alert)

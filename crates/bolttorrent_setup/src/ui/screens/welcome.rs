@@ -7,7 +7,7 @@ use crate::ui::{
     state::{Opt, Screen, State},
     words,
 };
-use bolttorrent_setup::i18n::L;
+use bolttorrent_setup::i18n::{L, Lf};
 
 pub fn welcome(s: &State, ui: &mut Ui) -> Page {
     let p = ui.p;
@@ -56,7 +56,7 @@ pub fn welcome(s: &State, ui: &mut Ui) -> Page {
     page.buttons = vec![install, options];
     page.fine = s.ours.as_deref().map(|v| {
         kit::fine(
-            &format!("{} {}", L("Version", "Версия"), words::version(v)),
+            &Lf!("Version {version}", "Версия {version}", version = words::version(v)),
             None,
             p.text_3,
             &p,
@@ -68,10 +68,7 @@ pub fn welcome(s: &State, ui: &mut Ui) -> Page {
 /// The text under «Open .torrent files and magnet links».
 pub fn assoc_hint(s: &State) -> String {
     match &s.opener {
-        Some(name) => match bolttorrent_setup::i18n::lang() {
-            bolttorrent_setup::i18n::Lang::Ru => format!("Сейчас их открывает {name}"),
-            bolttorrent_setup::i18n::Lang::En => format!("{name} opens them now"),
-        },
+        Some(name) => Lf!("{name} opens them now", "Сейчас их открывает {name}"),
         None => L(
             "Double-clicking a .torrent opens BoltTorrent",
             "Двойной щелчок по .torrent откроет BoltTorrent",
@@ -83,14 +80,13 @@ pub fn assoc_hint(s: &State) -> String {
 pub fn options(s: &State, ui: &mut Ui) -> Page {
     let p = ui.p;
     let room = match s.free {
-        Some(free) => format!(
-            "{} {}, {} {}",
-            L("Needs", "Нужно"),
-            words::size(s.size),
-            L("free", "свободно"),
-            words::size(free)
+        Some(free) => Lf!(
+            "Needs {size}, free {free}",
+            "Нужно {size}, свободно {free}",
+            size = words::size(s.size),
+            free = words::size(free),
         ),
-        None => format!("{} {}", L("Needs", "Нужно"), words::size(s.size)),
+        None => Lf!("Needs {size}", "Нужно {size}", size = words::size(s.size)),
     };
     let full = s.dir.display().to_string();
     let folder = kit::folder_row(

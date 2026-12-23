@@ -1,0 +1,27 @@
+---
+// One drawn window on a page of its own: to look at it large, and for the sheets that fetch it when it is wanted.
+import Window from '../../app/Window.astro';
+import { views } from '../../app/index';
+import '../../styles/tokens.css';
+export const getStaticPaths = () => Object.keys(views).map((view) => ({ params: { view } }));
+const { view } = Astro.params as { view: string };
+const live = view === 'tablo' || view === 'classic';
+---
+<!doctype html>
+<html lang={Astro.currentLocale === 'ru' ? 'ru' : 'en'}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>{views[view].t} | BoltTorrent</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script is:inline>try { if (localStorage.getItem('side') === 'night') document.documentElement.dataset.theme = 'night'; } catch (e) {}</script>
+    <style is:global>
+      *, *::before, *::after { box-sizing: border-box; } * { margin: 0; } button { background: none; border: 0; padding: 0; }
+      html { background: var(--paper); } body { min-height: 100vh; display: grid; align-items: center; }
+      main { width: min(100vw, 100vh * 1682 / 1054); margin-inline: auto; } main > .win { border-radius: 0; }
+      h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    </style>
+  </head>
+  <body><main><h1>{views[view].t}</h1><Window view={view} live={live} /></main>{live && <script>import { wake } from '../../app/live'; wake();</script>}</body>
+</html>

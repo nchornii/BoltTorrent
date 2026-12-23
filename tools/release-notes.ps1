@@ -6,11 +6,13 @@
 #
 # -Ref: where the pictures and links point, the tag unless said otherwise. A version whose pictures were made after its
 # tag takes the commit that has them.
+# -WithoutArm: this release has no files for Linux on ARM (the switch of the Release workflow), and the page says so.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$Out,
     [string]$Repo = "https://github.com/Piwqust/BoltTorrent",
-    [string]$Ref
+    [string]$Ref,
+    [switch]$WithoutArm
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -23,12 +25,12 @@ $story = [IO.File]::ReadAllText($file, $utf8).Replace("`r`n", "`n")
 $story = [regex]::Replace($story, '(?s)<!-- only here -->.*?<!-- /only here -->\n*', '')   # for a reader of the file itself
 $story = [regex]::Replace($story, '\A# [^\n]*\n+', '')                                    # the page has a title
 
-foreach ($m in [regex]::Matches($story, '(?:\]\(|src=")\.\./(media/[^)"]+)')) {
+foreach ($m in [regex]::Matches($story, '(?:\]\(|src="|srcset=")\.\./(media/[^)"]+)')) {
     $picture = $m.Groups[1].Value
     if (-not (Test-Path (Join-Path $root "docs\$picture"))) { throw "$Version.md shows docs/$picture, which is not there" }
 }
 if ($story -notmatch '\.\./media/releases/') { throw "$Version.md has no picture of its own (docs\media\releases\$Version)" }
-$story = $story.Replace("](../media/", "]($Repo/raw/$Ref/docs/media/").Replace('src="../media/', "src=`"$Repo/raw/$Ref/docs/media/")
+$story = $story.Replace("](../media/", "]($Repo/raw/$Ref/docs/media/").Replace('src="../media/', "src=`"$Repo/raw/$Ref/docs/media/").Replace('srcset="../media/', "srcset=`"$Repo/raw/$Ref/docs/media/")
 $story = $story.Replace("](../../", "]($Repo/blob/$Ref/")
 $story = [regex]::Replace($story, '\]\((?=[\w.]+\.md\))', "]($Repo/blob/$Ref/docs/releases/")
 
@@ -60,6 +62,9 @@ $install = @'
 | **bolttorrent-macos-arm64.dmg** | Mac with Apple silicon (M-series chip) |
 | **bolttorrent-macos-x86_64.dmg** | Mac with an Intel processor |
 | **bolttorrent-macos-universal.dmg** | Either Mac: both in one app, twice the size |
+| **bolttorrent-linux-x86_64.AppImage**, **…-arm64.AppImage** | Linux, one file for every distribution. Updates itself |
+| **bolttorrent-linux-….deb**, **….rpm**, **….tar.gz** | Linux as a package or an archive with `install.sh`. It tells you about new versions, you install them |
+| **bolttorrent-server-linux-x86_64.tar.gz**, **…-arm64.tar.gz** | The server without a window, for a home server. With Docker: `ghcr.io/piwqust/bolttorrent` ([how](https://github.com/Piwqust/BoltTorrent/blob/main/docs/SERVER.md)) |
 
 Already have BoltTorrent 2.1 or later? It finds this version by itself: **Settings → General → Updates**.
 
@@ -67,9 +72,12 @@ Windows 10 or 11, 64-bit. Your list and settings live in `%APPDATA%\bolttorrent`
 The files have no Windows code signature yet, so SmartScreen may ask before the first start: **More info → Run anyway**.
 
 macOS 13 or later. Check **Apple menu → About This Mac** to pick the right file. Open the disk image and drag
-BoltTorrent into **Applications**. The app tells you about new versions and you replace it yourself.
+BoltTorrent into **Applications**. From 2.7 on it updates itself there; an older version has to be replaced by hand once.
 The list and the settings live in `~/Library/Application Support/BoltTorrent`.
 The app is not notarized by Apple, so macOS stops its first start: open **System Settings → Privacy & Security** and press **Open Anyway**.
+
+Linux with glibc 2.28 or later (Ubuntu 20.04, Debian 12, RHEL 8 and newer). Allow the AppImage to run (`chmod +x`) and open it.
+The list and the settings live in `~/.local/share/bolttorrent`.
 
 <details>
 <summary>Check what you downloaded</summary>
@@ -80,16 +88,24 @@ Checksums are in `SHA256SUMS.txt`. To see that a file was built by this reposito
 gh attestation verify bolttorrent-setup.exe --repo {OWNER}
 ```
 
-`bolttorrent-update.json` is for the app: the version, the installer's checksum and the changes, signed with BoltTorrent's key.
+`bolttorrent-update.json` and the two `bolttorrent-update-macos-….tar.xz` are for the app itself: the checksums and the
+changes, signed with BoltTorrent's key, and what a Mac downloads to update. You do not need them.
 
 </details>
 '@
 $install = $install.Replace("`r`n", "`n").Replace("{VERSION}", $Version).Replace("{OWNER}", ($Repo -replace '^https://[^/]+/', ''))
+if ($WithoutArm) {
+    # In the table and in words: whoever has such a computer looks for a file that is not there.
+    $install = [regex]::Replace($install, '(\*\*bolttorrent-(?:server-)?linux-x86_64\.[\w.]+\*\*), \*\*…-arm64\.[\w.]+\*\*', '$1')
+    $said = "**This version has no files for Linux on 64-bit ARM.** A BoltTorrent there stays at the version it has and will find the next one.`n`n"
+    $install = $install.Replace("Linux with glibc", "$($said)Linux with glibc")
+    if ($install -match '…-arm64' -or -not $install.Contains($said)) { throw "the page still promises files for Linux on ARM" }
+}
 
 $page = @(
     (Join-Wrapped $story).Trim()
     "<details>`n<summary>All changes</summary>`n`n$(Join-Wrapped $short)`n`n[All versions]($Repo/blob/$Ref/CHANGELOG.md)`n`n</details>"
-    $install.Trim()
+    (Join-Wrapped $install).Trim()
 ) -join "`n`n"
 [IO.File]::WriteAllText([IO.Path]::GetFullPath([IO.Path]::Combine($PWD.Path, $Out)), "$page`n", $utf8)
 Write-Host "$Out`: $($page.Length) characters, $([regex]::Matches($page, '!\[|<img ').Count) pictures"

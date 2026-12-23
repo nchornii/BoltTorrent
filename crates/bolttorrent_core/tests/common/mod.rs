@@ -2,6 +2,8 @@
 //! server, local peers and the loopback pseudo-adapter standing in for the VPN adapter.
 #![allow(dead_code)]
 
+pub mod pack;
+
 use std::{
     collections::HashMap,
     net::{SocketAddr, SocketAddrV4},
@@ -328,6 +330,32 @@ pub fn test_config(dir: &Path) -> Config {
     store.settings.intake_upnp = false;
     store.save().unwrap();
     cfg
+}
+
+/// A port nothing listens on, for a server to take a moment later. Not one the system picks:
+/// those come from the range it gives outgoing connections (49152 and up on Windows and macOS),
+/// and a connection of another test, or of another test program, could get it in between
+/// ("Port 62951 is not available"). Each test program takes 200 ports of 20000-39999 for
+/// itself, held by a listener on the first of them while it runs, and gives each test its own.
+pub fn free_port() -> u16 {
+    use std::{net::TcpListener, sync::OnceLock};
+    static BLOCK: OnceLock<(TcpListener, std::sync::Mutex<u16>)> = OnceLock::new();
+    let (held, next) = BLOCK.get_or_init(|| {
+        let first = std::process::id() as usize;
+        (0..100)
+            .map(|i| 20_000 + ((first + i) % 100) as u16 * 200)
+            .find_map(|base| Some((TcpListener::bind(("0.0.0.0", base)).ok()?, base.into())))
+            .expect("every block of ports is taken")
+    });
+    let end = held.local_addr().unwrap().port() + 200;
+    let mut next = next.lock().unwrap();
+    loop {
+        *next += 1;
+        assert!(*next < end, "this test program has used its 200 ports");
+        if TcpListener::bind(("0.0.0.0", *next)).is_ok() {
+            return *next;
+        }
+    }
 }
 
 pub async fn wait_until<F: FnMut() -> bool>(what: &str, secs: u64, mut cond: F) {
@@ -771,6 +799,55 @@ pub fn socket_table() -> Vec<String> {
             table.push(format!("TCP {st} {} -> {}", addr(local), addr(remote)));
         } else {
             table.push(format!("UDP {}", addr(local)));
+        }
+    }
+    table
+}
+
+/// "TCP <state> <local> -> <remote>" and "UDP <local>" lines for every socket of this process.
+#[cfg(target_os = "linux")]
+pub fn socket_table() -> Vec<String> {
+    // The kernel lists the sockets of everybody; ours are those our descriptors lead to.
+    let mine: std::collections::HashSet<String> = std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd")
+        .filter_map(|fd| {
+            let to = std::fs::read_link(fd.ok()?.path()).ok()?;
+            Some(to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    // "0100007F:1F90": each 32 bits of the address as this computer keeps them, then the port.
+    let addr = |s: &str| {
+        let (ip, port) = s.split_once(':').expect("an address");
+        let words: Vec<[u8; 4]> = (0..ip.len() / 8)
+            .map(|i| u32::from_str_radix(&ip[i * 8..][..8], 16).unwrap().to_ne_bytes())
+            .collect();
+        let port = u16::from_str_radix(port, 16).unwrap();
+        match <[u8; 16]>::try_from(words.concat()) {
+            Ok(v6) => format!("{}:{port}", std::net::Ipv6Addr::from(v6)),
+            Err(_) => format!("{}:{port}", std::net::Ipv4Addr::from(words[0])),
+        }
+    };
+    let state = |s: &str| match s {
+        "01" => "Established".to_owned(),
+        "02" => "SynSent".to_owned(),
+        "08" => "CloseWait".to_owned(),
+        "0A" => "Listen".to_owned(),
+        other => other.to_owned(),
+    };
+    let mut table = Vec::new();
+    for (kind, tcp) in [("tcp", true), ("tcp6", true), ("udp", false), ("udp6", false)] {
+        // Without IPv6 in the kernel there is no list of it.
+        let Ok(text) = std::fs::read_to_string(format!("/proc/self/net/{kind}")) else { continue };
+        for line in text.lines().skip(1) {
+            let c: Vec<&str> = line.split_whitespace().collect();
+            if !mine.contains(c[9]) {
+                continue;
+            }
+            table.push(if tcp {
+                format!("TCP {} {} -> {}", state(c[3]), addr(c[1]), addr(c[2]))
+            } else {
+                format!("UDP {}", addr(c[1]))
+            });
         }
     }
     table

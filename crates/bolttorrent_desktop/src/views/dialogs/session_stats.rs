@@ -8,18 +8,19 @@ use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     AsyncApp, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    Styled as _, WeakEntity, Window, div, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{DhtPart, SessionStats},
-    format::{bytes, percent},
-    i18n::{L, Lang, lang},
+    format::{bytes, decimal, percent},
+    i18n::{L, Lf},
     model::AppModel,
     theme::{self, Palette},
     views::{
         classic::grouped,
-        dialogs::{Btn, DialogFocus, Frame, Shown, Size, btn, dialog},
+        dialogs::{DialogFocus, Frame, Shown, dialog},
     },
 };
 use bolttorrent_core::ReadCacheStats;
@@ -35,11 +36,7 @@ pub struct SessionStatsView {
 
 /// A number with its decimals in the reader's way.
 fn dec(v: f64, digits: usize) -> String {
-    let s = format!("{v:.digits$}");
-    match lang() {
-        Lang::Ru => s.replace('.', ","),
-        Lang::En => s,
-    }
+    decimal(format!("{v:.digits$}"))
 }
 
 /// Milliseconds: one decimal under ten.
@@ -49,10 +46,7 @@ fn ms(v: f64) -> String {
     } else {
         dec(v.round(), 0)
     };
-    match lang() {
-        Lang::Ru => format!("{n}\u{a0}мс"),
-        Lang::En => format!("{n}\u{a0}ms"),
-    }
+    Lf!("{n}\u{a0}ms", "{n}\u{a0}мс")
 }
 
 /// The dialog's lines: a group's title, then its label and value pairs.
@@ -81,7 +75,7 @@ pub fn lines(s: &SessionStats) -> Vec<(&'static str, Vec<(&'static str, String)>
                     bytes(s.all_time_up),
                 ),
                 (
-                    L("All-time download", "Принято за всё время"),
+                    L("All-time download", "Скачано за всё время"),
                     bytes(s.all_time_down),
                 ),
                 (L("All-time share ratio", "Рейтинг за всё время"), ratio),
@@ -160,14 +154,12 @@ fn read_cache(c: &ReadCacheStats) -> Option<(&'static str, Vec<(&'static str, St
             (L("Read in vain", "Прочитано зря"), bytes(c.wasted_bytes)),
             (
                 L("Memory in use", "Занято памяти"),
-                match lang() {
-                    Lang::Ru => {
-                        format!("{} из {}", bytes(c.resident_bytes), bytes(c.capacity_bytes))
-                    }
-                    Lang::En => {
-                        format!("{} of {}", bytes(c.resident_bytes), bytes(c.capacity_bytes))
-                    }
-                },
+                Lf!(
+                    "{size} of {size2}",
+                    "{size} из {size2}",
+                    size = bytes(c.resident_bytes),
+                    size2 = bytes(c.capacity_bytes),
+                ),
             ),
         ],
     ))
@@ -181,9 +173,9 @@ fn dht_lines(d: &DhtPart) -> Vec<(&'static str, String)> {
     };
     let rounds = match d.manual_rounds {
         0 => grouped(d.rounds),
-        n => format!("{} ({} {})", grouped(d.rounds), grouped(n), L("by hand", "вручную")),
+        n => Lf!("{all} ({n} by hand)", "{all} ({n} вручную)", all = grouped(d.rounds), n = grouped(n)),
     };
-    let traffic = |b: u64, n: u64| format!("{} · {} {}", bytes(b), grouped(n), L("packets", "пакетов"));
+    let traffic = |b: u64, n: u64| Lf!("{size} · {n} packets", "{size} · {n} пакетов", size = bytes(b), n = grouped(n));
     let state = if d.nodes_v4 + d.nodes_v6 > 0 {
         L("working", "работает")
     } else {
@@ -194,7 +186,7 @@ fn dht_lines(d: &DhtPart) -> Vec<(&'static str, String)> {
         (L("Nodes", "Узлов"), v6(d.nodes_v4, d.nodes_v6)),
         (L("Buckets", "Корзин"), v6(d.buckets_v4, d.buckets_v6)),
         (
-            L("Torrents using DHT", "Торрентов с DHT"),
+            L("Torrents using DHT", "Раздач с DHT"),
             d.searched.to_string(),
         ),
         (
@@ -262,7 +254,7 @@ impl SessionStatsView {
 }
 
 fn group(title: &str, rows: Vec<(&'static str, String)>, first: bool, p: &Palette) -> Div {
-    let mut g = div().flex().flex_col().child(
+    let mut g = div().col().child(
         div()
             .mt(px(if first { 0. } else { 16. }))
             .mb(px(6.))
@@ -306,7 +298,7 @@ impl Render for SessionStatsView {
         let Some(at) = self.shown.tick_open(open, window, cx) else {
             return div().into_any_element();
         };
-        let mut body = div().flex().flex_col();
+        let mut body = div().col();
         match &self.stats {
             Some(s) => {
                 for (i, (title, rows)) in lines(s).into_iter().enumerate() {
@@ -315,8 +307,7 @@ impl Render for SessionStatsView {
                 body = body.child(
                     div()
                         .mt(px(12.))
-                        .text_size(theme::fs(12.))
-                        .line_height(theme::fs(17.))
+                        .text(12., 17.)
                         .text_color(p.text_3)
                         .child(L(
                             "All-time counts the days BoltTorrent has kept; waste is data downloaded and thrown away (failed checks, pieces another peer finished first). DHT buckets are the groups its known nodes are sorted into.",
@@ -332,27 +323,14 @@ impl Render for SessionStatsView {
                 );
             }
         }
-        let footer = vec![
-            btn(
-                "ss-close",
-                Btn::Ghost,
-                Size::Md,
-                None,
-                L("Close", "Закрыть"),
-                false,
-                &p,
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
-            .into_any_element(),
-        ];
         dialog(
             Frame {
                 id: "session-stats",
-                width: 460.,
+                width: super::QUESTION_W,
                 title: L("Statistics", "Статистика сессии").into(),
                 sub: None,
                 body: body.into_any_element(),
-                footer: Some(footer),
+                footer: None,
                 at,
                 body_scrolls: false,
             },
@@ -367,6 +345,7 @@ impl Render for SessionStatsView {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
     use crate::api::DhtStats;
 
@@ -439,6 +418,8 @@ mod tests {
             io_queued_bytes: 0,
             io_started_jobs: 0,
             io_wait_us_total: 0,
+            io_written_jobs: 0,
+            io_write_us_total: 0,
             announces_in_flight: 3,
             read_cache: Default::default(),
             all_time_up: 300,

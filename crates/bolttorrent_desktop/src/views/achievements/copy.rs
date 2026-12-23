@@ -1,9 +1,9 @@
 //! What the achievements are called and how their progress reads, in both languages.
 
 use crate::{
-    api::{Award, AwardGroup, AwardState, Tier, Unit},
+    api::{Award, AwardGroup, AwardState, Metric, Tier, Unit},
     format,
-    i18n::{L, Lang, lang, plural},
+    i18n::{L, Lf, count, plural},
 };
 
 pub fn group_name(g: AwardGroup) -> &'static str {
@@ -429,10 +429,7 @@ fn amount(unit: Unit, v: u64) -> String {
             } else {
                 return grouped(x as u64);
             };
-            match lang() {
-                Lang::Ru => s.replace('.', ","),
-                Lang::En => s,
-            }
+            format::decimal(s)
         }
         Unit::Count | Unit::Days | Unit::Steps | Unit::Flag => grouped(v),
     }
@@ -440,22 +437,7 @@ fn amount(unit: Unit, v: u64) -> String {
 
 /// A whole number; five digits and more stand in threes: "10 000", "10,000".
 pub fn grouped(v: u64) -> String {
-    let digits = v.to_string();
-    if digits.len() < 5 {
-        return digits;
-    }
-    let comma = match lang() {
-        Lang::Ru => '\u{a0}',
-        Lang::En => ',',
-    };
-    let mut out = String::new();
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(comma);
-        }
-        out.push(d);
-    }
-    out
+    if v < 10_000 { v.to_string() } else { format::grouped(v) }
 }
 
 /// "5 h", "3 d 4 h": whole hours, days past two of them.
@@ -471,6 +453,20 @@ fn hours(secs: u64) -> String {
     }
 }
 
+/// Round amounts read without a decimal, the target and the value alike: "1 TB", "2×",
+/// "0 of 10 copies" (not "0.0"), while "4.2 of 10 copies" keeps its tenth.
+fn round(a: String) -> String {
+    let a = a
+        .replacen(".0\u{a0}", "\u{a0}", 1)
+        .replacen(",0\u{a0}", "\u{a0}", 1)
+        .replacen(".0×", "×", 1)
+        .replacen(",0×", "×", 1);
+    match a.strip_suffix(".0").or_else(|| a.strip_suffix(",0")) {
+        Some(whole) => whole.to_owned(),
+        None => a,
+    }
+}
+
 /// "412 GB of 1 TB", "23 of 30 days", "×1.4 of ×2"; None for what is simply done or not.
 pub fn progress(s: &AwardState) -> Option<String> {
     // Done-or-not, and a first of something ("0 of 1"), read better as words.
@@ -480,19 +476,6 @@ pub fn progress(s: &AwardState) -> Option<String> {
     }
     let value = s.value.min(s.target);
     let of = L("of", "из");
-    // Round amounts read without a decimal, the target and the value alike: "1 TB", "2×",
-    // "0 of 10 copies" (not "0.0"), while "4.2 of 10 copies" keeps its tenth.
-    let round = |a: String| {
-        let a = a
-            .replacen(".0\u{a0}", "\u{a0}", 1)
-            .replacen(",0\u{a0}", "\u{a0}", 1)
-            .replacen(".0×", "×", 1)
-            .replacen(",0×", "×", 1);
-        match a.strip_suffix(".0").or_else(|| a.strip_suffix(",0")) {
-            Some(whole) => whole.to_owned(),
-            None => a,
-        }
-    };
     let t = round(amount(s.unit, s.target));
     let v = round(amount(s.unit, value));
     Some(match s.unit {
@@ -501,29 +484,72 @@ pub fn progress(s: &AwardState) -> Option<String> {
             format!("{v} {of} {t} {days}")
         }
         Unit::Copies => {
-            let copies = match lang() {
-                Lang::En => "copies",
-                Lang::Ru => "копий",
-            };
+            let copies = L("copies", "копий");
             format!("{v} {of} {t} {copies}")
         }
         _ => format!("{v} {of} {t}"),
     })
 }
 
+/// What is still to be done for an award ahead, in the words of the thing itself: "1 day to go",
+/// «Ещё 78 копий». `value`: where it stands now (a streak that broke begins anew, whatever the
+/// record is).
+pub fn left(s: &AwardState, value: u64) -> String {
+    let n = s.target.saturating_sub(value).max(1);
+    let whole = |n: u64, en: [&str; 2], ru: [&str; 3]| match grouped(n) {
+        digits if digits.len() > 4 => format!("{digits} {}", plural(n, en, ru)),
+        _ => count(n, en, ru),
+    };
+    let days = |n: u64| whole(n, ["day", "days"], ["день", "дня", "дней"]);
+    // Hundredths of a copy; a ratio is copies too, of one torrent.
+    let copies = |n: u64| {
+        let tenths = n.div_ceil(10);
+        if tenths >= 100 || tenths.is_multiple_of(10) {
+            return whole(tenths.div_ceil(10), ["copy", "copies"], ["копия", "копии", "копий"]);
+        }
+        let n = format::decimal(format!("{}.{}", tenths / 10, tenths % 10));
+        Lf!("{n} copies", "{n} копии")
+    };
+    let what = match (s.award.rule().metric, s.unit) {
+        (Metric::Downloads, _) => whole(
+            n,
+            ["download", "downloads"],
+            ["загрузка", "загрузки", "загрузок"],
+        ),
+        (Metric::Nights, _) => whole(n, ["night", "nights"], ["ночь", "ночи", "ночей"]),
+        (Metric::Peers | Metric::Incoming, _) => {
+            whole(n, ["peer", "peers"], ["пир", "пира", "пиров"])
+        }
+        (Metric::Rescued, _) => whole(
+            n,
+            ["torrent", "torrents"],
+            ["раздача", "раздачи", "раздач"],
+        ),
+        (_, Unit::Days) => days(n),
+        (_, Unit::Copies | Unit::Ratio) => copies(n),
+        (_, Unit::Bytes) => round(format::bytes(n)),
+        (_, Unit::Speed) => format::speed(n),
+        (_, Unit::Seconds) => match n.div_ceil(3600) {
+            h if h < 48 => whole(h, ["hour", "hours"], ["час", "часа", "часов"]),
+            h => days(h.div_ceil(24)),
+        },
+        // Done or not, a setting to turn on: that is one step.
+        (_, Unit::Steps | Unit::Flag | Unit::Count) => {
+            whole(n, ["step", "steps"], ["шаг", "шага", "шагов"])
+        }
+    };
+    Lf!("{what} to go", "Ещё {what}")
+}
+
 /// The month and year an award was earned: "Mar 2026" / "мар 2026".
 pub fn earned_on(unix: u64) -> String {
-    use chrono::Datelike as _;
     let d = format::local(unix).date_naive();
-    format!("{} {} {}", d.day(), format::month_short(d), d.year())
+    format::day_month_year(d)
 }
 
 /// "Earned 12 of 40".
 pub fn counter(earned: usize, all: usize) -> String {
-    match lang() {
-        Lang::En => format!("Earned {earned} of {all}"),
-        Lang::Ru => format!("Получено {earned} из {all}"),
-    }
+    Lf!("Earned {earned} of {all}", "Получено {earned} из {all}")
 }
 
 /// The summary toast of several unlocks.
@@ -533,21 +559,21 @@ pub fn summary(n: usize, past: bool) -> String {
         ["award", "awards"],
         ["награда", "награды", "наград"],
     );
-    match (lang(), past) {
-        (Lang::En, true) => format!("From your history: {n} {what}"),
-        (Lang::Ru, true) => format!("За прошлое: {n} {what}"),
-        (Lang::En, false) => format!("{n} new {what}"),
-        (Lang::Ru, false) => {
-            let new = plural(n as u64, ["", ""], ["новая", "новые", "новых"]);
-            format!("{n} {new} {what}")
-        }
+    if past {
+        return Lf!("From your history: {n} {awards}", "За прошлое: {n} {awards}", awards = what);
     }
+    Lf!(
+        "{n} new {awards}",
+        "{n} {ru_new} {awards}",
+        awards = what,
+        ru_new = plural(n as u64, ["", ""], ["новая", "новые", "новых"]),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{TEST_LOCK, set_lang};
+    use crate::i18n::{Lang, TEST_LOCK, set_lang};
 
     fn state(award: Award, value: u64) -> AwardState {
         let r = award.rule();
@@ -623,5 +649,49 @@ mod tests {
         assert_eq!(summary(2, false), "2 новые награды");
         assert_eq!(summary(5, true), "За прошлое: 5 наград");
         assert_eq!(summary(21, true), "За прошлое: 21 награда");
+    }
+
+    /// What is left reads as a thing to do, never as nothing, and never as less than it is.
+    #[test]
+    fn what_is_left_reads_in_the_words_of_the_award() {
+        let _g = TEST_LOCK.lock();
+        let is = |award: Award, value: u64, ru: &str, en: &str| {
+            let s = state(award, value);
+            set_lang(Lang::Ru);
+            assert_eq!(left(&s, value), ru, "{award:?}");
+            set_lang(Lang::En);
+            assert_eq!(left(&s, value), en, "{award:?}");
+        };
+        is(Award::Veteran, 364, "Ещё 1 день", "1 day to go");
+        is(Award::Streak30, 24, "Ещё 6 дней", "6 days to go");
+        is(Award::Copies100, 2_200, "Ещё 78 копий", "78 copies to go");
+        is(Award::Copies10, 420, "Ещё 5,8 копии", "5.8 copies to go");
+        is(Award::Copies10, 904, "Ещё 1 копия", "1 copy to go");
+        is(Award::Copies10, 895, "Ещё 1,1 копии", "1.1 copies to go");
+        is(Award::Copies10000, 0, "Ещё 10\u{a0}000 копий", "10,000 copies to go");
+        is(Award::FirstCopy, 30, "Ещё 0,7 копии", "0.7 copies to go");
+        is(Award::Up1T, 412 << 30, "Ещё 612\u{a0}ГБ", "612\u{a0}GB to go");
+        is(Award::Up1T, 0, "Ещё 1\u{a0}ТБ", "1\u{a0}TB to go");
+        is(Award::Downloads10, 9, "Ещё 1 загрузка", "1 download to go");
+        is(Award::NightOwl, 3, "Ещё 27 ночей", "27 nights to go");
+        is(Award::Crowd100, 57, "Ещё 43 пира", "43 peers to go");
+        is(Award::Rescuer10, 3, "Ещё 7 раздач", "7 torrents to go");
+        is(Award::AirDay, 10 * 3600 + 1, "Ещё 14 часов", "14 hours to go");
+        is(Award::AirWeek, 31 * 3600, "Ещё 6 дней", "6 days to go");
+        is(Award::Feeds, 1, "Ещё 1 шаг", "1 step to go");
+        is(Award::Timetable, 0, "Ещё 1 шаг", "1 step to go");
+        // Reached a moment ago, and the rules have not run yet.
+        is(Award::Streak30, 30, "Ещё 1 день", "1 day to go");
+        // Every award ahead has words, and in both languages none of them is nothing.
+        for a in Award::all() {
+            let s = state(a, 0);
+            for (l, sign) in [(Lang::Ru, "Ещё "), (Lang::En, " to go")] {
+                set_lang(l);
+                let text = left(&s, 0);
+                let number = text.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty());
+                assert!(text.contains(sign) && number.is_some_and(|n| n != "0"), "{a:?}: {text}");
+            }
+        }
+        set_lang(Lang::Ru);
     }
 }

@@ -2,7 +2,7 @@
 //! engine (`bolttorrent_core::share`, `bolttorrent_core::speed_rules`).
 
 use anyhow::Result;
-use bolttorrent_core::{PeerRules, SeedLimits, ShareSettings, ShareTry};
+use bolttorrent_core::{PeerRules, SeedLimits, ShareSettings, ShareTry, TorrentTry};
 
 use crate::Services;
 
@@ -14,6 +14,11 @@ impl Services {
     /// The downloads these global limits would remove at once (true: with their files).
     pub fn would_remove(&self, limits: &ShareTry) -> Vec<(String, bool)> {
         self.state.engine.would_remove(limits)
+    }
+
+    /// Which of these torrents would leave the list at once with such limits of their own.
+    pub fn would_remove_these(&self, limits: &[TorrentTry]) -> Vec<(String, bool)> {
+        self.state.engine.would_remove_these(limits)
     }
 
     /// Keeps these downloads whatever the global action becomes.

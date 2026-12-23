@@ -1,33 +1,42 @@
-//! Create a .torrent (components/Create.tsx) from a file or a folder, with qBittorrent 5.3's
-//! options: format (v1, v2, hybrid), piece size, trackers in tiers (an empty line starts the
-//! next tier), web seeds, comment, source, private flag, leaving dot files out, aligning files
-//! to pieces (v1), where to save it, and whether to seed it right away: over the regular
-//! network, or through the VPN while Air is on. While it hashes, the progress is asked for every
-//! 400 ms; the creation can be cancelled.
+//! Create a .torrent from a file or a folder, in one of two ways: for a friend, who gets a link
+//! (`share.rs`), or for a tracker, with qBittorrent 5.3's options: format (v1, v2, hybrid), piece
+//! size, trackers in tiers (an empty line starts the next tier), web seeds, comment, source,
+//! private flag, leaving dot files out, aligning files to pieces (v1), where to save it, and
+//! whether to seed it right away: over the regular network, or through the VPN while Air is on.
+//! While it hashes, the progress is asked for every 400 ms; the creation can be cancelled.
+//!
+//! In `create/`: `draw` (the form, what was made, the buttons), `share` (a link for a friend).
 
-use crate::theme::KeyStop as _;
+mod draw;
+
+use crate::theme::{KeyStop as _, Words as _};
 use std::{rc::Rc, time::Duration};
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Div, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     api::{CreateRequest, Created, Kind, TorrentFormat},
     format::{bytes, percent},
-    i18n::{L, Lang, count, lang},
+    i18n::{L, Lf, count},
     model::{AppModel, ToastTone},
-    theme::{self, glyph},
+    theme::{self, Palette, glyph},
     views::dialogs::{
-        Btn, DialogFocus, Frame, Menus, Shown, Size, btn, check, dialog, downloads_dir, field,
+        Btn, DialogFocus, Frame, Menus, Shown, Size, btn, check, dialog, downloads_dir, enter, field,
         field_err, file_safe, folder_box, hint, input_frame, leaf, more_line, note, scroll_thumb,
         select, tinted, wait,
     },
 };
+
+/// For a friend: a link and nothing else to fill in.
+mod share;
+
+use share::Way;
 
 /// The piece sizes of the select (16 KB to 64 MB, as qBittorrent); None lets the engine choose.
 const PIECES: [Option<u64>; 13] = [
@@ -51,14 +60,8 @@ fn piece_labels() -> Vec<String> {
         .iter()
         .map(|p| match p {
             None => L("automatic", "сам подберу").to_owned(),
-            Some(b) if *b < 1024 * 1024 => match lang() {
-                Lang::En => format!("{} KB", b / 1024),
-                Lang::Ru => format!("{} КБ", b / 1024),
-            },
-            Some(b) => match lang() {
-                Lang::En => format!("{} MB", b / (1024 * 1024)),
-                Lang::Ru => format!("{} МБ", b / (1024 * 1024)),
-            },
+            Some(b) if *b < 1024 * 1024 => Lf!("{b} KB", "{b} КБ", b = b / 1024),
+            Some(b) => Lf!("{b} MB", "{b} МБ", b = b / (1024 * 1024)),
         })
         .collect()
 }
@@ -178,6 +181,15 @@ pub struct CreateView {
     /// The rare fields are unfolded. It stays as it was left: who makes torrents every day
     /// opens them once.
     more: bool,
+    /// For a friend or for a tracker.
+    way: Way,
+    /// Files and bytes of what was chosen, once counted, and the number of that count.
+    weight: Option<(u64, u64)>,
+    weighing: u64,
+    /// The magnet link of what was made.
+    link: Option<String>,
+    /// It was copied a moment ago (the number of the press).
+    copied: u32,
 }
 
 impl CreateView {
@@ -204,6 +216,11 @@ impl CreateView {
             scroll: ScrollHandle::new(),
             name_ph: String::new(),
             more: false,
+            way: Way::default(),
+            weight: None,
+            weighing: 0,
+            link: None,
+            copied: 0,
         }
     }
 
@@ -219,11 +236,13 @@ impl CreateView {
     /// What the folded fields are set to: the format and the piece size, and whatever else is
     /// not as it comes.
     fn more_said(&self, cx: &App) -> Vec<String> {
-        let piece = match (PIECES[self.piece], lang()) {
-            (None, Lang::En) => "automatic piece size".to_owned(),
-            (None, Lang::Ru) => "размер куска подберём сами".to_owned(),
-            (Some(_), Lang::En) => format!("pieces of {}", piece_labels()[self.piece]),
-            (Some(_), Lang::Ru) => format!("куски по {}", piece_labels()[self.piece]),
+        let piece = match PIECES[self.piece] {
+            None => L("automatic piece size", "размер куска подберём сами").to_owned(),
+            Some(_) => Lf!(
+                "pieces of {piece_labels}",
+                "куски по {piece_labels}",
+                piece_labels = piece_labels()[self.piece],
+            ),
         };
         let mut said = vec![
             match FORMATS[self.format] {
@@ -251,10 +270,7 @@ impl CreateView {
             }
             let source = i.source.read(cx).value().trim().to_owned();
             if !source.is_empty() {
-                said.push(match lang() {
-                    Lang::En => format!("source {source}"),
-                    Lang::Ru => format!("источник {source}"),
-                });
+                said.push(Lf!("source {source}", "источник {source}"));
             }
         }
         if self.ignore_dotfiles {
@@ -315,6 +331,10 @@ impl CreateView {
         self.progress = None;
         self.errors = Errors::default();
         self.done = None;
+        self.way = self.first_way(cx);
+        self.weigh(cx);
+        self.link = None;
+        self.copied = 0;
         if let Some(i) = &self.inputs {
             i.name.update(cx, |s, cx| s.set_value("", window, cx));
             i.trackers.update(cx, |s, cx| s.set_value("", window, cx));
@@ -336,21 +356,19 @@ impl CreateView {
     }
 
     fn pick(&mut self, folder: bool, cx: &mut Context<Self>) {
-        let rx = crate::pick::paths(PathPromptOptions {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: None,
-        }, cx);
+        });
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
                         let _ = this.update(cx, |this, cx| {
-                            this.path = path.to_string_lossy().into_owned();
-                            this.errors.path = None;
-                            cx.notify();
+                            this.choose(path.to_string_lossy().into_owned(), cx);
                         });
                     }
                 }
@@ -374,6 +392,38 @@ impl CreateView {
         .detach();
     }
 
+    /// The files are being hashed: another folder has to wait.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// What is to be shared.
+    fn choose(&mut self, path: String, cx: &mut Context<Self>) {
+        self.path = path;
+        self.errors.path = None;
+        self.weigh(cx);
+        cx.notify();
+    }
+
+    /// The main button, by a press or Enter.
+    fn press_main(&mut self, cx: &mut Context<Self>) {
+        match (&self.done, self.way) {
+            (Some(_), Way::Link) if self.link.is_some() => self.copy_link(cx),
+            (Some(_), _) => self.model.update(cx, |m, cx| m.open_create(false, cx)),
+            _ if self.busy => {}
+            (None, Way::Link) => self.submit_link(cx),
+            (None, Way::Tracker) => self.submit(cx),
+        }
+    }
+
+    fn typing(&self, window: &Window, cx: &App) -> bool {
+        self.inputs.as_ref().is_some_and(|i| {
+            let lines = [&i.name, &i.comment, &i.web_seeds, &i.source];
+            lines.iter().any(|s| s.focus_handle(cx).contains_focused(window, cx))
+                || i.trackers.focus_handle(cx).contains_focused(window, cx)
+        })
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         let Some(i) = &self.inputs else { return };
         let name = i.name.read(cx).value().trim().to_owned();
@@ -392,10 +442,10 @@ impl CreateView {
             let lower = w.to_ascii_lowercase();
             !(lower.starts_with("http://") || lower.starts_with("https://")) || lower.len() < 10
         }) {
-            e.web_seeds = Some(match lang() {
-                Lang::En => format!("A web seed address starts with http:// or https://: {bad}"),
-                Lang::Ru => format!("Адрес веб-сида начинается с http:// или https://: {bad}"),
-            });
+            e.web_seeds = Some(Lf!(
+                "A web seed address starts with http:// or https://: {bad}",
+                "Адрес веб-сида начинается с http:// или https://: {bad}",
+            ));
         }
         if self.path.is_empty() {
             e.path = Some(
@@ -407,14 +457,10 @@ impl CreateView {
             );
         }
         if let Some(bad) = list.iter().find(|t| !is_tracker(t)) {
-            e.trackers = Some(match lang() {
-                Lang::En => format!(
-                    "A tracker address starts with http://, https:// or udp:// — this one doesn't: {bad}"
-                ),
-                Lang::Ru => format!(
-                    "Адрес трекера начинается с http://, https:// или udp:// — не подходит: {bad}"
-                ),
-            });
+            e.trackers = Some(Lf!(
+                "A tracker address starts with http://, https:// or udp:// — this one doesn't: {bad}",
+                "Адрес трекера начинается с http://, https:// или udp:// — не подходит: {bad}",
+            ));
         }
         let private = self.private_now(cx);
         if private && list.is_empty() {
@@ -442,7 +488,7 @@ impl CreateView {
             "release".to_owned()
         };
         let file = format!("{}.torrent", file_safe(&base));
-        let rx = crate::pick::place(&downloads_dir(), &file, cx);
+        let rx = cx.prompt_for_new_path(&downloads_dir(), Some(&file));
         let model = self.model.clone();
         let mut req = CreateRequest {
             path: self.path.clone(),
@@ -480,18 +526,20 @@ impl CreateView {
                 _ => return,
             };
             req.output = output;
-            let seed = req.seed;
-            let backend = model.read_with(cx, |m, _| m.backend());
-            if this
-                .update(cx, |this, cx| {
-                    this.busy = true;
-                    this.progress = None;
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
+            let _ = this.update(cx, |this, cx| this.make(req, cx));
+        })
+        .detach();
+    }
+
+    /// Makes the .torrent, telling how far the hashing got.
+    fn make(&mut self, req: CreateRequest, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.progress = None;
+        cx.notify();
+        let (model, seed, way) = (self.model.clone(), req.seed, self.way);
+        let private = req.private;
+        let backend = model.read(cx).backend();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             // Ask how far the hashing got while it runs.
             let poll = backend.clone();
             cx.spawn({
@@ -522,6 +570,7 @@ impl CreateView {
                 this.busy = false;
                 this.progress = None;
                 match res {
+                    Ok(done) if way == Way::Link => this.link_of(done, cx),
                     Ok(done) => {
                         let refused = done.seed_error.is_some();
                         let up = (model.read(cx).snap.as_deref()).is_some_and(|s| s.link.is_up());
@@ -530,29 +579,30 @@ impl CreateView {
                                 format!("{} {}", made(&done.name), not_seeded(&done))
                             }
                             (None, None) => made(&done.name),
-                            (None, Some(Kind::Intake)) => match lang() {
-                                Lang::En => format!("“{}” created and seeding", done.name),
-                                Lang::Ru => format!("«{}» создан и раздаётся", done.name),
-                            },
-                            (None, Some(Kind::Air)) => match (lang(), up) {
-                                (Lang::En, true) => {
-                                    format!("“{}” created and seeding through the VPN", done.name)
-                                }
-                                (Lang::Ru, true) => {
-                                    format!("«{}» создан и раздаётся через VPN", done.name)
-                                }
-                                (Lang::En, false) => format!(
-                                    "“{}” created. Seeding starts once the VPN adapter is back.",
-                                    done.name
+                            (None, Some(Kind::Intake)) => Lf!(
+                                "“{name}” created and seeding",
+                                "«{name}» создан и раздаётся",
+                                name = done.name,
+                            ),
+                            (None, Some(Kind::Air)) => match up {
+                                true => Lf!(
+                                    "“{name}” created and seeding through the VPN",
+                                    "«{name}» создан и раздаётся через VPN",
+                                    name = done.name,
                                 ),
-                                (Lang::Ru, false) => format!(
-                                    "«{}» создан. Раздача начнётся, когда вернётся адаптер VPN.",
-                                    done.name
+                                false => Lf!(
+                                    "“{name}” created. Seeding starts once the VPN adapter is back.",
+                                    "«{name}» создан. Раздача начнётся, когда вернётся адаптер VPN.",
+                                    name = done.name,
                                 ),
                             },
                         };
                         let hash = done.info_hash.clone();
                         this.done = Some(done);
+                        // The link of a private one would carry the owner's key of its tracker.
+                        if seed.is_some() && !refused && !private {
+                            this.fetch_link(hash.clone(), cx);
+                        }
                         model.update(cx, |m, cx| {
                             if let Some(kind) = seed.filter(|_| !refused) {
                                 m.set_mode(kind, cx);
@@ -560,38 +610,27 @@ impl CreateView {
                             }
                             // The page of the dialog says what is wrong, while it is open.
                             if !refused {
-                                m.toast(text, ToastTone::Ok, None, None, cx);
+                                m.say(text, ToastTone::Ok, cx);
                             } else if !m.create_open {
-                                m.toast(text, ToastTone::Error, None, None, cx);
+                                m.say(text, ToastTone::Error, cx);
                             }
                         });
                     }
                     Err(err) if format!("{err:#}").contains("cancelled") => {
                         model.update(cx, |m, cx| {
-                            m.toast(
+                            m.say(
                                 L("Creation cancelled", "Создание отменено").to_owned(),
                                 ToastTone::Info,
-                                None,
-                                None,
                                 cx,
                             )
                         });
                     }
                     Err(err) => {
-                        let why = format!("{err:#}");
-                        let why = why.trim_end_matches('.');
-                        let text = match lang() {
-                            Lang::En => format!(
-                                "Couldn't create the .torrent: {why}. Check that the files can be read."
-                            ),
-                            Lang::Ru => format!(
-                                "Не получилось создать .torrent: {why}. Проверьте, что файлы доступны для чтения."
-                            ),
-                        };
+                        let text = not_made(way, &format!("{err:#}"));
                         // Closed while it worked: nobody would see the note in the form.
                         if !model.read(cx).create_open {
                             model.update(cx, |m, cx| {
-                                m.toast(text.clone(), ToastTone::Error, None, None, cx)
+                                m.say(text.clone(), ToastTone::Error, cx)
                             });
                         }
                         this.errors = Errors {
@@ -605,98 +644,40 @@ impl CreateView {
         })
         .detach();
     }
-
-    fn render_done(&self, done: &Created, p: &theme::Palette) -> AnyElement {
-        let made = Self::made_line(done, p);
-        match &done.seed_error {
-            Some(_) => div()
-                .flex()
-                .flex_col()
-                .child(made)
-                .child(note(false, not_seeded(done), p))
-                .into_any_element(),
-            None => made,
-        }
-    }
-
-    fn made_line(done: &Created, p: &theme::Palette) -> AnyElement {
-        div()
-            .flex()
-            .items_start()
-            .gap(px(14.))
-            .py(px(12.))
-            .child(theme::icon(glyph::CHECK, 24., p.green))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(done.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .text_color(p.text_3)
-                            .child(format!(
-                                "{} · {}",
-                                bytes(done.total_bytes),
-                                L("hash", "хеш")
-                            ))
-                            .child(
-                                div()
-                                    .font_family(theme::font_mono())
-                                    .text_size(theme::fs(12.))
-                                    .child(done.info_hash.clone()),
-                            ),
-                    )
-                    .when_some(done.info_hash_v2.clone(), |d, v2| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.))
-                                .text_color(p.text_3)
-                                .child(L("v2 hash", "хеш v2"))
-                                .child(
-                                    div()
-                                        .font_family(theme::font_mono())
-                                        .text_size(theme::fs(12.))
-                                        .child(v2),
-                                ),
-                        )
-                    })
-                    .child(div().text_color(p.text_3).child(done.file.clone())),
-            )
-            .into_any_element()
-    }
 }
 
 fn made(name: &str) -> String {
-    match lang() {
-        Lang::En => format!("“{name}” created."),
-        Lang::Ru => format!("«{name}» создан."),
-    }
+    Lf!("“{name}” created.", "«{name}» создан.")
+}
+
+/// Why nothing was made.
+fn not_made(way: Way, why: &str) -> String {
+    // The files could not be read; whatever else is wrong is said as it is.
+    let read = why.strip_prefix("Could not create torrent: ");
+    let why = crate::present::engine_text(read.unwrap_or(why));
+    let why = why.trim_end_matches(crate::i18n::STOPS);
+    let what = match way {
+        Way::Link => L("Couldn't create the link", "Не получилось создать ссылку"),
+        Way::Tracker => L("Couldn't create the .torrent", "Не получилось создать .torrent"),
+    };
+    let check = L(" Check that the files can be read.", " Проверьте, что файлы доступны для чтения.");
+    format!(
+        "{what}{colon}{}{end}{}",
+        crate::present::after_colon(why),
+        if read.is_some() { check } else { "" },
+        colon = crate::i18n::colon(),
+        end = crate::i18n::stop().trim_end(),
+    )
 }
 
 /// Why the torrent just made is not seeded, and what to do.
 fn not_seeded(done: &Created) -> String {
     let why = crate::present::engine_text(done.seed_error.as_deref().unwrap_or_default());
-    let why = why.trim_end_matches('.');
-    match lang() {
-        Lang::En => format!(
-            "It wasn't added to the list: {why}. The .torrent file is ready: add it by hand."
-        ),
-        Lang::Ru => format!(
-            "В\u{a0}список он не\u{a0}добавился: {why}. Файл .torrent готов: добавьте его вручную."
-        ),
-    }
+    let why = why.trim_end_matches(crate::i18n::STOPS);
+    Lf!(
+        "It wasn't added to the list: {why}. The .torrent file is ready: add it by hand.",
+        "В\u{a0}список он не\u{a0}добавился: {why}. Файл .torrent готов: добавьте его вручную.",
+    )
 }
 
 impl Render for CreateView {
@@ -706,12 +687,20 @@ impl Render for CreateView {
         self.ensure_inputs(window, cx);
         if opened {
             self.reset(window, cx);
-            // Dropped on «Раздать свои файлы»: that folder or file, seeded at once.
-            if let Some(path) = self.model.update(cx, |m, _| m.create_path.take())
-                && !self.busy
-            {
-                self.path = path;
-                self.seed = true;
+        }
+        // Dropped on «Раздать свои файлы», or on this dialog: that folder or file, seeded at once.
+        if open
+            && let Some(path) = self.model.update(cx, |m, _| m.create_path.take())
+            && !self.busy
+        {
+            if self.done.is_some() {
+                self.reset(window, cx);
+            }
+            self.choose(path, cx);
+            self.seed = true;
+            if opened && self.model.read(cx).air_on() {
+                // The half of the window it was dropped on said «через VPN».
+                self.way = Way::Tracker;
             }
         }
         if !open {
@@ -723,452 +712,35 @@ impl Render for CreateView {
         };
         // `.gate-air`: in the colour of the network one's own files go out on.
         let air_on = self.model.read(cx).air_on();
-        let p = tinted(&theme::colors(cx), self.model.read(cx).open_kind(Kind::Air));
-        let Some(i) = &self.inputs else {
+        let link = self.way == Way::Link;
+        let net = if link { Kind::Intake } else { Kind::Air };
+        let p = tinted(&theme::colors(cx), self.model.read(cx).open_kind(net));
+        if self.inputs.is_none() {
             return div().into_any_element();
-        };
-        let (name_s, trackers_s, comment_s) =
-            (i.name.clone(), i.trackers.clone(), i.comment.clone());
-        let (seeds_s, source_s) = (i.web_seeds.clone(), i.source.clone());
-        let busy = self.busy;
+        }
 
         let body = if let Some(done) = &self.done {
-            self.render_done(done, &p)
-        } else {
-            let leaf_name = leaf(&self.path).to_owned();
-            let placeholder = if leaf_name.is_empty() {
-                L("same as the folder", "как у папки").to_owned()
+            if link && done.seed_error.is_none() {
+                self.render_link(&p)
             } else {
-                leaf_name
-            };
-            if self.name_ph != placeholder {
-                self.name_ph = placeholder.clone();
-                name_s.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+                self.render_done(done, &p)
             }
-            let what = folder_box(
-                self.errors.path.as_ref().map(|_| false),
-                if self.path.is_empty() {
-                    L("Nothing chosen", "Ничего не выбрано").to_owned()
-                } else {
-                    self.path.clone()
-                },
-                self.errors.path.clone().map(Into::into),
-                vec![
-                    btn(
-                        "cr-folder",
-                        Btn::Ghost,
-                        Size::Sm,
-                        None,
-                        L("Folder…", "Папка…"),
-                        false,
-                        &p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.pick(true, cx)))
-                    .into_any_element(),
-                    btn(
-                        "cr-file",
-                        Btn::Ghost,
-                        Size::Sm,
-                        None,
-                        L("File…", "Файл…"),
-                        false,
-                        &p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.pick(false, cx)))
-                    .into_any_element(),
-                ],
-                &p,
-            )
-            .mb_0();
-            let name_focused = name_s.focus_handle(cx).contains_focused(window, cx);
-            let tr_focused = trackers_s.focus_handle(cx).contains_focused(window, cx);
-            let cm_focused = comment_s.focus_handle(cx).contains_focused(window, cx);
-            let name_box = input_frame(name_focused, false, &p)
-                .h(px(32.))
-                .px(px(10.))
-                .child(
-                    Input::new(&name_s)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(30.))
-                        .px_0()
-                        .text_size(theme::fs(13.)),
-                );
-            // The text box keeps its own padding (8 px 10 px at the medium size, as `.field
-            // textarea`), so the frame has none.
-            let trackers_box = input_frame(tr_focused, self.errors.trackers.is_some(), &p).child(
-                Textarea::new(&trackers_s)
-                    .appearance(false)
-                    .bordered(false)
-                    .font_family(theme::font_mono())
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
-                    .h(px(2.4 * 19. + 16.)),
-            );
-            let trackers_box = trackers_box.debug_selector(|| "cr-trackers".into());
-            let comment_box = input_frame(cm_focused, false, &p)
-                .h(px(32.))
-                .px(px(10.))
-                .child(
-                    Input::new(&comment_s)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(30.))
-                        .px_0()
-                        .text_size(theme::fs(13.)),
-                );
-            let one_line = |s: &Entity<InputState>, bad: bool, window: &Window, cx: &App| {
-                input_frame(s.focus_handle(cx).contains_focused(window, cx), bad, &p)
-                    .h(px(32.))
-                    .px(px(10.))
-                    .child(
-                        Input::new(s)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(30.))
-                            .px_0()
-                            .text_size(theme::fs(13.)),
-                    )
-            };
-            let seeds_box = one_line(&seeds_s, self.errors.web_seeds.is_some(), window, cx);
-            let source_box = one_line(&source_s, false, window, cx);
-            let formats = select(
-                "cr-format",
-                &format_labels(),
-                self.format,
-                32.,
-                &p,
-                window,
-                cx,
-                |this: &mut Self| &mut this.menus,
-                Rc::new(|this: &mut Self, i, _, cx| {
-                    this.format = i;
-                    cx.notify();
-                }),
-                self.menus.open == Some("cr-format"),
-            );
-            // One network has nothing to choose.
-            let net = (air_on && self.seed).then(|| {
-                select(
-                    "cr-net",
-                    &net_labels(),
-                    self.net,
-                    28.,
-                    &p,
-                    window,
-                    cx,
-                    |this: &mut Self| &mut this.menus,
-                    Rc::new(|this: &mut Self, i, _, cx| {
-                        this.net = i;
-                        cx.notify();
-                    }),
-                    self.menus.open == Some("cr-net"),
-                )
-            });
-            let v1 = FORMATS[self.format] == TorrentFormat::V1;
-            let align = v1.then(|| {
-                select(
-                    "cr-align",
-                    &align_labels(),
-                    self.align,
-                    32.,
-                    &p,
-                    window,
-                    cx,
-                    |this: &mut Self| &mut this.menus,
-                    Rc::new(|this: &mut Self, i, _, cx| {
-                        this.align = i;
-                        cx.notify();
-                    }),
-                    self.menus.open == Some("cr-align"),
-                )
-            });
-            let pieces = select(
-                "cr-piece",
-                &piece_labels(),
-                self.piece,
-                32.,
-                &p,
-                window,
-                cx,
-                |this: &mut Self| &mut this.menus,
-                Rc::new(|this: &mut Self, i, _, cx| {
-                    this.piece = i;
-                    cx.notify();
-                }),
-                self.menus.open == Some("cr-piece"),
-            );
-            let mut form = div()
-                .flex()
-                .flex_col()
-                .child(field(L("What to seed", "Что раздавать"), what, &p))
-                .child(field(L("Name", "Название"), name_box, &p))
-                .child(field(
-                    L(
-                        "Trackers, one per line; an empty line starts the next tier",
-                        "Трекеры по одному в строке; пустая строка начинает следующий уровень",
-                    ),
-                    trackers_box,
-                    &p,
-                ));
-            form = match &self.errors.trackers {
-                Some(e) => form.child(field_err(e.clone(), &p)),
-                None => form.child(hint(
-                    L(
-                        "For a private tracker, use the announce URL from its rules. After posting, still download the .torrent from your post's page: it holds your personal key.",
-                        "Для закрытого трекера укажите адрес анонса из его правил. После публикации всё равно скачайте .torrent со страницы своей раздачи: в нём ваш личный ключ.",
-                    ),
-                    &p,
-                )),
-            };
-            let seeds_box = seeds_box.debug_selector(|| "cr-web-seeds".into());
-            let private = self.private_now(cx);
-            form = form
-                .child(
-                    div().mt(px(12.)).flex().child(
-                        check(
-                            "cr-private",
-                            private,
-                            false,
-                            L(
-                                "Private torrent: no DHT or peer exchange, tracker only",
-                                "Закрытая раздача: без DHT и обмена пирами, только трекер",
-                            ),
-                            &p,
-                        )
-                        .debug_selector(|| "cr-private".into())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.private = Some(!private);
-                            cx.notify();
-                        })),
-                    ),
-                )
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            check(
-                                "cr-seed",
-                                self.seed,
-                                false,
-                                L(
-                                    "Seed it right away from where the files are",
-                                    "Сразу раздавать оттуда, где лежат файлы",
-                                ),
-                                &p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.seed = !this.seed;
-                                cx.notify();
-                            })),
-                        )
-                        .children(net),
-                )
-                .child(
-                    more_line("cr-more", self.more, &self.more_said(cx), &p).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.more = !this.more;
-                            this.menus.close();
-                            cx.notify();
-                        }),
-                    ),
-                );
-            if self.more {
-                form = form
-                    .child(
-                        // Short of room (bigger text, Russian) the last select moves to a line
-                        // of its own instead of running out of the card.
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x(px(12.))
-                            .child(field(L("Format", "Формат"), formats, &p))
-                            .child(field(L("Piece size", "Размер куска"), pieces, &p))
-                            .when_some(align, |d, align| {
-                                d.child(field(
-                                    L("Align files to pieces", "Выравнивать файлы по кускам"),
-                                    align,
-                                    &p,
-                                ))
-                            }),
-                    )
-                    .child(field(
-                        L(
-                            "Web seeds: HTTP mirrors of the files, separated by spaces",
-                            "Веб-сиды: HTTP-зеркала файлов через пробел",
-                        ),
-                        seeds_box,
-                        &p,
-                    ))
-                    .children(self.errors.web_seeds.clone().map(|e| field_err(e, &p)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(field(L("Comment", "Комментарий"), comment_box, &p).flex_1())
-                            .child(field(L("Source", "Источник"), source_box, &p).w(px(170.))),
-                    )
-                    .child(
-                        div().mt(px(12.)).flex().child(
-                            check(
-                                "cr-dotfiles",
-                                self.ignore_dotfiles,
-                                false,
-                                L(
-                                    "Leave out files and folders whose names start with a dot",
-                                    "Не включать файлы и папки, чьё имя начинается с точки",
-                                ),
-                                &p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ignore_dotfiles = !this.ignore_dotfiles;
-                                cx.notify();
-                            })),
-                        ),
-                    );
-            }
-            if busy {
-                let text = match self.progress {
-                    Some((done, total)) => {
-                        let share = percent(done as f64 / total.max(1) as f64);
-                        let total = bytes(total);
-                        match lang() {
-                            Lang::En => format!("Hashing: {share} of {total}"),
-                            Lang::Ru => format!("Считаем хеши: {share} из {total}"),
-                        }
-                    }
-                    None => L("Getting ready…", "Готовимся…").to_owned(),
-                };
-                form = form.child(wait("cr-spin", text, &p));
-            }
-            if let Some(e) = &self.errors.form {
-                form = form.child(div().mt(px(12.)).child(note(false, e.clone(), &p)));
-            }
-            form.into_any_element()
+        } else if link {
+            self.render_what(&p, cx)
+                .child(self.render_share(&p, cx))
+                .children(self.render_state(&p))
+                .into_any_element()
+        } else {
+            self.render_form(air_on, &p, window, cx)
         };
 
-        let footer = if let Some(done) = &self.done {
-            let sum = {
-                let pieces = count(
-                    done.pieces as u64,
-                    ["piece", "pieces"],
-                    ["кусок", "куска", "кусков"],
-                );
-                let size = bytes(done.piece_length);
-                match lang() {
-                    Lang::En => format!("Done: {pieces} of {size}"),
-                    Lang::Ru => format!("Готово: {pieces} по {size}"),
-                }
-            };
-            let file = done.file.clone();
-            vec![
-                div()
-                    .flex_1()
-                    .text_size(theme::fs(13.))
-                    .text_color(p.text_2)
-                    .child(sum)
-                    .into_any_element(),
-                btn(
-                    "cr-show",
-                    Btn::Ghost,
-                    Size::Md,
-                    Some(glyph::FOLDER_OPEN),
-                    L("Show file", "Показать файл"),
-                    false,
-                    &p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let file = file.clone();
-                    this.model.update(cx, |m, cx| {
-                        let call = m.backend().reveal(&file);
-                        m.act(
-                            L("Couldn't open the folder", "Не удалось открыть папку"),
-                            call,
-                            cx,
-                        )
-                        .detach();
-                    });
-                }))
-                .into_any_element(),
-                btn(
-                    "cr-close",
-                    Btn::Primary,
-                    Size::Md,
-                    None,
-                    L("Close", "Закрыть"),
-                    false,
-                    &p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.model.update(cx, |m, cx| m.open_create(false, cx));
-                }))
-                .into_any_element(),
-            ]
-        } else {
-            vec![
-                btn(
-                    "cr-cancel",
-                    Btn::Ghost,
-                    Size::Md,
-                    None,
-                    if busy {
-                        L("Stop", "Остановить")
-                    } else {
-                        L("Cancel", "Отмена")
-                    },
-                    false,
-                    &p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if busy {
-                        // The hashing stops at its next block; `submit` sees "cancelled".
-                        this.model.update(cx, |m, cx| {
-                            let call = m.backend().cancel_create();
-                            m.act(
-                                L(
-                                    "Couldn't stop the creation",
-                                    "Не удалось остановить создание",
-                                ),
-                                call,
-                                cx,
-                            )
-                            .detach();
-                        });
-                    } else {
-                        this.model.update(cx, |m, cx| m.open_create(false, cx));
-                    }
-                }))
-                .into_any_element(),
-                btn(
-                    "cr-go",
-                    Btn::Primary,
-                    Size::Lg,
-                    Some(glyph::CREATE),
-                    if busy {
-                        L("Creating…", "Создаём…")
-                    } else {
-                        L("Create .torrent", "Создать .torrent")
-                    },
-                    busy,
-                    &p,
-                )
-                .debug_selector(|| "cr-go".into())
-                .when(!busy, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-                })
-                .into_any_element(),
-            ]
-        };
+        let footer = self.footer(link, &p, cx);
 
         let scroll_body = div()
             .relative()
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .col()
             .child(
                 div()
                     .id("cr-body")
@@ -1185,18 +757,26 @@ impl Render for CreateView {
             .children(scroll_thumb(&self.scroll, p.line_2))
             .into_any_element();
 
-        dialog(
+        let (title, sub) = match &self.done {
+            Some(done) if link && done.seed_error.is_none() => (
+                L("The link is ready", "Ссылка готова"),
+                Some(format!("{} · {}", done.name, bytes(done.total_bytes))),
+            ),
+            _ if link => (L("Share a folder or file", "Поделиться папкой или файлом"), None),
+            _ => {
+                let sub = L(
+                    "From your own file or folder, for example for a new release on a tracker",
+                    "Из своего файла или папки, например для новой раздачи на трекере",
+                );
+                (L("Create .torrent", "Создать .torrent"), Some(sub.to_owned()))
+            }
+        };
+        let card = dialog(
             Frame {
                 id: "create",
-                width: 620.,
-                title: L("Create .torrent", "Создать .torrent").into(),
-                sub: Some(
-                    L(
-                        "From your own file or folder, for example for a new release on a tracker.",
-                        "Из своего файла или папки, например для новой раздачи на трекере.",
-                    )
-                    .into(),
-                ),
+                width: super::LIST_W,
+                title: title.into(),
+                sub: sub.map(Into::into),
                 body: scroll_body,
                 footer: Some(footer),
                 at,
@@ -1207,12 +787,29 @@ impl Render for CreateView {
             window,
             cx,
             Rc::new(|this: &mut Self, window, cx| this.close(window, cx)),
-        )
+        );
+        div()
+            .cover()
+            .when(open, |d| {
+                d.capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    let typing = this.typing(window, cx);
+                    if enter::presses(e, &this.focus.handle, typing, window)
+                        && this.menus.open.is_none()
+                    {
+                        cx.stop_propagation();
+                        this.press_main(cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &enter::PressMain, _, cx| this.press_main(cx)))
+            })
+            .child(card)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]
@@ -1222,6 +819,23 @@ mod tests {
         assert!(!is_tracker("bt.example.org/ann"));
         assert!(!is_tracker("http://"));
         assert!(!is_tracker("https://a b"));
+    }
+
+    #[test]
+    fn why_nothing_was_made() {
+        let say = |lang, way, why: &str| {
+            crate::i18n::set_lang(lang);
+            not_made(way, why)
+        };
+        let name = "To seed a file, the torrent name must match the file name";
+        assert_eq!(
+            say(Lang::Ru, Way::Tracker, name),
+            "Не получилось создать .torrent: чтобы раздавать файл, торрент должен называться так же, как он."
+        );
+        let read = "Could not create torrent: Access is denied. (os error 5)";
+        let said = say(Lang::En, Way::Link, read);
+        assert!(said.starts_with("Couldn't create the link: "), "{said}");
+        assert!(said.ends_with(" Check that the files can be read."), "{said}");
     }
 
     #[test]

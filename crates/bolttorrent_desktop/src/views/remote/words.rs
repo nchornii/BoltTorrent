@@ -6,17 +6,10 @@ use gpui_kit::Hsla;
 use crate::{
     api::{CertTrouble, RemoteAuth, RemoteCert, RemoteFault, RemotePriority, RemoteStatus,
         RemoteTorrent, RemoteTrackerState, RemoteWay},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     stops::{self, Stop},
     theme::Palette,
 };
-
-fn l2(en: String, ru: String) -> String {
-    match lang() {
-        Lang::En => en,
-        Lang::Ru => ru,
-    }
-}
 
 /// A fault in plain words: what happened, what to do, and the system's own words if there are any.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,10 +124,10 @@ pub fn said(f: &RemoteFault, auth: RemoteAuth) -> Said {
             why,
         ),
         RemoteFault::Redirected(to) => Said {
-            head: match lang() {
-                Lang::En => format!("The server sends you to another address: {to}"),
-                Lang::Ru => format!("Сервер отправляет на другой адрес: {to}"),
-            },
+            head: Lf!(
+                "The server sends you to another address: {to}",
+                "Сервер отправляет на другой адрес: {to}",
+            ),
             todo: L(
                 "The password was not sent there. If the address is yours, use it.",
                 "Пароль туда не отправлен. Если это ваш адрес, возьмите его.",
@@ -145,8 +138,8 @@ pub fn said(f: &RemoteFault, auth: RemoteAuth) -> Said {
         RemoteFault::WrongLogin => s(
             L("Wrong user name or password.", "Неверное имя или пароль."),
             L(
-                "After several wrong tries the server blocks this computer for a while.",
-                "После нескольких неверных попыток сервер на время заблокирует этот компьютер.",
+                "They are the ones of the Web UI in qBittorrent's settings there. After several wrong tries the server blocks this computer for a while.",
+                "Нужны те, что заданы для веб-интерфейса в настройках qBittorrent на сервере. После нескольких неверных попыток он на время заблокирует этот компьютер.",
             ),
         ),
         RemoteFault::WrongKey => s(
@@ -197,10 +190,7 @@ pub fn said(f: &RemoteFault, auth: RemoteAuth) -> Said {
             head: if v.is_empty() {
                 L("qBittorrent there is too old.", "Там слишком старый qBittorrent.").to_owned()
             } else {
-                match lang() {
-                    Lang::En => format!("qBittorrent {v} there is too old."),
-                    Lang::Ru => format!("Там слишком старый qBittorrent: {v}."),
-                }
+                Lf!("qBittorrent {v} there is too old.", "Там слишком старый qBittorrent: {v}.")
             },
             todo: L("It has to be 4.1 or later.", "Нужна версия 4.1 или новее.").to_owned(),
             detail: String::new(),
@@ -224,10 +214,10 @@ pub fn said(f: &RemoteFault, auth: RemoteAuth) -> Said {
             L("Connect again.", "Подключитесь ещё раз."),
         ),
         RemoteFault::Refused(status, words) => Said {
-            head: match lang() {
-                Lang::En => format!("The server refused the request (HTTP {status})."),
-                Lang::Ru => format!("Сервер отклонил запрос (HTTP {status})."),
-            },
+            head: Lf!(
+                "The server refused the request (HTTP {status}).",
+                "Сервер отклонил запрос (HTTP {status}).",
+            ),
             todo: String::new(),
             detail: words.trim().to_owned(),
         },
@@ -236,10 +226,10 @@ pub fn said(f: &RemoteFault, auth: RemoteAuth) -> Said {
             L("Try again a little later.", "Попробуйте немного позже."),
         ),
         RemoteFault::TorrentFile(name) => s(
-            &match lang() {
-                Lang::En => format!("{name} is not a .torrent file, or it can't be read."),
-                Lang::Ru => format!("{name} не читается: это не .torrent-файл, или он повреждён."),
-            },
+            &Lf!(
+                "{name} is not a .torrent file, or it can't be read.",
+                "{name} не читается: это не .torrent-файл, или он повреждён.",
+            ),
             "",
         ),
         RemoteFault::NothingAdded => s(
@@ -276,10 +266,7 @@ pub fn cert_trouble(c: &RemoteCert) -> String {
             "Центр, который его выдал, его отозвал. Такой сертификат принять нельзя.",
         )
         .to_owned(),
-        CertTrouble::Other(why) => match lang() {
-            Lang::En => format!("The check failed: {why}"),
-            Lang::Ru => format!("Проверка не прошла: {why}"),
-        },
+        CertTrouble::Other(why) => Lf!("The check failed: {why}", "Проверка не прошла: {why}"),
     }
 }
 
@@ -341,19 +328,20 @@ pub fn stop_hint(t: &RemoteTorrent) -> Option<String> {
             Some(if facts.is_empty() {
                 Stop::Limit.why().to_owned()
             } else if t.stop_reason.is_empty() {
-                l2(
-                    format!("It has reached its share limit: {}.", facts.join(", ")),
-                    format!("Лимит раздачи достигнут: {}.", facts.join(", ")),
+                Lf!(
+                    "It has reached its share limit: {facts}.",
+                    "Предел раздачи достигнут: {facts}.",
+                    facts = facts.join(crate::i18n::comma()),
                 )
             } else {
-                stops::limit_hint(&facts.join(", "))
+                stops::limit_hint(&facts.join(crate::i18n::comma()))
             })
         }
         Some(stop) => Some(stop.why().to_owned()),
         None if t.status == RemoteStatus::Completed => Some(
             L(
                 "Downloaded and stopped. The server does not say what stopped it.",
-                "Скачан и остановлен. Что его остановило, сервер не сообщает.",
+                "Скачана и остановлена. Что её остановило, сервер не сообщает.",
             )
             .to_owned(),
         ),
@@ -430,6 +418,7 @@ pub fn host(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]

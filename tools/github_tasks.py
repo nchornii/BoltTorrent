@@ -93,6 +93,7 @@ ANSWERS = {
 # Where a changed file belongs; the first line that matches counts. No label: files every change touches.
 FILES = [(re.compile(p), l) for p, l in [
     (r"^CHANGELOG|^Cargo\.|(^|/)(tests|input_tests)/|tests?\.rs$|/demo", None),
+    (r"^languages/|^crates/bolttorrent_(lang|words)", "translation"),
     (r"\.md$|^docs/", "documentation"),
     (r"^tools/mac/AppIcon|/assets/brand/|^tools/(brand|icons)/", "area: window"),
     (r"qb_import", "area: import"),
@@ -420,6 +421,14 @@ def cmd_trailers(_):
     print("\n".join(sorted(lines, key=lambda s: int(s.split("#")[1])) + authors))
 
 
+def carried(n):
+    """Whether the pull request's own commits are in the release: brought onto SOURCE with their author and subject.
+    One that only waits in the milestone (a big one, taken and not joined yet) is not closed with the version."""
+    ours = set(run(["git", "log", SOURCE, "--format=%ae\t%s"]).lower().splitlines())
+    theirs = [c["commit"] for c in api_list(f"repos/{REPO}/pulls/{n}/commits")]
+    return any(f"{c['author']['email']}\t{c['message'].splitlines()[0]}".lower() in ours for c in theirs)
+
+
 def cmd_released(a):
     check_account()
     tag = f"v{a.version}"
@@ -431,7 +440,8 @@ def cmd_released(a):
     if not m:
         sys.exit(f"no open milestone '{MILESTONE}'")
     items = api_list(f"repos/{REPO}/issues?milestone={m}&state=all")
-    shipped = [i for i in items if "pull_request" in i or status_of(i) in ("In review", "Done") or i["state"] == "closed"]
+    shipped = [i for i in items if i["state"] == "closed" or
+               (carried(i["number"]) if "pull_request" in i else status_of(i) in ("In review", "Done"))]
     left = [i["number"] for i in items if i not in shipped]
     notes = json.loads(Path(a.notes).read_text(encoding="utf-8")) if a.notes else {}
     missing = [i["number"] for i in shipped if not (notes.get(str(i["number"])) or "").strip()]

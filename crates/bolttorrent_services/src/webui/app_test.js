@@ -1,6 +1,6 @@
-// Checks of the built-in page (assets/app.js) over a tiny made-up DOM and server: run by the
-// test `the_built_in_page_does_what_it_shows` when Node is installed, or by hand with
-// `node app_test.js`.
+// Checks of the built-in page (assets/app.js and what goes in front of it) over a tiny made-up DOM and server: run by the
+// test `the_built_in_page_does_what_it_shows` when Node is installed, or by hand with `node app_test.js`. How the page
+// looks and answers in a real browser: tools/webui-shots.mjs and tools/webui/press.py.
 "use strict";
 
 const assert = require("node:assert");
@@ -10,77 +10,147 @@ const vm = require("node:vm");
 
 // ---- a DOM with just what the page uses -------------------------------------------------------
 
-class Node {}
+class Node {
+  get nextSibling() { const l = this.parent ? this.parent.kids : []; return l[l.indexOf(this) + 1] || null; }
+  get parentNode() { return this.parent || null; }
+  remove() { if (this.parent) this.parent.kids = this.parent.kids.filter((k) => k !== this); this.parent = null; }
+}
 class Text extends Node {
   constructor(text) { super(); this.text = String(text); }
   get textContent() { return this.text; }
 }
+const kebab = (k) => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+// One part of a selector: a name, classes, attributes, `:not(…)`.
+function compound(e, text) {
+  let rest = text;
+  const take = (re) => { const m = rest.match(re); if (m) rest = rest.slice(m[0].length); return m; };
+  const tag = take(/^[\w-]+|^\*/);
+  if (tag && tag[0] !== "*" && tag[0] !== e.tag) return false;
+  while (rest) {
+    let m;
+    if ((m = take(/^\.([\w-]+)/))) { if (!e.classList.contains(m[1])) return false; }
+    else if ((m = take(/^\[([\w-]+)(?:="?([^"\]]*)"?)?\]/))) { const v = e.getAttribute(m[1]); if (v === null || (m[2] !== undefined && v !== m[2])) return false; }
+    else if ((m = take(/^:not\(((?:[^()]|\([^()]*\))*)\)/))) { if (e.matches(m[1])) return false; }
+    else if ((m = take(/^:disabled/))) { if (!e.disabled) return false; }
+    else if (take(/^:[\w-]+/)) return false;
+    else throw new Error(`a selector this DOM does not know: ${text}`);
+  }
+  return true;
+}
 class Element extends Node {
   constructor(tag) {
     super();
-    Object.assign(this, { tag, attrs: {}, kids: [], on: {}, className: "", value: "", checked: false, disabled: false, files: [], parent: null });
+    Object.assign(this, { tag, attrs: {}, kids: [], on: {}, className: "", checked: false, disabled: false, hidden: false, inert: false, tabIndex: 0, files: [], parent: null, scrollTop: 0, clientWidth: 1400, clientHeight: 100000, scrollWidth: 0, offsetWidth: 100, offsetHeight: 100, own: undefined });
+    const names = () => this.className.split(" ").filter(Boolean);
+    this.classList = { contains: (c) => names().includes(c), toggle: (c, on) => { const l = names().filter((x) => x !== c); if (on === undefined ? !names().includes(c) : on) l.push(c); this.className = l.join(" "); }, add: (c) => this.classList.toggle(c, true), remove: (c) => this.classList.toggle(c, false) };
+    this.dataset = new Proxy({}, { get: (_, k) => this.attrs[kebab(k)], set: (_, k, v) => { this.attrs[kebab(k)] = String(v); return true; }, deleteProperty: (_, k) => delete this.attrs[kebab(k)], has: (_, k) => kebab(k) in this.attrs });
+    this.style = { setProperty: (k, v) => { this.style[k] = v; }, removeProperty: (k) => { delete this.style[k]; } };
   }
+  get tagName() { return this.tag.toUpperCase(); }
+  // a <select> has the value of its first option until another is chosen
+  get value() { return this.own !== undefined ? this.own : this.tag === "select" ? (this.querySelector("option") || {}).value : this.attrs.value || ""; }
+  set value(v) { this.own = String(v); }
   setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  hasAttribute(k) { return k in this.attrs; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  toggleAttribute(k, on) { if (on) this.attrs[k] = ""; else delete this.attrs[k]; }
   addEventListener(k, f) { (this.on[k] ||= []).push(f); }
-  removeEventListener() {}
-  append(...kids) {
-    for (const k of kids) {
-      const n = k instanceof Node ? k : new Text(k);
-      n.parent = this;
-      this.kids.push(n);
-      // a <select> has the value of its first option until another is chosen
-      if (this.tag === "select" && this.kids.length === 1) this.value = n.value;
-    }
-  }
-  replaceChildren(...kids) { this.kids = []; this.append(...kids); }
-  remove() { if (this.parent) this.parent.kids = this.parent.kids.filter((k) => k !== this); }
-  focus() {}
+  removeEventListener(k, f) { this.on[k] = (this.on[k] || []).filter((x) => x !== f); }
+  insertBefore(n, ref) { n.remove(); n.parent = this; const i = ref ? this.kids.indexOf(ref) : this.kids.length; this.kids.splice(i, 0, n); }
+  append(...kids) { for (const k of kids) this.insertBefore(k instanceof Node ? k : new Text(k), null); }
+  prepend(...kids) { for (const k of kids.reverse()) this.insertBefore(k instanceof Node ? k : new Text(k), this.kids[0]); }
+  replaceChildren(...kids) { for (const k of [...this.kids]) k.remove(); this.append(...kids); }
+  replaceWith(n) { this.parent.insertBefore(n, this); this.remove(); }
+  get children() { return this.kids.filter((k) => k instanceof Element); }
+  get firstChild() { return this.kids[0] || null; }
+  get lastChild() { return this.kids.at(-1) || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get isConnected() { for (let e = this; e; e = e.parent) if (e.top) return true; return false; }
+  contains(n) { for (let e = n; e; e = e.parent) if (e === this) return true; return false; }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 }; }
+  focus() { if (this.isConnected) this.doc.activeElement = this; }
+  blur() {} select() {} scrollIntoView() {} setPointerCapture() {} showPopover() {}
+  showModal() { this.attrs.open = ""; }
+  close() { delete this.attrs.open; }
+  requestSubmit() { return fire(this, "submit"); }
+  set innerHTML(t) { this.kids = []; }
   get textContent() { return this.kids.map((k) => k.textContent).join(""); }
-  set textContent(t) { this.kids = [new Text(t)]; }
+  set textContent(t) { this.replaceChildren(new Text(t)); }
   all() { return this.kids.flatMap((k) => (k instanceof Element ? [k, ...k.all()] : [])); }
-  is(selector) {
-    const [tag, cls] = selector.trim().split(".");
-    return (!tag || tag === this.tag) && (!cls || this.className.split(" ").includes(cls));
+  matches(selector) {
+    return selector.split(",").some((one) => {
+      const parts = one.trim().split(/\s+(?![^[]*\])/), last = parts.pop();
+      if (!compound(this, last)) return false;
+      let e = this.parent;
+      for (const p of parts.reverse()) { while (e && !compound(e, p)) e = e.parent; if (!e) return false; e = e.parent; }
+      return true;
+    });
   }
-  find(selector) { return this.all().filter((e) => selector.split(",").some((s) => e.is(s))); }
-  querySelector(selector) { return this.find(selector)[0] || null; }
+  closest(selector) { for (let e = this; e; e = e.parent) if (e.matches(selector)) return e; return null; }
+  querySelectorAll(selector) { return this.all().filter((e) => e.matches(selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+// An event that goes up from an element, as a browser's; resolves when what listens is done.
+async function fire(target, type, more) {
+  const e = { type, target, detail: 1, clientX: 5, clientY: 5, preventDefault() {}, stopPropagation() { this.stopped = true; }, ...more };
+  for (let n = target; n && !e.stopped; n = n.parent) for (const f of [...(n.on[type] || [])]) await f({ ...e, currentTarget: n, preventDefault() {}, stopPropagation() { e.stopped = true; } });
 }
 
 // ---- a page with a server behind it -------------------------------------------------------------
 
+const PARTS = ["icons.js", "base.js", "layers.js", "app.js"];
+// The page's script as http.rs serves it: its words first.
+const asset = (name) => fs.readFileSync(path.join(__dirname, "assets", name), "utf8");
+const source = () => PARTS.slice(1).map(asset).join("");
+const script = () => `"use strict";\nconst WORDS = ${asset("words.json")};\n${PARTS.map(asset).join("")}`;
+
 function page(torrents, opts) {
-  const app = new Element("div");
-  const body = new Element("body");
+  const o1 = opts || {};
+  const body = new Element("body"), app = new Element("div"), html = new Element("html");
+  body.top = html.top = true;
   body.append(app);
+  const doc = {
+    body, documentElement: html, activeElement: body, getElementById: () => app, hidden: false, on: {},
+    createElement: (tag) => Object.assign(new Element(tag), { doc }), createElementNS: (_, tag) => Object.assign(new Element(tag), { doc }), createTextNode: (t) => new Text(t),
+    querySelector: (s) => body.querySelector(s), querySelectorAll: (s) => body.querySelectorAll(s),
+    addEventListener: (k, f) => { (doc.on[k] ||= []).push(f); }, removeEventListener: () => {}, execCommand: () => true,
+  };
   const calls = [];
   const timers = new Map();
+  const stored = new Map(Object.entries(o1.stored || {}));
   let timer = 0;
   const server = {
     status: {}, down: false,
-    prefs: { locale: "en", save_path: "D:\\Downloads", max_active_downloads: 3, max_ratio_enabled: true, max_ratio: 1.25, ...(opts || {}).prefs },
-    torrents,
+    prefs: { locale: "en", save_path: "D:\\Downloads", max_active_downloads: 3, max_ratio_enabled: true, max_ratio: 1.25, web_ui_username: "admin", ...o1.prefs },
+    torrents, look: o1.look || {}, state: {},
   };
   const answer = (url) => {
+    // `words?lang=hu`: a language the page itself does not have.
+    if (url.startsWith("words?")) return server.words ? [200, server.words] : [404, "Not Found"];
     const name = url.replace("api/v2/", "").split("?")[0];
     if (server.status[name] || server.status.all) return [server.status[name] || server.status.all, "Unauthorized"];
     if (server.answers && server.answers[name]) return [200, server.answers[name]];
     if (name === "app/version") return [200, "v5"];
-    if (name === "app/preferences") return [200, server.prefs];
+    if (name === "app/preferences") return [200, { ...server.prefs }];
+    if (name === "app/windowLook") return [200, server.look];
     if (name === "sync/maindata") {
-      return [200, { rid: 1, full_update: true, torrents: server.torrents, categories: { films: {}, tv: {} }, tags: ["a", "b", "c"], server_state: {} }];
+      return [200, JSON.parse(JSON.stringify({ rid: 1, full_update: true, torrents: server.torrents, categories: { films: {}, tv: {} }, tags: ["a", "b", "c"], server_state: server.state }))];
     }
-    if (name === "torrents/properties") return [200, {}];
     if (name === "torrents/files") return [200, server.files || []];
+    if (name === "torrents/trackers") return [200, []];
+    if (name.startsWith("torrents/properties") || name.startsWith("transfer/") || name.startsWith("sync/")) return [200, {}];
     return [200, "Ok."];
   };
+  const media = (q) => ({ matches: q.includes("max-width") ? !!o1.phone : q.includes("coarse") ? !!o1.phone : q.includes("dark") ? !o1.light : false, addEventListener: () => {} });
   const context = vm.createContext({
-    Node, FormData, URLSearchParams, console, TypeError,
-    navigator: { language: (opts || {}).language || "en-US" },
-    document: {
-      body, documentElement: {}, getElementById: () => app,
-      createElement: (tag) => new Element(tag), createTextNode: (t) => new Text(t),
-      addEventListener: () => {}, removeEventListener: () => {},
-    },
+    Node, FormData, URLSearchParams, console, TypeError, performance, matchMedia: media, innerWidth: 1400, innerHeight: 100000,
+    navigator: { language: o1.language || "en-US", userAgent: "Windows" },
+    location: { host: "10.0.0.2:8080", hostname: "10.0.0.2" }, history: { state: null, pushState() {}, back() {} },
+    localStorage: { getItem: (k) => (stored.has(k) ? stored.get(k) : null), setItem: (k, v) => stored.set(k, v) },
+    getComputedStyle: () => ({ getPropertyValue: (k) => (k === "--text" ? "#161a22" : o1.light ? "#eef0f3" : "#1b1c1f") }),
+    requestAnimationFrame: (f) => f(), ResizeObserver: class { observe() {} disconnect() {} }, DOMRect: class { constructor(x, y) { Object.assign(this, { left: x, right: x, top: y, bottom: y, width: 0, height: 0 }); } },
+    addEventListener: () => {}, removeEventListener: () => {}, document: doc,
     setTimeout: (f, ms) => { timers.set(++timer, { f, ms }); return timer; },
     clearTimeout: (id) => timers.delete(id),
     fetch: async (url, o) => {
@@ -95,31 +165,41 @@ function page(torrents, opts) {
       };
     },
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "assets", "app.js"), "utf8"), context);
-  const settle = () => new Promise((done) => { setImmediate(() => setImmediate(() => setImmediate(done))); });
-  return {
-    app, body, calls, server, settle,
+  vm.runInContext(script(), context);
+  const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((done) => { setImmediate(done); }); };
+  const p = {
+    app, body, html, calls, server, settle, stored,
     js: (code) => vm.runInContext(code, context),
-    button: (label) => body.find("button").filter((b) => b.textContent === label).at(-1),
-    async click(label) { for (const f of this.button(label).on.click) f({}); await settle(); },
-    dialog: () => body.querySelector("form.dialog"),
-    async submit(form) {
-      for (const f of form.on.submit) await f({ preventDefault() {} });
+    // Chooses torrents, as with the mouse, and opens the pane.
+    choose(...hashes) { p.js(`S.sel = new Set(${JSON.stringify(hashes)}); S.open = true; render(true)`); },
+    dialog: () => body.querySelectorAll("dialog").at(-1) || null,
+    menu: () => body.querySelectorAll(".pop, dialog.menu").at(-1) || null,
+    // What is over the page goes first, as for a hand.
+    button: (label) => { const seen = (b) => { for (let e = b; e; e = e.parent) if (e.hidden || (!o1.phone && e.classList.contains("phone"))) return false; return true; }, l = body.querySelectorAll("button").filter((b) => (b.textContent === label || b.attrs["aria-label"] === label) && seen(b)); return l.filter((b) => b.closest("dialog, .pop")).at(-1) || l.at(-1); },
+    async click(label) { const b = p.button(label); assert.ok(b, `a button "${label}"`); if (!b.disabled) await (b.attrs.type === "submit" ? fire(b.closest("form"), "submit") : fire(b, "click")); await settle(); },
+    async submit(d) { await fire(d.querySelector("form"), "submit"); await settle(); },
+    // Lets the timers that wait no longer than this run out.
+    async wait(ms) {
+      const due = [...timers].filter(([, x]) => x.ms <= ms);
+      for (const [id, x] of due) { timers.delete(id); x.f(); }
       await settle();
     },
-    async tick() {
-      const due = [...timers];
-      timers.clear();
-      for (const [, t] of due) t.f();
-      await settle();
+    tick: () => p.wait(5000),
+    // Classic's table: { name: { column: text } }.
+    rows() {
+      const names = p.js("L.cols.map((c) => c[0])");
+      return Object.fromEntries(body.querySelectorAll("tr").filter((r) => r.of).map((r) => [r.of.name, Object.fromEntries(names.map((n) => [n, r.p[n].textContent.replaceAll("\u00a0", " ")]))]));
     },
+    side: () => Object.fromEntries(body.querySelectorAll(".nav .it").map((b) => b.children.slice(-2).map((e) => e.textContent))),
   };
+  return p;
 }
 
-const torrent = (name, more) => ({ name, state: "stalledUP", progress: 1, size: 1, tags: "", category: "", added_on: 1, ...more });
+const torrent = (name, more) => ({ name, state: "stalledUP", progress: 1, size: 1, ratio: 0, uploaded: 0, dlspeed: 0, upspeed: 0, eta: 8640000, tags: "", category: "", added_on: 1, ...more });
 const three = () => ({ h1: torrent("One", { tags: "a, b" }), h2: torrent("Two", { tags: "a, c", category: "tv" }), h3: torrent("Other", { tags: "a" }) });
+const nb = (s) => s.replaceAll("\u00a0", " ");
 
-const TABLES = "[T, STATES, WAITS, STARTUP]";
+const TABLES = "Object.values(TABLES)";
 
 const checks = {
   // Issue #23: the page in every language it has.
@@ -127,7 +207,7 @@ const checks = {
     const p = page({});
     await p.settle();
     // of each table: { en: { name: what it is }, ru: … }
-    const what = "(v) => typeof v === 'function' ? `a function of ${v.length}` : Array.isArray(v) ? `${v.filter(Boolean).length} words` : v.trim() ? 'a string' : 'nothing'";
+    const what = "(v) => typeof v === 'function' ? `a function of ${v.length}` : Array.isArray(v) ? (v.every(Boolean) ? 'the forms of a word' : 'nothing') : v.trim() ? 'a string' : 'nothing'";
     const tables = p.js(`${TABLES}.map((x) => Object.fromEntries(Object.entries(x).map(([l, words]) =>
       [l, Object.fromEntries(Object.entries(words).map(([k, v]) => [k, (${what})(v)]))])))`);
     const languages = Object.keys(tables[0]);
@@ -136,153 +216,203 @@ const checks = {
       assert.deepEqual(Object.keys(table), languages, "a table without one of the languages");
       for (const l of languages) assert.deepEqual(table[l], table.en, `${l} against en`);
     }
-    const source = fs.readFileSync(path.join(__dirname, "assets", "app.js"), "utf8");
-    const asked = [...source.matchAll(/\bt\("(\w+)"\)/g)].map((m) => m[1]);
+    const asked = [...source().matchAll(/\bt\("(\w+)"[,)]/g)].map((m) => m[1]);
     for (const k of new Set(asked)) assert.ok(k in tables[0].en, `t("${k}") has no words`);
-    assert.doesNotMatch(source, /\blang ===/, "words chosen past the tables");
+    for (const [name, table] of Object.entries(JSON.parse(asset("words.json")))) {
+      for (const [k, [en, ru]] of Object.entries(table)) {
+        const values = (s) => [...String(s).matchAll(/\{\w+\}/g)].map((m) => m[0]).sort();
+        assert.deepEqual(values(ru), values(en), `${name}.${k}: the same values in both languages`);
+      }
+    }
+    assert.doesNotMatch(source(), /\blang ===/, "words chosen past the tables");
   },
 
   // The whole page in a made-up language, every string of it in ‹marks›: words without them are
   // written in the code, and stay English in every language.
   async "nothing is said past the tables"() {
-    // Names without a letter: what has letters is the page's.
-    const p = page({
-      1: torrent("001", { hash: "1", size: 3e9, dlspeed: 5000, progress: 0.5, state: "downloading", eta: 100000, tags: "7", category: "8", bolttorrent_kind: "air", added_on: 0 }),
-      2: torrent("002", { hash: "2", state: "checkingResumeData", bolttorrent_waits: "load", tags: "7, 9", added_on: 0 }),
-      3: torrent("003", { hash: "3", state: "downloading", progress: 0.5, eta: 300, added_on: 0 }),
-    }, { prefs: { save_path: "/1" } });
-    await p.settle();
-    p.server.files = [{ index: 0, name: "1/2", size: 5, progress: 0.5, priority: 1, bolttorrent_check: "waiting" }, { index: 1, name: "3", size: 5, progress: 1, priority: 1 }];
-    p.server.answers = {
-      "torrents/properties": { save_path: "/1", total_size: 5e9, pieces_have: 1, pieces_num: 2, piece_size: 3, share_ratio: 1, seeds: 1, seeds_total: 2, peers: 3, peers_total: 4 },
-      "torrents/trackers": [{ url: "1", tier: 0, status: 2, num_seeds: 1, num_leeches: 1, msg: "" }],
-      "sync/torrentPeers": { peers: { 1: { ip: "1", port: 2, client: "3", connection: "", progress: 1, dl_speed: 5, up_speed: 5 } } },
-      "transfer/getSpeedLimits": {},
-    };
-    p.js(`for (const table of ${TABLES}) {
-      const mark = (v) => Array.isArray(v) ? v.map(mark) : typeof v === "function" ? (...a) => mark(v(...a)) : "‹" + v + "›";
-      table.zz = Object.fromEntries(Object.entries(table.en).map(([k, v]) => [k, k === "locale" ? v : mark(v)]));
-    }
-    lang = "zz"; layout(); S.server.bolt_startup = { step: "loading", done: 1, total: 2, eta: 50, waiting_to_load: 1 }`);
-    // The last ones are the server's categories and tags (`page`).
-    const names = ["BoltTorrent", "IP", "magnet:?xt=…\nhttps://…/file.torrent", "films", "tv", "a", "b", "c"];
     const past = new Set();
     let seen = 0;
-    const look = (where) => {
-      const texts = (e) => e instanceof Text ? [e.text]
-        : [e.attrs.placeholder, e.attrs.title, e.attrs["aria-label"], ...e.kids.flatMap(texts)];
-      for (const text of [p.app, p.body].flatMap(texts).filter(Boolean)) {
-        seen += text.includes("‹");
-        let rest = text;
-        while (rest !== (rest = rest.replace(/‹[^‹›]*›/g, "")));
-        if (/\p{L}/u.test(rest) && !names.includes(text)) past.add(`${where}: ${text}`);
-      }
-    };
-    for (const tab of ["general", "trackers", "peers", "files"]) {
-      p.js(`S.tab = "${tab}"; S.selected = new Set(["1"]); render(); renderDetails()`);
+    const functions = [...source().matchAll(/function (\w+(?:Dialog|Menu))\(/g)].map((m) => m[1]);
+    assert.ok(functions.length > 9, `the dialogs and menus are found by their names: ${functions}`);
+    for (const [look, phone] of [["classic", false], ["tablo", false], ["classic", true], ["tablo", true]]) {
+      // Names without a letter: what has letters is the page's.
+      const p = page({
+        1: torrent("001", { hash: "1", size: 3e9, dlspeed: 5000, progress: 0.5, state: "downloading", eta: 100000, tags: "7", category: "8", bolttorrent_kind: "air", added_on: 0, num_seeds: 3 }),
+        2: torrent("002", { hash: "2", state: "checkingResumeData", bolttorrent_waits: "load", tags: "7, 9", added_on: 0 }),
+        3: torrent("003", { hash: "3", state: "downloading", progress: 0.5, eta: 300, added_on: 0 }),
+        4: torrent("004", { hash: "4", state: "queuedDL", progress: 0, priority: 2, added_on: 0 }),
+        5: torrent("005", { hash: "5", state: "stoppedUP", stop_reason: "limit", ratio: 2, max_ratio: 2, added_on: 0 }),
+        6: torrent("006", { hash: "6", state: "stoppedDL", stop_reason: "low_disk", progress: 0.5, added_on: 0 }),
+        7: torrent("007", { hash: "7", state: "uploading", upspeed: 9000, added_on: 0 }),
+        8: torrent("008", { hash: "8", state: "missingFiles", added_on: 0 }),
+      }, { prefs: { save_path: "/1", bolttorrent_one_time_password: true, web_ui_username: "0" }, stored: { "bt-look": look }, phone });
       await p.settle();
-      look(tab);
-    }
-    const source = fs.readFileSync(path.join(__dirname, "assets", "app.js"), "utf8");
-    const dialogs = [...source.matchAll(/function (\w+Dialog)\(/g)].map((m) => m[1]);
-    assert.ok(dialogs.length > 8, "the dialogs are found by their names");
-    for (const d of dialogs) {
-      for (const chosen of [["1"], ["1", "2"]]) {
-        p.js(`S.selected = new Set(${JSON.stringify(chosen)}); render(); ${d}("1", "1/2")`);
-        await p.settle();
-        assert.ok(p.dialog(), `${d} opens a dialog`);
-        look(d);
-        p.dialog().parent.remove();
+      p.server.files = [{ index: 0, name: "1/2", size: 5, progress: 0.5, priority: 6, bolttorrent_check: "waiting" }, { index: 1, name: "3", size: 5, progress: 1, priority: 0 }];
+      p.server.answers = {
+        "torrents/properties": { save_path: "/1", total_size: 5e9, pieces_have: 1, pieces_num: 2, piece_size: 3, share_ratio: 1, seeds: 1, seeds_total: 2, peers: 3, peers_total: 4, comment: "5" },
+        "torrents/trackers": [0, 1, 2, 3, 4].map((status) => ({ url: "1", tier: 0, status, num_seeds: 1, num_leeches: 1, msg: "" })),
+        "sync/torrentPeers": { peers: { 1: { ip: "1", port: 2, client: "3", connection: "", progress: 1, dl_speed: 5, up_speed: 5 } } },
+        "transfer/getSpeedLimits": { dl_limit: 1024 },
+      };
+      p.js(`{
+        const mark = (v) => Array.isArray(v) ? v.map(mark) : "‹" + v + "›";
+        learn("zz", "en-US", (table, k) => mark(WORDS[table][k][0]), FORMS.en);
       }
+      lang = "zz"; layout(); S.server.connection_status = "firewalled"; S.server.dl_rate_limit = 5000`);
+      // Not words, and the names the server gave (`page`).
+      const names = ["BoltTorrent", "IP", "DHT:", "UPnP, NAT-PMP", "films", "tv", "a", "b", "c", "10.0.0.2:8080", "Esc", "Delete"];
+      const looked = (where) => {
+        // A date's own words come from the browser, in the language it is given.
+        const texts = (e) => (e instanceof Text ? [e.text] : [e.attrs.placeholder, e.attrs.title, e.attrs["aria-label"], e.attrs["data-tip"], ...e.kids.flatMap(texts)]);
+        for (const text of [p.body].flatMap(texts).filter(Boolean)) {
+          seen += text.includes("‹");
+          let rest = text;
+          while (rest !== (rest = rest.replace(/‹[^‹›]*›/g, "")));
+          if (/\p{L}/u.test(rest) && !names.includes(text) && !/^\w{3} \d+(, \d{2,4})?(, \d+:\d+.[AP]M)?$/.test(text)) past.add(`${look}${phone ? " phone" : ""}, ${where}: ${text}`);
+        }
+      };
+      for (const tab of ["general", "trackers", "peers", "files"]) {
+        p.js(`S.tab = "${tab}"`); p.choose("1"); await p.settle(); looked(tab);
+      }
+      for (const kind of ["zero", "none"]) { p.js(kind === "none" ? "S.query = '0000'; render(true)" : "S.all = []; render(true)"); looked(kind); p.js("S.query = ''; S.all = Object.values(S.torrents); render(true)"); }
+      for (const f of functions) {
+        for (const chosen of [["1"], ["1", "2"]]) {
+          p.choose(...chosen);
+          p.js(`{ const at = V.shell.querySelector("button"), many = chosen(); ({ renameFileDialog: () => renameFileDialog("1", "1/2"), moreMenu: () => moreMenu(at, many), speedMenu: () => speedMenu(at), labelMenu: () => labelMenu(at), sortMenu: () => sortMenu(at) }[${JSON.stringify(f)}] || (() => ${f}()))(); }`);
+          await p.settle();
+          const over = p.dialog() || p.menu();
+          assert.ok(over, `${f} opens something`);
+          looked(f);
+          p.js("popped = null");
+          for (const e of p.body.querySelectorAll("dialog, .pop")) e.remove();
+        }
+      }
+      p.js("S.trouble = t('lost'); render(true)"); looked("trouble");
+      p.js("S.trouble = ''; S.prefs = {}; S.server.bolt_startup = { step: 'loading', done: 1, total: 2, eta: 50, waiting_to_load: 1 }; render(true)"); looked("startup");
+      for (const s of ["door()", "showTrouble(t('lost'))"]) { p.js(s); looked(s); }
     }
-    for (const s of ["showLogin()", "showTrouble(t('lost'))"]) {
-      p.js(s);
-      look(s);
-    }
-    assert.ok(seen > 200, "the strings are marked");
+    assert.ok(seen > 800, "the strings are marked");
     assert.deepEqual([...past], []);
+  },
+
+  // A language with a file of languages/: the server has its words, and says which form a number takes.
+  async "a language the page does not have comes from the server"() {
+    const words = JSON.parse(asset("words.json"));
+    const own = Object.fromEntries(Object.entries(words).map(([name, table]) => [name,
+      Object.fromEntries(Object.entries(table).map(([k, [en]]) => [k, en]))]));
+    Object.assign(own.T, { removeDots: "Törlés…", removeMany: "{torrents} törlése?" });
+    own.COUNTS.torrents = ["torrent-egy", "torrent-sok"];
+    const forms = Array.from({ length: 200 }, (_, n) => (n % 100 === 1 ? 0 : 1)).join("");
+    const p = page(three(), { prefs: { locale: "hu" }, language: "hu-HU" });
+    p.server.words = { lang: "hu", forms, words: own };
+    await p.settle();
+    assert.ok(p.button("Törlés…"), "its words");
+    const ask = (n) => nb(p.js(`t("removeMany", { torrents: count("torrents", ${n}) })`));
+    assert.deepEqual([1, 2, 301].map(ask), ["1 torrent-egy törlése?", "2 torrent-sok törlése?", "301 torrent-egy törlése?"]);
+    // Nobody translated it: English, and the page works.
+    const none = page(three(), { prefs: { locale: "xx" }, language: "xx" });
+    await none.settle();
+    assert.ok(none.button("Remove…"));
   },
 
   async "nothing happens to a torrent a filter hides"() {
     const p = page(three());
     await p.settle();
-    p.js("S.selected = new Set(Object.keys(S.torrents)); S.query = 'two'; render()");
-    await p.click("Remove");
+    p.choose("h1", "h2", "h3");
+    p.js("S.query = 'two'; render(true)");
+    await p.click("Remove…");
     const d = p.dialog();
-    assert.match(d.textContent, /Remove this torrent\?/);
+    assert.match(d.textContent, /Remove from the list\?/);
     assert.match(d.textContent, /Two/);
     assert.doesNotMatch(d.textContent, /One|Other/);
     // the list may change while the question is there: what it named is what goes
-    p.js("S.query = ''; render()");
+    p.js("S.query = ''; render(true)");
     await p.submit(d);
     assert.deepEqual(p.calls.at(-1), ["torrents/delete", { hashes: "h2", deleteFiles: "false" }]);
-    assert.deepEqual(p.js("[...S.selected].sort().join()"), "h1,h3");
-    p.js("S.query = 'one'; render()");
-    await p.click("Stop");
+    p.js("S.query = 'one'; render(true)");
+    // The others are still chosen, and hidden: nothing goes to them.
+    p.server.torrents.h1.state = "uploading";
+    await p.click("Pause");
     assert.deepEqual(p.calls.at(-1), ["torrents/stop", { hashes: "h1" }]);
     const before = p.calls.length;
-    p.js("S.query = 'nobody'; render()");
-    for (const b of ["Stop", "Remove", "Category…", "Tags…"]) await p.click(b);
+    p.js("S.query = 'nobody'; render(true); removeDialog(); categoryDialog(); tagsDialog(); recheck(chosen()); searchDht(chosen()); toggle(chosen()); moreMenu(V.more, chosen())");
+    await p.settle();
+    await p.wait(300);
     assert.equal(p.calls.length, before);
     assert.equal(p.dialog(), null);
+    for (const b of ["Pause", "Resume", "Remove…"]) assert.ok(p.button(b).disabled, b);
   },
 
   async "the question says how many and which"() {
     const many = Object.fromEntries([...Array(22)].map((_, i) => [`h${i}`, torrent(`Torrent ${i}`, { added_on: 100 - i })]));
     const p = page(many);
     await p.settle();
-    p.js("S.selected = new Set(Object.keys(S.torrents)); render()");
-    await p.click("Remove");
-    assert.match(p.dialog().textContent, /Remove 22 torrents\?Torrent 0Torrent 1Torrent 2Torrent 3Torrent 4and 17 more/);
+    p.choose(...Object.keys(many));
+    await p.click("Remove…");
+    assert.match(nb(p.dialog().textContent), /Remove 22 torrents\?Torrent 0Torrent 1Torrent 2Torrent 3Torrent 4and 17 more/);
     const ru = page(many, { prefs: { locale: "ru" } });
     await ru.settle();
-    ru.js("S.selected = new Set(Object.keys(S.torrents)); render()");
-    await ru.click("Убрать");
-    assert.match(ru.dialog().textContent, /Убрать 22 торрента\?/);
+    ru.choose(...Object.keys(many));
+    await ru.click("Убрать…");
+    assert.match(nb(ru.dialog().textContent), /Убрать 22 торрента\?/);
     for (const [n, word] of [[1, "торрент"], [3, "торрента"], [5, "торрентов"], [11, "торрентов"], [14, "торрентов"], [21, "торрент"], [112, "торрентов"]]) {
-      assert.equal(ru.js(`T.ru.removeMany(${n})`), `Убрать ${n} ${word}?`);
+      assert.equal(nb(ru.js(`t("removeMany", { torrents: count("torrents", ${n}) })`)), `Убрать ${n} ${word}?`);
     }
+    // With the files only when that was ticked, and the button says so.
+    const box = ru.dialog().querySelector("input");
+    box.checked = true;
+    await fire(box, "change");
+    assert.ok(ru.button("Удалить с файлами"));
+    await ru.submit(ru.dialog());
+    assert.equal(ru.calls.at(-1)[1].deleteFiles, "true");
+  },
+
+  // «Undo» puts back what the button did, to those it did it to.
+  async "a pause is taken back at once"() {
+    const p = page({ h1: torrent("Runs", { state: "uploading" }), h2: torrent("Stands", { state: "stoppedUP", stop_reason: "limit" }) });
+    await p.settle();
+    p.choose("h1", "h2");
+    await p.click("Pause");
+    assert.deepEqual(p.calls.at(-1), ["torrents/stop", { hashes: "h1" }]);
+    await p.click("Undo");
+    assert.deepEqual(p.calls.at(-1), ["torrents/start", { hashes: "h1" }], "the one that stood at its limit is left alone");
   },
 
   async "tags and category change only what was changed"() {
     const p = page(three());
     await p.settle();
-    p.js("S.selected = new Set(Object.keys(S.torrents)); render()");
-    await p.click("Tags…");
-    let d = p.dialog();
+    p.choose("h1", "h2", "h3");
+    const open = async (f) => { p.js(`${f}()`); await p.settle(); return p.dialog(); }, done = async (d) => { await p.submit(d); await p.wait(300); };
+    let d = await open("tagsDialog");
     const box = d.querySelector("input");
     assert.equal(box.value, "a", "what all three have");
     assert.match(d.textContent, /Some of them have other tags/);
     let before = p.calls.length;
-    await p.submit(d);
-    assert.equal(p.calls.length, before, "OK without a change sends nothing");
-    await p.click("Tags…");
-    d = p.dialog();
+    await done(d);
+    assert.equal(p.calls.length, before, "Done without a change sends nothing");
+    d = await open("tagsDialog");
     d.querySelector("input").value = "d, e , d";
-    await p.submit(d);
-    const all = p.js("chosen().map((x) => x.hash).join('|')");
+    await done(d);
+    const all = p.js("hashesOf(chosen())");
     assert.deepEqual(p.calls.slice(-2), [["torrents/addTags", { hashes: all, tags: "d,e" }], ["torrents/removeTags", { hashes: all, tags: "a" }]]);
 
-    await p.click("Category…");
-    d = p.dialog();
+    d = await open("categoryDialog");
     before = p.calls.length;
     assert.match(d.textContent, /Different: leave as they are/);
-    await p.submit(d);
+    await done(d);
     assert.equal(p.calls.length, before);
-    await p.click("Category…");
-    d = p.dialog();
-    const films = d.find("option").find((o) => o.textContent === "films");
-    d.querySelector("select").value = films.value;
-    await p.submit(d);
+    d = await open("categoryDialog");
+    const option = (text) => d.querySelectorAll("option").find((o) => o.textContent === text).value;
+    d.querySelector("select").value = option("films");
+    await done(d);
     assert.deepEqual(p.calls.at(-1), ["torrents/setCategory", { hashes: all, category: "films" }]);
     // one torrent: its own category stands there, and "None" can be chosen
-    p.js("S.selected = new Set(['h2']); render()");
-    await p.click("Category…");
-    d = p.dialog();
+    p.choose("h2");
+    d = await open("categoryDialog");
     const select = d.querySelector("select");
-    assert.equal(d.find("option").find((o) => o.value === select.value).textContent, "tv");
-    select.value = d.find("option").find((o) => o.textContent === "None").value;
-    await p.submit(d);
+    assert.equal(select.value, option("tv"));
+    select.value = option("None");
+    await done(d);
     assert.deepEqual(p.calls.at(-1), ["torrents/setCategory", { hashes: "h2", category: "" }]);
   },
 
@@ -290,83 +420,157 @@ const checks = {
     const p = page(three());
     await p.settle();
     for (const [folder, sent] of [["D:\\Downloads", undefined], ["E:\\Films", "E:\\Films"], ["", undefined]]) {
-      await p.click("Add");
+      await p.click("Add torrent");
       const d = p.dialog();
-      d.querySelector("textarea").value = "magnet:?xt=urn:btih:aa";
-      d.find("input").find((i) => i.value === "D:\\Downloads").value = folder;
+      assert.ok(p.button("Download").disabled, "nothing to download yet");
+      const links = d.querySelector("textarea");
+      links.value = "magnet:?xt=urn:btih:aa";
+      await fire(links, "input");
+      await p.click("Change");
+      d.querySelectorAll("input").find((i) => i.value === "D:\\Downloads").value = folder;
       await p.submit(d);
-      const [call, data] = p.calls.at(-1);
+      const [call, data] = p.calls.filter(([c]) => c === "torrents/add").at(-1);
       assert.equal(call, "torrents/add");
       assert.equal(data.savepath, sent);
+      assert.deepEqual([data.stopped, data.skip_checking, data.sequentialDownload], ["false", "false", "false"]);
+      await p.wait(300);
     }
   },
 
-  async "settings can be saved with any ratio and without a limit"() {
+  async "a dialog stays and tells why the server said no"() {
     const p = page(three());
     await p.settle();
-    await p.click("Settings");
-    let d = p.dialog();
-    const numbers = () => d.find("input").filter((i) => i.attrs.type === "number");
-    let [active, ratio] = numbers();
-    assert.deepEqual([active.value, active.attrs.min, active.attrs.required], ["3", "1", ""]);
-    assert.deepEqual([ratio.value, ratio.attrs.step], ["1.25", "any"]);
-    active.value = "5";
+    await p.click("Add torrent");
+    const d = p.dialog(), links = d.querySelector("textarea");
+    links.value = "nonsense";
+    await fire(links, "input");
+    p.server.status = { "torrents/add": 415 };
     await p.submit(d);
-    let json = JSON.parse(p.calls.at(-1)[1].json);
-    assert.deepEqual([json.max_active_downloads, json.max_ratio], [5, 1.25]);
+    await p.wait(300);
+    assert.equal(p.dialog(), d);
+    assert.match(d.querySelector(".fault").textContent, /Unauthorized/);
+    assert.equal(links.value, "nonsense", "what was typed is still there");
+    assert.ok(!p.button("Download").disabled);
+  },
+
+  async "every setting is saved by itself, with any ratio and without a limit"() {
+    const p = page(three());
+    await p.settle();
+    const open = async () => { for (const d of p.body.querySelectorAll("dialog")) d.remove(); await p.click("Settings"); return p.dialog(); };
+    const saved = () => JSON.parse(p.calls.filter(([c]) => c === "app/setPreferences").at(-1)[1].json);
+    const box = (d, label) => d.querySelectorAll("input").find((i) => i.attrs["aria-label"] === label);
+    const type = async (i, v) => { i.value = v; await fire(i, "change"); await p.settle(); };
+    let d = await open(), active = box(d, "Downloads at once"), ratio = box(d, "Seed up to");
+    assert.deepEqual([active.value, ratio.value], ["3", "1.25"]);
+    await type(active, "5");
+    assert.deepEqual(saved(), { max_active_downloads: 5 }, "nothing but what was changed");
+    await type(ratio, "0,75");
+    assert.deepEqual(saved(), { max_ratio_enabled: true, max_ratio: 0.75 });
+    await type(ratio, "");
+    assert.deepEqual(saved(), { max_ratio_enabled: false, max_ratio: -1 });
+    await p.click("Undo");
+    assert.deepEqual(saved(), { max_ratio_enabled: true, max_ratio: 0.75 });
+    // What is no number, or too much of one, goes nowhere and says why.
+    const before = p.calls.length;
+    for (const [v, word] of [["", /Type a number/], ["many", /Type a number/], ["1.5", /Type a number/], ["0", /From 1 to 1000/]]) { await type(active, v); assert.equal(active.attrs["aria-invalid"], "true"); assert.match(d.textContent, word, v); }
+    assert.equal(p.calls.length, before);
     p.server.prefs.max_active_downloads = -1;
-    await p.click("Settings");
-    d = p.dialog();
-    [active] = numbers();
-    assert.deepEqual([active.value, active.attrs.required], ["", undefined]);
-    await p.submit(d);
-    json = JSON.parse(p.calls.at(-1)[1].json);
-    assert.equal("max_active_downloads" in json, false);
+    d = await open();
+    active = box(d, "Downloads at once");
+    assert.deepEqual([active.value, active.attrs.placeholder], ["", "∞"], "no limit");
+    const dht = d.querySelectorAll('input[type="checkbox"]')[2];
+    dht.checked = true;
+    await fire(dht, "change");
+    await p.settle();
+    assert.deepEqual(saved(), { dht: true });
+  },
+
+  async "the name and the password of the page are set in its settings"() {
+    const p = page(three(), { prefs: { bolttorrent_one_time_password: true } });
+    await p.settle();
+    await p.click("Set a password");
+    const d = p.dialog(), forms = d.querySelectorAll("form"), pass = d.querySelector('input[type="password"]');
+    assert.match(d.textContent, /made for this run only/);
+    pass.value = "short";
+    await fire(forms[1], "submit");
+    assert.equal(p.calls.length, 0, "too short");
+    pass.value = " my own pass ";
+    await fire(forms[1], "submit");
+    await p.settle();
+    assert.deepEqual(JSON.parse(p.calls.at(-1)[1].json), { web_ui_password: " my own pass " }, "as it was typed, and nothing else");
+    assert.ok(p.app.querySelector(".door form"), "everybody signs in again");
+
+    const q = page(three());
+    await q.settle();
+    assert.equal(q.button("Set a password"), undefined);
+    await q.click("Settings");
+    assert.doesNotMatch(q.dialog().textContent, /made for this run only/);
+    const f = q.dialog().querySelectorAll("form")[0], user = f.querySelector("input");
+    await fire(f, "submit");
+    assert.equal(q.calls.length, 0, "the same name");
+    user.value = " seeder ";
+    await fire(f, "submit");
+    await q.settle();
+    assert.deepEqual(JSON.parse(q.calls.at(-1)[1].json), { web_ui_username: "seeder" });
+  },
+
+  async "the page keeps the browser's language until one is chosen"() {
+    for (const [prefs, stop] of [
+      [{ locale: "en", bolttorrent_locale_chosen: false }, "Пауза"],
+      [{ locale: "en", bolttorrent_locale_chosen: true }, "Pause"],
+      [{ locale: "en" }, "Pause"],
+    ]) {
+      const p = page(three(), { prefs, language: "ru-RU" });
+      await p.settle();
+      assert.ok(p.button(stop), JSON.stringify(prefs));
+    }
   },
 
   async "the page says that nobody answers, and goes on"() {
-    const p = page(three());
+    const p = page({ h1: torrent("Runs", { state: "downloading", progress: 0.5, dlspeed: 5000 }) });
     await p.settle();
-    const status = () => p.app.querySelector("footer.status").textContent;
-    assert.match(status(), /DHT nodes/);
+    const said = () => p.app.querySelector(".strips").textContent;
+    assert.equal(said(), "");
+    p.choose("h1");
     p.server.down = true;
     await p.tick();
-    assert.match(status(), /^BoltTorrent doesn't answer/);
+    assert.match(said(), /^BoltTorrent doesn't answer/);
+    assert.equal(p.rows().Runs.dlspeed, "—", "a speed from before would look like a live one");
+    assert.ok(p.button("Add torrent").disabled && p.button("Pause").disabled);
     p.server.down = false;
-    await p.tick();
-    assert.match(status(), /DHT nodes/);
+    await p.click("Check now");
+    assert.equal(said(), "");
+    assert.equal(p.rows().Runs.dlspeed, "4.9 KB/s");
     // refused as another site's (a proxy that is not set up): its own words, not an empty list
     p.server.status.all = 401;
     await p.tick();
-    assert.match(status(), /^BoltTorrent refused this page/);
+    assert.match(said(), /^BoltTorrent refused this page/);
     const q = page(three());
     q.server.status.all = 401;
     await q.settle();
     assert.match(q.app.textContent, /BoltTorrent refused this page/);
     q.server.status = {};
     await q.tick();
-    assert.ok(q.app.querySelector("footer.status"), "and it begins once it is let in");
+    assert.ok(q.app.querySelector(".status"), "and it begins once it is let in");
   },
 
   async "a check says how far it read, one waiting for it says no percent"() {
     const p = page({
-      h1: torrent("Waits", { state: "checkingResumeData", progress: 0, eta: 8640000, bolttorrent_waits: "check" }),
-      h2: torrent("Read", { state: "checkingDL", progress: 0.375, eta: 8640000 }),
+      h1: torrent("Waits", { state: "checkingResumeData", progress: 0, bolttorrent_waits: "check" }),
+      h2: torrent("Read", { state: "checkingDL", progress: 0.375 }),
       h3: torrent("Here", { state: "stalledDL", progress: 0.5, eta: 600 }),
-      h4: torrent("Cut", { state: "stoppedDL", progress: 0, eta: 8640000, bolttorrent_check_paused: true }),
+      h4: torrent("Cut", { state: "stoppedDL", progress: 0, bolttorrent_check_paused: true }),
     }, { prefs: { locale: "ru" } });
     await p.settle();
-    const row = (name) => p.app.find("tr").find((r) => r.kids[0] && r.kids[0].textContent === name);
-    const cells = (name) => row(name).kids.map((c) => c.textContent);
-    assert.deepEqual(cells("Waits").slice(2, 4), ["—", "Ждёт проверки"]);
-    assert.equal(cells("Waits")[6], "", "no time left while it waits");
-    assert.deepEqual(cells("Read").slice(2, 4), [" 37,5 %", "Проверка"]);
-    assert.ok(row("Read").find("span.bar")[0].className.includes("check"));
-    assert.equal(cells("Read")[6], "");
-    assert.deepEqual([cells("Here")[2], cells("Here")[6]], [" 50,0 %", "10 мин"]);
+    const told = (q, name) => { const r = q.rows()[name]; return [r.progress, r.state, r.eta]; };
+    assert.deepEqual(told(p, "Waits"), ["—", "Ждёт проверки", "—"], "no time left while it waits");
+    assert.deepEqual(told(p, "Read"), ["37,5 %", "Проверка", "—"]);
+    const bar = (name) => p.body.querySelectorAll("tr").find((r) => r.of && r.of.name === name).querySelector(".line").className;
+    assert.match(bar("Read"), /check/);
+    assert.doesNotMatch(bar("Here"), /check/);
+    assert.deepEqual(told(p, "Here"), ["50,0 %", "Ждёт пиров", "10 мин"]);
     // its check paused midway: no 0 %, it says so
-    assert.deepEqual(cells("Cut").slice(2, 4), ["—", "Проверка на паузе"]);
-    assert.equal(cells("Cut")[6], "");
+    assert.deepEqual(told(p, "Cut"), ["—", "Проверка на паузе", "—"]);
     // one that downloads what is missing while the rest waits for its check says both, and what
     // is here for sure (issue #32)
     const part = { progress: 0.2, eta: 600, bolttorrent_unchecked: 5 * 1024 * 1024 };
@@ -378,16 +582,22 @@ const checks = {
       h5: torrent("Stands", { state: "stoppedDL", ...part }),
     }, { prefs: { locale: "ru" } });
     await q.settle();
-    const told = (name) => q.app.find("tr").find((r) => r.kids[0] && r.kids[0].textContent === name)
-      .kids.slice(2, 4).map((c) => c.textContent);
-    assert.deepEqual(told("Waits"), [" 20,0 %", "Загружается, 5,0 МБ ждут проверки"]);
-    assert.deepEqual(told("Read"), [" 20,0 %", "Ждёт пиров, проверка файлов 34 %"]);
-    assert.deepEqual(told("Only"), [" 20,0 %", "Проверка 34 %"]);
-    assert.deepEqual(told("Last"), [" 20,0 %", "Ждёт проверки"]);
-    assert.deepEqual(told("Stands"), [" 20,0 %", "Остановлен, 5,0 МБ ещё не проверено"]);
+    const both = (name) => told(q, name).slice(0, 2);
+    assert.deepEqual(both("Waits"), ["20,0 %", "Качается, 5,0 МБ ждут проверки"]);
+    assert.deepEqual(both("Read"), ["20,0 %", "Ждёт пиров, проверка файлов 34 %"]);
+    assert.deepEqual(both("Only"), ["20,0 %", "Проверка 34 %"]);
+    assert.deepEqual(both("Last"), ["20,0 %", "Ждёт проверки"]);
+    assert.deepEqual(both("Stands"), ["20,0 %", "Остановлен, 5,0 МБ ещё не проверено"]);
+    // Tablo's rows and a phone's say it too.
+    for (const more of [{}, { phone: true }]) {
+      const w = page({ h1: torrent("Waits", { state: "downloading", ...part }), h2: torrent("Cut", { state: "stoppedDL", progress: 0, bolttorrent_check_paused: true }) }, { prefs: { locale: "ru" }, stored: { "bt-look": "tablo" }, ...more });
+      await w.settle();
+      const row = (name) => nb(w.body.querySelectorAll(".row").find((r) => r.of.name === name).textContent);
+      assert.match(row("Waits"), /Качается, 5,0 МБ ждут проверки/);
+      assert.match(row("Cut"), /Проверка на паузе—/);
+    }
     // the side's «Checking» holds both
-    const side = p.app.find("div.item").map((i) => i.textContent);
-    assert.ok(side.includes("Проверяются2"), side.join("|"));
+    assert.equal(p.side()["Проверяются"], "2");
     // the files of one being checked say where the check is with each
     p.server.files = [
       { index: 0, name: "a.mkv", size: 10, progress: 0.93, priority: 1, bolttorrent_check: "checked" },
@@ -396,10 +606,11 @@ const checks = {
       { index: 3, name: "d.mkv", size: 10, progress: 0, priority: 1, bolttorrent_check: "unreadable" },
       { index: 4, name: "e.mkv", size: 10, progress: 1, priority: 1 },
     ];
-    p.js("S.selected = new Set(['h2']); S.tab = 'files'; renderDetails()");
+    p.js("S.tab = 'files'");
+    p.choose("h2");
     await p.settle();
-    const shares = p.app.querySelector("section.details").find("tr").slice(1).map((r) => r.kids[2].textContent);
-    assert.deepEqual(shares, ["93,0 %", "проверяется", "ждёт", "не читается", "100,0 %"]);
+    const shares = p.body.querySelectorAll(".sheet1 tr").slice(1).map((r) => nb(r.children[1].textContent));
+    assert.deepEqual(shares, ["93 %", "проверяется", "ждёт", "не читается", "100 %"]);
   },
 
   // Issue #39: a stopped torrent says why it is (`stop_reason`), and its hint the whole of it; a
@@ -419,57 +630,74 @@ const checks = {
     const read = async (locale) => {
       const p = list(locale);
       await p.settle();
-      p.js("S.categories.films = { ratio_limit: 3, seeding_time_limit: -2 }; render()");
-      const rows = p.app.find("tr").slice(1);
-      const states = rows.map((r) => [r.kids[0].textContent, r.kids[3].kids[0]]);
-      return { p, said: Object.fromEntries(states.map(([name, e]) => [name, [e.textContent, e.attrs.title]])) };
+      p.js("S.categories.films = { ratio_limit: 3, seeding_time_limit: -2 }; render(true)");
+      const rows = p.body.querySelectorAll("tr").filter((r) => r.of);
+      return { p, said: Object.fromEntries(rows.map((r) => [r.of.name, [r.p.word.textContent, r.p.word.attrs.title]])) };
     };
     const { said: en } = await read("en");
     assert.deepEqual(en.limit, ["Limit reached", "Ratio 3.00 of 3.00 (from the category “films”), seeded 7d 0h of 7d 0h"]);
     assert.deepEqual(en.idle, ["Limit reached", "Nothing sent for 2h 0m"]);
     assert.deepEqual(en.raised, ["Limit reached", "The limit it stopped at has changed since"]);
-    assert.deepEqual(en.older, ["Stopped", ""]);
+    assert.deepEqual(en.older, ["Stopped", "Stopped"]);
     const { p, said: ru } = await read("ru");
-    assert.deepEqual(ru.limit, ["Лимит достигнут", "Рейтинг 3,00 из 3,00 (из категории «films»), раздавался 7 д 0 ч из 7 д 0 ч"]);
+    assert.deepEqual(ru.limit, ["Предел достигнут", "Рейтинг 3,00 из 3,00 (из категории «films»), раздавался 7 д 0 ч из 7 д 0 ч"]);
     for (const said of [en, ru]) {
       const words = ["limit", "user", "pause_all", "session", "low_disk", "partial_files", "older"].map((k) => said[k][0]);
       assert.equal(new Set(words).size, words.length, words.join("|"));
       assert.ok(!words.some((w) => /Completed|Завершён|Готов/.test(w)));
     }
-    const side = p.app.find("div.item").map((i) => i.textContent);
-    assert.ok(side.includes("Завершены7") && side.includes("Остановлены9"), side.join("|"));
+    const side = p.side();
+    assert.deepEqual([side["Завершены"], side["Остановлены"]], ["7", "9"]);
   },
 
   async "a late answer does not wipe the sign-in form"() {
     const p = page(three());
     await p.settle();
-    p.js("S.selected = new Set(['h1']); renderDetails()");
+    p.choose("h1");
     await p.settle();
     await p.click("Sign out");
-    const form = p.app.querySelector("form.login");
-    form.find("input")[1].value = "half a passw";
+    const form = p.app.querySelector(".door form");
+    form.querySelectorAll("input")[1].value = "half a passw";
     p.server.status = { "torrents/properties": 403, "sync/maindata": 403 };
-    p.js("renderDetails(); tick()");
+    p.js("tick()");
     await p.settle();
     await p.tick();
-    assert.equal(p.app.querySelector("form.login"), form);
-    assert.equal(form.find("input")[1].value, "half a passw");
+    assert.equal(p.app.querySelector(".door form"), form);
+    assert.equal(form.querySelectorAll("input")[1].value, "half a passw");
+    // Nothing is asked of a box that is empty, and a wrong password says so until the next letter.
+    const box = form.querySelectorAll("input")[1], say = () => form.querySelector(".say").textContent, asked = () => p.calls.filter(([c]) => c === "auth/login").length;
+    box.value = "";
+    await fire(form, "submit");
+    assert.deepEqual([say(), asked()], ["Type the password", 0]);
+    await fire(box, "input");
+    assert.equal(say(), "");
+    p.server.status = { "auth/login": 403 };
+    box.value = "x";
+    await fire(form, "submit");
+    assert.match(say(), /this address is banned/);
+    p.server.status = {};
+    await fire(form, "submit");
+    await p.settle();
+    assert.ok(p.app.querySelector(".table"), "and in");
   },
+
   async "a long start shows its step and how far it got, then goes"() {
     const p = page(three());
     await p.settle();
+    const part = () => { const s = p.app.querySelector(".startup"); return s && [s.querySelector("b").textContent, s.querySelector(".t2").textContent, s.querySelector(".line")]; };
     p.js(`S.server.bolt_startup = { step: "loading", done: 1250, total: 5000, progress: 0.25, eta: 900,
       current: "Ubuntu", waiting_to_load: 3750, waiting_for_check: 0, checking: 0, ready: 1100, seeding: 136 };
       render()`);
-    const part = p.app.querySelector("span.startup");
-    assert.equal(part.textContent, "Loading torrents 1250 / 5000 · 25%");
-    assert.equal(part.attrs.title, "15m left\nnow: Ubuntu\nwaiting to load 3750 · ready 1100 · seeding 136");
-    assert.equal(part.querySelector("progress").value, "0.25");
+    let [text, more, line] = part();
+    assert.equal(text, "Loading torrents 1250 / 5000 · 25%");
+    assert.equal(more, "15m left · now: Ubuntu · waiting to load 3750 · ready 1100 · seeding 136");
+    assert.equal(line.firstChild.attrs.style, "--v:25.0");
     p.js(`S.server.bolt_startup = { step: "opening", done: 0, total: 5000, progress: 0 }; render()`);
-    assert.equal(p.app.querySelector("span.startup").textContent, "Opening the network…");
+    [text, more, line] = part();
+    assert.deepEqual([text, more, line.hidden], ["Opening the network…", "", true]);
     p.js("S.server.bolt_startup = null; render()");
-    assert.equal(p.app.querySelector("span.startup"), null);
-    assert.doesNotMatch(p.js("V.status.textContent"), /null/);
+    assert.equal(part(), null);
+    assert.doesNotMatch(p.body.textContent, /null|undefined|NaN/);
   },
 
   // Issue #24: «Ждёт загрузки» and «Загружаем торренты» read as downloading; a torrent not opened
@@ -482,24 +710,53 @@ const checks = {
       h4: torrent("Checked now", { state: "checkingUP", progress: 0.4 }),
     }, { prefs: { locale: "ru" } });
     await p.settle();
-    const row = (name) => p.app.find("tr").find((r) => r.kids[0] && r.kids[0].textContent === name);
-    const cells = (name) => row(name).kids.map((c) => c.textContent);
-    assert.deepEqual(cells("Done, not open").slice(2, 4), [" 100,0 %", "Ещё не открыт"]);
-    assert.deepEqual(cells("Half, not open").slice(2, 4), ["—", "Ещё не открыт"]);
-    const state = cells("Half, not open")[3];
-    const side = p.app.find("div.item").map((i) => i.textContent);
-    assert.ok(side.includes("Завершены1"), side.join("|"));
-    assert.ok(side.includes("Проверяются3"), side.join("|"));
-    p.js("S.filter = 'completed'; render()");
-    assert.deepEqual(p.js("visible().map((x) => x.name)"), ["Opened"]);
+    const cells = (name) => { const r = p.rows()[name]; return [r.progress, r.state]; };
+    assert.deepEqual(cells("Done, not open"), ["100 %", "Ещё не открыт"]);
+    assert.deepEqual(cells("Half, not open"), ["—", "Ещё не открыт"]);
+    const state = cells("Half, not open")[1], side = p.side();
+    assert.deepEqual([side["Завершены"], side["Проверяются"]], ["1", "3"]);
+    p.js("S.filter = 'completed'; render(true)");
+    assert.deepEqual(Object.keys(p.rows()), ["Opened"]);
     p.js(`S.server.bolt_startup = { step: "loading", done: 65, total: 3164, progress: 0.02, waiting_to_load: 3099 };
       render()`);
-    const part = p.app.querySelector("span.startup");
-    assert.equal(part.textContent, "Открываем торренты 65 / 3164 · 2%");
-    assert.equal(part.attrs.title, "ещё не открыты 3099");
-    for (const words of [part.textContent, part.attrs.title, state]) {
-      assert.doesNotMatch(words, /загру/i);
-    }
+    const strip = p.app.querySelector(".startup"), text = strip.querySelector("b").textContent, more = strip.querySelector(".t2").textContent;
+    assert.equal(text, "Открываем торренты 65 / 3164 · 2%");
+    assert.equal(more, "ещё не открыты 3099");
+    for (const words of [text, more, state]) assert.doesNotMatch(words, /загру/i);
+  },
+
+  // The rows are the same elements from one answer to the next: a hover, a focus and text being selected outlive it.
+  async "new numbers are written where they stand"() {
+    const p = page({ h1: torrent("Runs", { state: "downloading", progress: 0.5, dlspeed: 5000 }), h2: torrent("Other") });
+    await p.settle();
+    p.choose("h1");
+    await p.settle();
+    const row = () => p.body.querySelectorAll("tr").find((r) => r.of && r.of.name === "Runs"), was = row(), pane = p.body.querySelector(".facts"), said = p.rows().Runs;
+    p.server.torrents.h1.dlspeed = 9000; p.server.torrents.h1.progress = 0.6;
+    await p.tick();
+    assert.equal(row(), was);
+    assert.equal(p.body.querySelector(".facts"), pane);
+    assert.notDeepEqual(p.rows().Runs, said);
+    // One that is gone leaves the list, the choice and the pane.
+    delete p.server.torrents.h1;
+    await p.tick();
+    assert.deepEqual(Object.keys(p.rows()), ["Other"]);
+    assert.equal(p.js("S.sel.size"), 0);
+    assert.equal(p.app.querySelector(".body.open"), null);
+  },
+
+  // The look is this browser's; its colours are those chosen in the program's window.
+  async "the page takes the window's themes"() {
+    const look = { classic_dark: "fjord", tablo_dark: "graphite", tablo_light: "chalk", tablo_accent: "#e4f21a" };
+    const at = async (more) => { const p = page(three(), { look, ...more }); await p.settle(); return p; }, of = (p) => [p.html.attrs["data-look"], p.html.attrs["data-palette"], p.html.style["--accent"], p.html.style["--accent-ink"]];
+    const p = await at({});
+    assert.deepEqual(of(p), ["classic", "fjord", undefined, undefined], "Classic is the first");
+    await p.click("Tablo");
+    assert.deepEqual(of(p).slice(0, 3), ["tablo", "graphite", "#e4f21a"]);
+    assert.equal(p.stored.get("bt-look"), "tablo");
+    // Lemon does not read on a light ground: it goes on a dark button, as in the window.
+    assert.deepEqual(of(await at({ light: true, stored: { "bt-look": "tablo" } })), ["tablo", "chalk", "#161a22", "#e4f21a"]);
+    assert.deepEqual(of(await at({ look: { tablo_dark: "no such" }, stored: { "bt-look": "tablo" } })), ["tablo", "night", undefined, undefined]);
   },
 };
 

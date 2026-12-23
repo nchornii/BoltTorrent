@@ -1,0 +1,11 @@
+/* The styles of the views that have a file of their own */
+@import './views/classic.css';
+@import './views/side.css';
+@import './views/palette.css';
+@import './views/remote.css';
+@import './views/table.css';
+@import './views/gate.css';
+@import './views/search.css';
+@import './views/settings.css';
+@import './views/stats.css';
+@import './views/fixes.css';

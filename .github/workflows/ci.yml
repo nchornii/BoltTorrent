@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       language_screenshots:
-        description: "Capture both looks in English and Russian at 960 x 640"
+        description: "Capture both looks in every language at 960 x 640"
         type: boolean
         default: false
   # the Release workflow runs the same checks on its tag
@@ -47,6 +47,14 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # The tag v2.8.0 holds a test that now and then hangs up before its answer is out (Windows, twice of three times).
+      # The program under test is the tag's; only this file of tests comes from the commit this workflow stands on.
+      - name: Take the corrected test
+        if: inputs.ref == 'v2.8.0'
+        run: |
+          git fetch --depth 1 origin ${{ github.sha }}
+          git checkout ${{ github.sha }} -- crates/bolttorrent_services/src/server_mode/tests.rs
+
       # The toolchain the code is checked with locally; bump it on purpose, so a new clippy lint
       # never turns CI red on its own.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
@@ -65,8 +73,27 @@ jobs:
       # - name: Format
       #   run: cargo fmt --all -- --check
 
+      # Three steps, and every test is in one of them. `fit` lays out each window and takes all the processors
+      # for minutes. Beside it, on a machine as small as this one, a test that goes by the real clock (an award
+      # that arrives, `polish_awards`) saw its first frame only after seconds and failed (2.7.0).
       - name: Test the app and the patched torrent libraries
-        run: cargo test --locked --workspace --no-fail-fast
+        run: >-
+          cargo test --locked --workspace --no-fail-fast -- --skip input_tests::fit:: --skip input_tests::polish_awards::
+
+      - name: Test what goes by the clock, one at a time
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --workspace --bin bolttorrent -- input_tests::polish_awards:: --test-threads=1
+
+      - name: Test that every text fits its place
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --workspace --bin bolttorrent -- input_tests::fit::
+
+      # The program the tests have just built, on this computer only: a first start, a download from a
+      # tracker of its own, every way to stop.
+      - name: Run the server without a window
+        run: python -I -X utf8 tools/server_smoke.py target/debug/bolttorrent-server.exe
 
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
@@ -87,6 +114,75 @@ jobs:
           path: ${{ runner.temp }}/languages
           if-no-files-found: error
           retention-days: 7
+
+  # A translation is one file, and a pull request with it needs an answer in minutes: is the file right, and
+  # what is wrong with it in plain words. No other job has to pass for that.
+  translations:
+    name: Translations
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: translations
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Read the files of languages/
+        run: cargo run --locked -q -p bolttorrent-words -- check
+
+      - name: Test how they are read
+        run: cargo test --locked -p bolttorrent-lang -p bolttorrent-words
+
+  # The window in the languages of languages/, laid out in full. A text that has no room there is told and
+  # stops nothing: whoever reviews the translation decides between a shorter word and a wider place.
+  translations-fit:
+    name: Translations fit the window
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      # Only when a file of languages/ changed: each language takes minutes to lay out.
+      - name: Which languages changed
+        id: changed
+        shell: bash
+        run: |
+          list=$(git diff --name-only HEAD^ HEAD -- 'languages/*.po' | sed 's|languages/||; s|\.po$||' | paste -sd, -)
+          echo "languages=$list" >> "$GITHUB_OUTPUT"
+          echo "Changed: ${list:-none}"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
+        if: steps.changed.outputs.languages != ''
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changed.outputs.languages != ''
+        with:
+          shared-key: windows
+          save-if: false
+
+      - name: Lay the window out in them
+        if: steps.changed.outputs.languages != ''
+        env:
+          BT_FIT_LANG: ${{ steps.changed.outputs.languages }}
+        run: cargo test --locked -p bolttorrent-desktop -- every_text_fits the_menus_fit
 
   web:
     name: Web UI in each language
@@ -129,6 +225,14 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # The tag v2.8.0 holds a test that now and then hangs up before its answer is out (Windows, twice of three times).
+      # The program under test is the tag's; only this file of tests comes from the commit this workflow stands on.
+      - name: Take the corrected test
+        if: inputs.ref == 'v2.8.0'
+        run: |
+          git fetch --depth 1 origin ${{ github.sha }}
+          git checkout ${{ github.sha }} -- crates/bolttorrent_services/src/server_mode/tests.rs
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
         with:
           toolchain: "1.100.0"
@@ -146,9 +250,174 @@ jobs:
           cargo test --locked --workspace $NOT_HERE --no-fail-fast --
           --skip multicast::tests::test_v4_received --skip multicast::tests::test_v6_received
           --skip multicast::tests::bind_multiple_same_port
+          --skip input_tests::fit:: --skip input_tests::polish_awards::
+
+      - name: Test what goes by the clock, one at a time
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --workspace $NOT_HERE --bin bolttorrent -- input_tests::polish_awards:: --test-threads=1
+
+      - name: Test that every text fits its place
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --workspace $NOT_HERE --bin bolttorrent -- input_tests::fit::
+
+      # Written on Windows and not seen on a Mac yet: it reports, and stops nothing. Take
+      # continue-on-error out once it has passed here.
+      - name: Run the server without a window
+        continue-on-error: true
+        run: python3 -I -X utf8 tools/server_smoke.py target/debug/bolttorrent-server
 
       - name: Clippy
         run: cargo clippy --locked --release --workspace $NOT_HERE --all-targets -- -D warnings
 
       - name: BoltTorrent.app
         run: tools/mac/build.sh
+
+  # Linux, side by side: a test that fails does not wait for the packages, and they do not wait for it.
+  linux:
+    name: Tests (Linux)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The runner's disk is small, and nobody steps through these programs.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # A program may take an hour here: the job's own limit is what stops one that hangs.
+      LIMIT: 3600
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # The tag v2.8.0 holds a test that now and then hangs up before its answer is out (Windows, twice of three times).
+      # The program under test is the tag's; only this file of tests comes from the commit this workflow stands on.
+      - name: Take the corrected test
+        if: inputs.ref == 'v2.8.0'
+        run: |
+          git fetch --depth 1 origin ${{ github.sha }}
+          git checkout ${{ github.sha }} -- crates/bolttorrent_services/src/server_mode/tests.rs
+
+      - name: System libraries
+        run: tools/linux/ci-setup.sh build
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The same three steps as on Windows, for the same reason.
+      - name: Test the app and the patched torrent libraries
+        run: >-
+          tools/linux/tests.sh -- --skip input_tests::fit:: --skip input_tests::polish_awards::
+
+      - name: Test what goes by the clock, one at a time
+        if: ${{ !cancelled() }}
+        env:
+          STEP: clock
+        run: >-
+          tools/linux/tests.sh --bin bolttorrent -- input_tests::polish_awards:: --test-threads=1
+
+      - name: Test that every text fits its place
+        if: ${{ !cancelled() }}
+        env:
+          STEP: fit
+        run: >-
+          tools/linux/tests.sh --bin bolttorrent -- input_tests::fit::
+
+      # The program the tests have just built: a first start, a download from a tracker of its own, every way to stop,
+      # and all of it without a home and without D-Bus.
+      - name: Run the server without a window
+        run: python3 -I -X utf8 tools/server_smoke.py target/debug/bolttorrent-server
+
+      - name: Keep what the tests said
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-of-linux
+          path: target/test-logs/**/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  linux-clippy:
+    name: Clippy (Linux)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # what only Windows has: the classic window, the installer, the Windows integration
+      NOT_HERE: --exclude bolttorrent --exclude bolttorrent-setup --exclude bolttorrent-winint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: System libraries
+        run: tools/linux/ci-setup.sh build
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-17
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        run: cargo clippy --locked --release --workspace $NOT_HERE --all-targets -- -D warnings
+
+  # As people get them: compiled in an old distribution, then started in others. The Release workflow does the same
+  # with its own files, so there this job has nothing to add.
+  linux-packages:
+    name: Packages (Linux, ${{ matrix.arch }})
+    if: >-
+      inputs.ref == '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, on: ubuntu-24.04 }
+          - { arch: arm64, on: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What packing takes
+        run: tools/linux/ci-setup.sh pack
+
+      # Without the last optimisations: they take the longest and change nothing about where it starts.
+      - name: Build the packages
+        run: tools/linux/build-packages.sh --local
+
+      - name: Start them in other distributions
+        run: tools/linux/check-packages.sh --out check
+
+      # The image for Docker, as a home server runs it. It goes nowhere: only a published release does
+      # (image.yml).
+      - name: Build the server's image
+        run: tools/linux/build-image.sh
+
+      - name: Run it
+        run: sudo tools/linux/check-image.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: packages-of-linux-${{ matrix.arch }}
+          path: |
+            dist/linux/bolttorrent-*
+            check
+          if-no-files-found: ignore
+          retention-days: 7

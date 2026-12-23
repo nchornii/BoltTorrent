@@ -11,101 +11,62 @@
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    menu::{PopupMenu, PopupMenuItem},
+    menu::PopupMenu,
 };
 use gpui_kit::{
-    Action, Anchor, AnyElement, Context, Div, Focusable as _, FontWeight, Hsla,
+    Action, Anchor, AnyElement, Context, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div, point,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     api::{AfterDone, Kind, SpeedMode, Torrent},
     app::{
-        AddTorrent, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRemote,
-        OpenRss, OpenSearch, OpenSettings, ShowAir, ShowIntake, ShowStats, ToggleMini, ToggleQuiet,
+        AddTorrent, BringBack, CycleTheme, FindTorrent, OpenCreate, OpenLog, OpenPalette, OpenRemote,
+        OpenRss, OpenSearch, OpenSettings, ShowAir, ShowIntake, ShowKeys, ShowStats, ToggleMini, ToggleQuiet,
     },
     brand,
+    chrome::Corners as _,
     i18n::L,
+    layout::PaneDock,
     prefs::Look,
-    theme::{self, Palette, glyph},
+    theme::{self, Palette},
     views::list::{
         actions::{
-            self as row_actions, AddFromClipboard, AddLinks, AddPeersTo, AfterDoneNothing,
+            self as row_actions, AddPeersTo, AfterDoneNothing,
             AfterDoneQuit, AfterDoneShutdown, AfterDoneSleep, CopyComment, CopyContentPath,
             CopyHash, CopyHashV2, CopyMagnet,
             CopyName, EditTorrents, ForceStart, LockWindow, OpenFolder, OpenQueueSettings,
             OpenSpeedSettings, PauseAll, PlayTorrent, QueueBottom, QueueTop, Reannounce, Recheck,
-            ResumeAll, SaveTorrentFile, LookForUpdates, SetLocation, ShowEvents, ShowHealth, SuperSeed, ToggleSession,
+            RenameTorrent, ResumeAll, SaveTorrentFile, LookForUpdates, ShowNews, SetLocation, ShowEvents, ShowHealth, SuperSeed, ToggleSession,
             OpenSearchPlugins, ReplaceTrackerAddress, UseFolder,
         },
-        menu::{can_force, can_order, can_super_seed, force_label, playable, super_seed_label},
+        dht_search::can_search_dht,
+        menu::{
+            can_force, can_mark_complete, can_order, can_super_seed, force_label, playable,
+            super_seed_label,
+        },
     },
+    views::update::{button, say::Say},
 };
 
 #[cfg(target_os = "macos")]
 pub mod mac;
 
 use super::{
-    About, AirSettings, ClassicView, InvertSelection, LookClassic, LookTablo, PauseSelected,
-    QueueDownSelected, QueueUpSelected, Quit, RemoveSelected, SelectAll, ShowBothNets, ShowKeys,
-    StartSelected, TogglePane, ToggleSide,
+    About, AirSettings, CheckFirst, ClassicView, DownloadRest, InvertSelection, LookClassic,
+    LookTablo, MarkComplete, PauseSelected, QueueDownSelected, QueueUpSelected, Quit,
+    RemoveSelected, ResetFilters, SearchDht, SelectAll, ShowBothNets, StartSelected,
+    SwapPaneDock, TogglePane, ToggleSide,
+    arrange::{Arrange, Node, Table},
 };
 
 
-/// Windows' minimize, maximize and close, through GPUI's window control areas (snap layouts
-/// included), as Tablo's title bar draws them. A Mac draws its own (`crate::chrome`).
-pub fn caption_buttons(p: &Palette, maximized: bool) -> Div {
-    if crate::chrome::captions() == 0. {
-        return div();
-    }
-    let cap = |id: &'static str, g: char, area: WindowControlArea, close: bool| {
-        let (hover_bg, hover_fg): (Hsla, Hsla) = if close {
-            (gpui_kit::rgb(0xc42b1c).into(), gpui_kit::white())
-        } else {
-            (p.raise_2, p.text)
-        };
-        div()
-            .id(id)
-            .w(px(theme::size::CAPTION_BUTTON))
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(p.text_2)
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .window_control_area(area)
-            .child(theme::caption_icon(g, 10.))
-    };
-    div()
-        .flex()
-        .flex_shrink_0()
-        .h_full()
-        .child(cap(
-            "cl-cap-min",
-            glyph::MINIMIZE,
-            WindowControlArea::Min,
-            false,
-        ))
-        .child(cap(
-            "cl-cap-max",
-            if maximized {
-                glyph::RESTORE
-            } else {
-                glyph::MAXIMIZE
-            },
-            WindowControlArea::Max,
-            false,
-        ))
-        .child(cap(
-            "cl-cap-close",
-            glyph::CLOSE,
-            WindowControlArea::Close,
-            true,
-        ))
-}
-
+/// Where the words of the title bar end (`ClassicView::probes`), and the air around the pill of a
+/// newer version.
+const TITLE_END: &str = "cl-title-end";
+const PILL_GAP: f32 = 8.;
 
 /// What the menus need to know when they open.
 #[derive(Clone)]
@@ -126,6 +87,8 @@ pub struct Now {
     can_start: bool,
     can_pause: bool,
     can_remove: bool,
+    /// Something that left the list can still come back.
+    gone: bool,
     /// The selected torrent can go up or down the queue; some target can go to its ends.
     can_up: bool,
     can_down: bool,
@@ -137,6 +100,10 @@ pub struct Now {
     after: AfterDone,
     /// The open tab's session is paused (Edit → Pause the session is ticked).
     session_paused: bool,
+    /// How Classic's table is arranged; none in Tablo.
+    table: Option<Table>,
+    /// What there is to say of a newer version: «Проверить обновления…» says it.
+    update: Say,
 }
 
 impl ClassicView {
@@ -168,6 +135,7 @@ impl ClassicView {
             can_start,
             can_pause,
             can_remove,
+            gone: m.last_gone(cx).is_some(),
             can_up,
             can_down,
             can_queue: targets
@@ -177,6 +145,8 @@ impl ClassicView {
             cursor,
             after: m.app.as_ref().map_or(AfterDone::Nothing, |a| a.after_done),
             session_paused: crate::views::session_ctl::session_paused(m),
+            table: Some(self.table_now(cx)),
+            update: m.update_say(),
         }
     }
 }
@@ -250,21 +220,27 @@ fn check(label: &str, on: bool, action: impl Action) -> Line {
     }
 }
 
+/// A line of the table's arrangement (`arrange`).
+fn arrange(node: Node) -> Line {
+    match node {
+        Node::Sep => Line::Sep,
+        Node::Check(label, on, change) => check(label, on, Arrange(change)),
+        Node::Sub(label, icon, nodes) => Line::Sub {
+            label: label.to_owned(),
+            icon,
+            lines: nodes.into_iter().map(arrange).collect(),
+        },
+    }
+}
+
 fn lines(which: Menu, n: &Now) -> Vec<Line> {
     let any = n.has_target;
     let t = n.cursor.as_ref();
     match which {
-        Menu::File => {
-            let mut v = vec![
-            item(L("Add torrent…", "Добавить торрент…"), "plus", AddTorrent),
+        Menu::File => vec![
+            item(L("Add torrent or link…", "Добавить торрент или ссылку…"), "plus", AddTorrent),
             item(
-                L("Add magnet link…", "Добавить магнет-ссылку…"),
-                "link",
-                AddFromClipboard,
-            ),
-            item(L("Add links…", "Добавить ссылки…"), "list-plus", AddLinks),
-            item(
-                L("Create torrent…", "Создать торрент…"),
+                L("Share a folder or file…", "Поделиться папкой или файлом…"),
                 "file-plus",
                 OpenCreate,
             ),
@@ -278,12 +254,12 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
             Line::Sep,
             item(L("RSS feeds…", "RSS-ленты…"), "rss", OpenRss),
             item(
-                L("Search torrents…", "Поиск торрентов…"),
+                L("Find torrents…", "Найти торрент…"),
                 "telescope",
                 OpenSearch,
             ),
             item(
-                L("Search plugins…", "Поисковые плагины…"),
+                L("Where to search…", "Где искать…"),
                 "puzzle",
                 OpenSearchPlugins,
             ),
@@ -294,16 +270,9 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
             ),
             Line::Sep,
             item(L("Quit", "Выход"), "power", Quit),
-            ];
-            // A page is closed as any other: the server goes on without it. It shows no other
-            // server either: the last three go.
-            if cfg!(target_family = "wasm") {
-                v.truncate(v.len() - 3);
-            }
-            v
-        }
+        ],
         Menu::Edit => vec![
-            item_if(L("Start", "Старт"), "play", StartSelected, n.can_start),
+            item_if(L("Resume", "Продолжить"), "play", StartSelected, n.can_start),
             item_if(L("Pause", "Пауза"), "pause", PauseSelected, n.can_pause),
             item_if(
                 t.map_or(L("Force start", "Запустить вне очереди"), force_label),
@@ -311,10 +280,12 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 ForceStart,
                 any && t.is_none_or(can_force),
             ),
-            item_if(L("Remove…", "Удалить…"), "trash", RemoveSelected, n.can_remove),
+            item_if(L("Remove…", "Убрать…"), "trash", RemoveSelected, n.can_remove),
+            // Ctrl+Z: what left the list a moment ago comes back whole.
+            item_if(L("Bring back the removed", "Вернуть убранное"), "undo-2", BringBack, n.gone),
             Line::Sep,
-            item(L("Start all", "Запустить все"), "circle-play", ResumeAll),
-            item(L("Pause all", "Пауза для всех"), "hand", PauseAll),
+            item(L("Resume all", "Продолжить все"), "circle-play", ResumeAll),
+            item(L("Pause all", "Приостановить все"), "hand", PauseAll),
             check(
                 L("Pause the session", "Приостановить сессию"),
                 n.session_paused,
@@ -355,6 +326,7 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
             item(L("Find…", "Найти…"), "search", FindTorrent),
         ],
         Menu::Torrent => vec![
+            item_if(L("Rename…", "Переименовать…"), "pencil", RenameTorrent, any),
             item_if(
                 L("Check files", "Проверить файлы"),
                 "file-check",
@@ -449,6 +421,36 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                     ),
                 ],
             },
+            Line::Sub {
+                label: L("More", "Ещё").to_owned(),
+                icon: "ellipsis",
+                lines: vec![
+                    item_if(
+                        L("Search DHT now", "Искать в DHT"),
+                        "atom",
+                        SearchDht,
+                        t.is_some_and(can_search_dht),
+                    ),
+                    item_if(
+                        L("Check first", "Проверить первым"),
+                        "scan-search",
+                        CheckFirst,
+                        t.is_some_and(Torrent::in_check_line),
+                    ),
+                    item_if(
+                        crate::views::mark_complete::label(),
+                        "file-check",
+                        MarkComplete,
+                        t.is_some_and(can_mark_complete),
+                    ),
+                    item_if(
+                        crate::views::dialogs::use_folder::rest_label(),
+                        "download",
+                        DownloadRest,
+                        t.is_some_and(|t| t.kind == Kind::Intake && t.found_part.is_some()),
+                    ),
+                ],
+            },
         ],
         Menu::View => {
             // Split, the networks are the tabs; merged, they filter the one list as the
@@ -487,9 +489,27 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                     n.pane_shown,
                     TogglePane,
                 ),
+            ]);
+            if let Some(t) = &n.table {
+                v.extend([
+                    check(
+                        L("Details beside the table", "Подробности справа"),
+                        t.l.pane == PaneDock::Right,
+                        SwapPaneDock,
+                    ),
+                    Line::Sep,
+                    arrange(t.columns()),
+                    arrange(t.rows()),
+                    arrange(t.groups()),
+                    arrange(t.double_click()),
+                    item_if(L("Reset the filters", "Сбросить фильтры"), "funnel-x", ResetFilters, t.filtered),
+                    Line::Sep,
+                ]);
+            }
+            v.extend([
                 item(L("Statistics", "Статистика"), "chart-column", ShowStats),
-                item(L("Event journal", "Журнал событий"), "history", ShowEvents),
-                item(L("App log", "Журнал программы"), "scroll-text", OpenLog),
+                item(L("Event log", "Журнал событий"), "history", ShowEvents),
+                item(L("Technical log", "Технический журнал"), "scroll-text", OpenLog),
                 Line::Sep,
                 item(L("Switch theme", "Сменить тему"), "sun-moon", CycleTheme),
                 check(
@@ -517,7 +537,7 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 "picture-in-picture-2",
                 ToggleMini,
             ),
-            check(L("Quiet upload", "Тихая отдача"), n.quiet, ToggleQuiet),
+            check(L("Quiet mode", "Тихий режим"), n.quiet, ToggleQuiet),
             item(L("Lock BoltTorrent", "Заблокировать BoltTorrent"), "lock", LockWindow),
             if n.air {
                 item(L("Air health…", "Здоровье Эфира…"), "heart-pulse", ShowHealth)
@@ -529,10 +549,6 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 )
             },
             ];
-            // A page has one window.
-            if cfg!(target_family = "wasm") {
-                v.remove(1);
-            }
             v.extend([
             Line::Sep,
             Line::Sub {
@@ -582,22 +598,35 @@ fn lines(which: Menu, n: &Now) -> Vec<Line> {
                 "keyboard",
                 ShowKeys,
             ),
-            item(L("App log", "Журнал программы"), "scroll-text", OpenLog),
+            item(L("Technical log", "Технический журнал"), "scroll-text", OpenLog),
             Line::Sep,
+            item(&n.update.menu(), "package", LookForUpdates),
             item(
-                L("Check for updates…", "Проверить обновления…"),
-                "package",
-                LookForUpdates,
+                L("What's new in BoltTorrent", "Что нового в BoltTorrent"),
+                "newspaper",
+                ShowNews,
             ),
             item(L("About BoltTorrent", "О BoltTorrent"), "badge-info", About),
         ],
     }
 }
 
-/// Draws the lines into a gpui-component menu.
+/// The keys that run `action` in the layout, the shorter of two (the palette has Ctrl+P and
+/// Ctrl+Shift+P).
+fn keys_of(action: &dyn Action, layout: &FocusHandle, window: &Window) -> Option<String> {
+    let mut all = window.bindings_for_action_in(action, layout);
+    if all.is_empty() {
+        all = window.bindings_for_action(action);
+    }
+    all.iter().filter_map(crate::keys::written).min_by_key(|k| k.chars().count())
+}
+
+/// Draws the lines into a gpui-component menu. `layout`: what their actions are run on. The keys
+/// are written as everywhere in the program, which gpui-kit would write its own way.
 fn build(
     mut menu: PopupMenu,
     lines: Vec<Line>,
+    layout: &FocusHandle,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -613,48 +642,47 @@ fn build(
             Line::Sep => menu.separator(),
             Line::Item {
                 label,
-                action,
-                disabled,
-                check: Some(on),
-                ..
-            } if !slots => menu.menu_with_check_and_disabled(label, on, action, disabled),
-            Line::Item {
-                label,
                 icon,
                 action,
                 disabled,
                 check,
-            } if slots => menu.item(
-                PopupMenuItem::new(label)
-                    .icon(theme::menu_icon(icon, check == Some(true)))
-                    .checked(check == Some(true))
-                    .disabled(disabled)
-                    .action(action),
-            ),
-            Line::Item {
-                label,
-                action,
-                disabled,
-                ..
-            } => menu.menu_with_disabled(label, action, disabled),
+            } => {
+                let on = check == Some(true);
+                let item = match keys_of(&*action, layout, window) {
+                    Some(keys) => theme::menu_keyed(label, keys, disabled),
+                    None => theme::menu_item(label).disabled(disabled),
+                };
+                let layout = layout.clone();
+                let mut item = item.checked(on).on_click(move |_, window, cx| {
+                    layout.focus(window, cx);
+                    window.dispatch_action(action.boxed_clone(), cx);
+                });
+                if slots {
+                    item = item.icon(theme::menu_icon(icon, on));
+                }
+                menu.item(item)
+            }
             Line::Sub {
                 label,
                 icon: i,
                 lines,
-            } => menu.submenu_with_icon(
-                Some(theme::menu_icon(Some(i), false)),
-                label,
-                window,
-                cx,
-                move |m, w, cx| build(m.min_w(px(220.)), lines.clone(), w, cx),
-            ),
+            } => {
+                let layout = layout.clone();
+                menu.submenu_with_icon(
+                    Some(theme::menu_icon(Some(i), false)),
+                    label,
+                    window,
+                    cx,
+                    move |m, w, cx| build(m.min_w(px(220.)), lines.clone(), &layout, w, cx),
+                )
+            }
         };
     }
     menu
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Menu {
+pub(super) enum Menu {
     File,
     Edit,
     Torrent,
@@ -686,14 +714,45 @@ impl Menu {
     }
 
     fn label(self) -> &'static str {
+        let (en, ru) = self.names();
+        L(en, ru)
+    }
+
+    fn names(self) -> (&'static str, &'static str) {
         match self {
-            Menu::File => L("File", "Файл"),
-            Menu::Edit => L("Edit", "Правка"),
-            Menu::Torrent => L("Torrent", "Раздача"),
-            Menu::View => L("View", "Вид"),
-            Menu::Tools => L("Tools", "Инструменты"),
-            Menu::Help => L("Help", "Справка"),
+            Menu::File => ("File", "Файл"),
+            Menu::Edit => ("Edit", "Правка"),
+            Menu::Torrent => ("Torrent", "Раздача"),
+            Menu::View => ("View", "Вид"),
+            Menu::Tools => ("Tools", "Инструменты"),
+            Menu::Help => ("Help", "Справка"),
         }
+    }
+
+    /// The next menu of the bar, or the one before; round its ends.
+    pub(super) fn beside(self, next: bool) -> Menu {
+        let n = Menu::ALL.len();
+        let i = self as usize;
+        Menu::ALL[if next { (i + 1) % n } else { (i + n - 1) % n }]
+    }
+
+    /// The menu whose name begins with `letter`, looking on from this one, and whether it is the only
+    /// one. A Latin letter finds the English name too: the keyboard may be on its other language.
+    pub(super) fn by_letter(self, letter: &str) -> Option<(Menu, bool)> {
+        let letter = letter.to_lowercase();
+        let begins = |name: &str| name.to_lowercase().starts_with(&letter);
+        let find = |hit: &dyn Fn(Menu) -> bool| {
+            let mut at = self;
+            let mut found = Vec::new();
+            for _ in Menu::ALL {
+                at = at.beside(true);
+                if hit(at) {
+                    found.push(at);
+                }
+            }
+            found.first().map(|m| (*m, found.len() == 1))
+        };
+        find(&|m| begins(m.label())).or_else(|| find(&|m| begins(m.names().0)))
     }
 }
 
@@ -708,7 +767,7 @@ impl ClassicView {
 
     /// Opens `which` under its button; with another menu of the bar open it takes that one's
     /// place at once.
-    fn open_bar(
+    pub(super) fn open_bar(
         &mut self,
         which: Menu,
         by_keys: bool,
@@ -723,9 +782,11 @@ impl ClassicView {
         let ctx = self.focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let menu =
-                menu.action_context(ctx)
+                menu.action_context(ctx.clone())
+                    // No bar over a menu that fits, and none taller than the window.
+                    .max_h(crate::chrome::room(window).height - crate::chrome::inside(at, window).y - px(8.))
                     .min_w(px(if which == Menu::Help { 230. } else { 260. }));
-            build(menu, lines(which, &n), window, cx)
+            build(menu, lines(which, &n), &ctx, window, cx)
         });
         let sub = cx.subscribe_in(
             &menu,
@@ -769,25 +830,30 @@ impl ClassicView {
     /// A press on a menu's name: opens it, or closes it when it is the open one.
     fn press_bar(&mut self, which: Menu, window: &mut Window, cx: &mut Context<Self>) {
         if self.bar_open() == Some(which) {
-            if let Some(b) = self.bar.as_mut()
-                && b.close()
-            {
-                self.bar = None;
-            }
-            window.focus(&self.table_focus, cx);
-            cx.notify();
+            self.close_bar(window, cx);
             return;
         }
+        self.walk = None;
         self.open_bar(which, false, window, cx);
+    }
+
+    /// Puts the open menu of the bar away; false when none is open.
+    pub(super) fn close_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(b) = self.bar.as_mut().filter(|b| b.is_open()) else {
+            return false;
+        };
+        if b.close() {
+            self.bar = None;
+        }
+        window.focus(&self.table_focus, cx);
+        cx.notify();
+        true
     }
 
     /// ← and → in an open menu: the neighbour opens in its place.
     pub(super) fn step_bar(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.bar_open() else { return };
-        let n = Menu::ALL.len();
-        let i = open as usize;
-        let j = if next { (i + 1) % n } else { (i + n - 1) % n };
-        self.open_bar(Menu::ALL[j], true, window, cx);
+        self.open_bar(open.beside(next), true, window, cx);
     }
 
     fn menu_button(&self, which: Menu, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -797,9 +863,10 @@ impl ClassicView {
             .hover(p.raise_2)
             .active(p.raise_3);
         let id = which as usize;
-        let open = self.bar_open() == Some(which);
+        let open = self.bar_open() == Some(which) || self.walks_at() == Some(which);
         div()
             .id(("cl-menu-wrap", id))
+            .debug_selector(move || which.probe().to_owned())
             .relative()
             .occlude()
             .child(
@@ -833,10 +900,25 @@ impl ClassicView {
             .into_any_element()
     }
 
-    pub(super) fn render_title(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_title(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = theme::colors(cx);
         let demo = self.model.read(cx).is_demo();
-        let mut menus = div().flex().items_center().gap(px(2.)).ml(px(10.));
+        // The pill of a newer version says its word where the menus leave it room.
+        let model = self.model.clone();
+        let word = {
+            let [full, _] = button::widths(&model.read(cx).update_say(), window);
+            let menus = self.probes.borrow().get(TITLE_END).map_or(0., |b| crate::chrome::inside(b.origin, window).x.as_f32());
+            let free = crate::chrome::room(window).width.as_f32() - crate::chrome::captions() - menus;
+            free >= full + 2. * PILL_GAP
+        };
+        let pill = self.update.draw(&model, word, &p, window, cx);
+        let (ends, view) = (self.probes.clone(), cx.entity_id());
+        let menus = div().id("cl-menus").flex().items_center().gap(px(2.)).ml(px(10.));
+        let mut menus = self.walkable(menus, cx);
         // The layout may hide the menu bar; Alt shows it (`ClassicView::menus_shown`).
         if self.menus_shown(cx) {
             for which in Menu::ALL {
@@ -878,6 +960,7 @@ impl ClassicView {
         });
         div()
             .id("cl-title")
+            .window_top(window)
             .h(px(super::title_h()))
             .flex_shrink_0()
             .flex()
@@ -895,9 +978,26 @@ impl ClassicView {
                     .map(|d| crate::chrome::drag(d, window, cx))
                     .child(brand)
                     .child(menus)
-                    .children(demo_badge),
+                    .children(demo_badge)
+                    // Where the menus end: from here the bar is free.
+                    .child(
+                        canvas(
+                            move |b, window, _| {
+                                let was = ends.borrow_mut().insert(TITLE_END, b);
+                                if was != Some(b) {
+                                    window.on_next_frame(move |_, cx| cx.notify(view));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .w(px(0.))
+                        .h_full()
+                        .flex_shrink_0(),
+                    )
+                    .child(div().flex_1())
+                    .children(pill.map(|pill| div().flex_shrink_0().mx(px(PILL_GAP)).child(pill))),
             )
-            .child(caption_buttons(&p, window.is_maximized()))
+            .child(crate::chrome::buttons(&p, window.is_maximized()))
             .into_any_element()
     }
 }
@@ -927,6 +1027,7 @@ mod tests {
             can_start: some,
             can_pause: some,
             can_remove: some,
+            gone: false,
             can_up: queue,
             can_down: queue,
             can_queue: queue,
@@ -934,6 +1035,12 @@ mod tests {
             cursor,
             after: AfterDone::Sleep,
             session_paused: false,
+            table: Some(Table {
+                l: Default::default(),
+                density: Default::default(),
+                filtered: false,
+            }),
+            update: Say::Nothing,
         }
     }
 
@@ -1004,8 +1111,6 @@ mod tests {
             InvertSelection.name(),
             SaveTorrentFile.name(),
             AddTorrent.name(),
-            AddFromClipboard.name(),
-            AddLinks.name(),
             OpenCreate.name(),
             OpenRss.name(),
             OpenSearch.name(),
@@ -1025,6 +1130,102 @@ mod tests {
         ] {
             assert!(names.contains(&a), "{a} is not in the menu bar");
         }
+    }
+
+    /// What the palette can do with a torrent has a line in the menu bar.
+    #[test]
+    fn the_menu_bar_has_every_torrent_command_of_the_palette() {
+        use crate::views::list::menu::RowAct as R;
+        let _g = TEST_LOCK.lock();
+        set_lang(Lang::En);
+        let mut t = torrent("x", Kind::Intake, StateName::Checking);
+        t.queue_pos = Some(1);
+        t.content = crate::api::ContentHint::Video;
+        t.info_hash_v2 = Some("ff".into());
+        t.found_part = Some(crate::api::FoundFiles::default());
+        let mut names: Vec<&str> = all(&now_with(Some(t.clone()), Kind::Intake)).iter().map(|i| i.1).collect();
+        t.state = StateName::Downloading;
+        names.extend(all(&now_with(Some(t.clone()), Kind::Intake)).iter().map(|i| i.1));
+        let mut acts = Vec::new();
+        for state in [StateName::Checking, StateName::Downloading, StateName::Paused] {
+            t.state = state;
+            acts.extend(crate::views::palette::selection_commands(&t, true).into_iter().map(|c| c.4));
+        }
+        assert!(acts.len() > 60, "{}", acts.len());
+        for a in acts {
+            let name = match a {
+                R::AddPeers => AddPeersTo.name(),
+                R::Pause => PauseSelected.name(),
+                R::Resume => StartSelected.name(),
+                R::Remove => RemoveSelected.name(),
+                R::Announce => Reannounce.name(),
+                R::Check => Recheck.name(),
+                R::CheckFirst => CheckFirst.name(),
+                R::CopyComment => CopyComment.name(),
+                R::CopyHash => CopyHash.name(),
+                R::CopyHashV2 => CopyHashV2.name(),
+                R::CopyMagnet => CopyMagnet.name(),
+                R::CopyName => CopyName.name(),
+                R::CopyPath => CopyContentPath.name(),
+                R::DownloadRest => DownloadRest.name(),
+                R::Edit => EditTorrents.name(),
+                R::Force => ForceStart.name(),
+                R::MarkComplete => MarkComplete.name(),
+                R::MoveFiles => SetLocation.name(),
+                R::OpenFolder => OpenFolder.name(),
+                R::Play => PlayTorrent.name(),
+                R::QueueBottom => QueueBottom.name(),
+                R::QueueTop => QueueTop.name(),
+                R::Rename => RenameTorrent.name(),
+                R::ReplaceTrackers => ReplaceTrackerAddress.name(),
+                R::SaveTorrent => SaveTorrentFile.name(),
+                R::SearchDht => SearchDht.name(),
+                R::SuperSeed => SuperSeed.name(),
+                R::UseFolder => UseFolder.name(),
+                // A tab of the pane under the table.
+                R::Options => continue,
+                a => panic!("{a:?} is in the palette and has no line in the menu bar"),
+            };
+            assert!(names.contains(&name), "{name} is not in the menu bar");
+        }
+    }
+
+    /// One line adds a torrent, a link or several: three opened the same page.
+    #[test]
+    fn one_line_of_the_file_menu_adds() {
+        let _g = TEST_LOCK.lock();
+        for (lang, add) in [(Lang::En, "Add "), (Lang::Ru, "Добавить ")] {
+            set_lang(lang);
+            let file = items(&lines(Menu::File, &now_with(None, Kind::Intake)));
+            let adds: Vec<_> = file.iter().filter(|i| i.0.starts_with(add)).map(|i| i.1).collect();
+            assert_eq!(adds, [AddTorrent.name()]);
+        }
+        set_lang(Lang::En);
+    }
+
+    /// «Вид» has the whole look of the table, ticked as it is; Tablo's window (a Mac's bar) has none
+    /// of it.
+    #[test]
+    fn the_view_menu_arranges_the_table() {
+        let _g = TEST_LOCK.lock();
+        set_lang(Lang::Ru);
+        let mut n = now_with(None, Kind::Intake);
+        let view = items(&lines(Menu::View, &n));
+        let of = |label: &str| view.iter().find(|i| i.0 == label).unwrap_or_else(|| panic!("no «{label}»"));
+        assert_eq!(of("Обычно").3, Some(true));
+        assert_eq!(of("Плотно").3, Some(false));
+        assert_eq!(of("Размер").3, Some(true), "a column that shows");
+        assert_eq!(of("Папка").3, Some(false), "one that waits");
+        assert!(of("Сбросить фильтры").2, "nothing to reset");
+        n.table.as_mut().unwrap().filtered = true;
+        n.table.as_mut().unwrap().density = crate::appearance::Density::Compact;
+        let view = items(&lines(Menu::View, &n));
+        assert!(view.iter().any(|i| i.0 == "Сбросить фильтры" && !i.2));
+        assert!(view.iter().any(|i| i.0 == "Плотно" && i.3 == Some(true)));
+        n.table = None;
+        let view = items(&lines(Menu::View, &n));
+        assert!(!view.iter().any(|i| i.1 == Arrange::name_for_type() || i.1 == ResetFilters.name()));
+        set_lang(Lang::En);
     }
 
     #[test]

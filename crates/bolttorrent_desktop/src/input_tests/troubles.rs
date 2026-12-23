@@ -294,8 +294,8 @@ fn the_halves_go_when_the_files_leave(cx: &mut TestAppContext) {
     assert!(w.read(|m| m.gate.is_none()));
 }
 
-/// The add dialog that waits for a .torrent takes the one dropped on it; with one in it already,
-/// the next waits its turn. The halves do not come over a dialog.
+/// The add dialog that waits for a .torrent takes the one dropped on it, and the next one joins it.
+/// The halves do not come over it, only the area that says so.
 #[gpui_kit::test]
 fn an_open_dialog_keeps_its_own_drop(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
@@ -309,8 +309,9 @@ fn an_open_dialog_keeps_its_own_drop(cx: &mut TestAppContext) {
         )
     });
     w.drag_in(TORRENT, right());
-    assert!(!w.drawn("drop-left"));
+    assert!(!w.drawn("drop-left") && w.drawn("drop-whole"));
     w.let_go(right());
+    assert!(!w.drawn("drop-whole"));
     assert_eq!(
         w.read(|m| m.gate.as_ref().map(|g| g.kind)),
         Some(Kind::Intake)
@@ -318,5 +319,34 @@ fn an_open_dialog_keeps_its_own_drop(cx: &mut TestAppContext) {
     assert!(w.read(|m| m.inbox.is_empty()), "the dialog took it");
     w.drag_in("D:\\second.torrent", right());
     w.let_go(right());
-    assert_eq!(w.read(|m| m.inbox.len()), 1, "the second waits");
+    assert_eq!(w.read(|m| m.inbox.len()), 1, "the second joins it");
+}
+
+/// «Создать .torrent» takes a folder dropped on it, the add dialog says it cannot, and a dialog
+/// about something else shows nothing.
+#[gpui_kit::test]
+fn a_folder_dropped_on_a_dialog(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir();
+    let dir = dir.to_string_lossy();
+    let mut w = open(cx, Look::Tablo);
+    w.update_model(|m, cx| m.open_create(true, cx));
+    w.drag_in(&dir, left());
+    assert!(w.drawn("drop-whole"));
+    w.let_go(left());
+    assert!(w.read(|m| m.create_open && m.toasts.is_empty()));
+    w.keys("enter");
+    // Air is on in this window: it opens for a tracker, and Enter went on to the place to save.
+    assert!(w.cx.did_prompt_for_new_path(), "the folder was taken");
+
+    let mut w = open(cx, Look::Tablo);
+    w.update_model(|m, cx| m.open_gate(Some(Gate { kind: Kind::Intake, source: None }), cx));
+    w.drag_in(&dir, left());
+    assert!(w.drawn("drop-whole"));
+    w.let_go(left());
+    assert!(w.read(|m| !m.create_open && m.gate.is_some() && m.toasts.len() == 1));
+
+    let mut w = open(cx, Look::Tablo);
+    w.update_model(|m, cx| m.open_settings(true, None, cx));
+    w.drag_in(&dir, left());
+    assert!(!w.drawn("drop-whole") && !w.drawn("drop-left"));
 }

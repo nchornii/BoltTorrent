@@ -12,6 +12,15 @@ fn main() {
     windows_app::embed("bolttorrent", "BoltTorrent");
 }
 
+/// `include_bytes!` of a file of this crate, found from the crate that is built: mbx gives what this
+/// script wrote in one worktree to the others, and a path of its own would lead to that worktree,
+/// or nowhere once it is deleted.
+fn included(manifest_dir: &Path, file: &Path) -> String {
+    let within = file.strip_prefix(manifest_dir).expect("a file of this crate");
+    let within = within.to_string_lossy().replace('\\', "/");
+    format!("include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))", format!("/{within}"))
+}
+
 /// Writes `$OUT_DIR/icon_assets.rs`: `FILES`, every SVG under `assets/icons/` as
 /// `(asset path, include_bytes!)`, sorted by path (`src/icons.rs` looks paths up by binary search).
 fn icon_table() {
@@ -26,8 +35,8 @@ fn icon_table() {
     code.push_str("pub static FILES: &[(&str, &[u8])] = &[\n");
     for (path, file) in &files {
         code.push_str(&format!(
-            "    ({path:?}, include_bytes!({:?})),\n",
-            file.to_string_lossy()
+            "    ({path:?}, {}),\n",
+            included(&manifest_dir, file)
         ));
     }
     code.push_str("];\n");
@@ -38,9 +47,9 @@ fn icon_table() {
 /// `(key, include_bytes!)`, sorted by key (`views/achievements/art.rs` looks them up).
 fn trophy_table() {
     println!("cargo:rerun-if-changed=assets/trophies");
-    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"))
-        .join("assets")
-        .join("trophies");
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+    let dir = manifest_dir.join("assets").join("trophies");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let mut files: Vec<(String, PathBuf)> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -55,8 +64,8 @@ fn trophy_table() {
     code.push_str("pub static TROPHIES: &[(&str, &[u8])] = &[\n");
     for (key, file) in &files {
         code.push_str(&format!(
-            "    ({key:?}, include_bytes!({:?})),\n",
-            file.to_string_lossy()
+            "    ({key:?}, {}),\n",
+            included(&manifest_dir, file)
         ));
     }
     code.push_str("];\n");

@@ -12,17 +12,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bolttorrent_core::{Category, Source};
-#[cfg(not(target_family = "wasm"))]
-use bolttorrent_core::{qb_import::self, qb_import::Found, qb_import::GlobalLimits};
+use bolttorrent_core::{
+    Category, Source,
+    qb_import::{self, Found, GlobalLimits},
+};
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 
-#[cfg(not(target_family = "wasm"))]
 use crate::{Services, state::AppState};
 
 /// What there is to take over.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QbLook {
     /// Torrents in qBittorrent's list; 0 without a list.
     pub total: usize,
@@ -38,7 +38,7 @@ pub struct QbLook {
 }
 
 /// How the import went.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QbImported {
     pub added: usize,
     /// Of them, stopped because their files are not where qBittorrent left them.
@@ -60,7 +60,7 @@ pub struct QbImported {
 
 /// A torrent brought over stopped because its files are not where qBittorrent had them: the
 /// window offers to point it at the folder they are in ("Use existing folder…").
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QbLost {
     pub info_hash: String,
     pub name: String,
@@ -71,19 +71,48 @@ pub struct QbLost {
     pub beside: Option<PathBuf>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Where qBittorrent keeps its things.
 #[derive(Debug, Clone)]
 struct Places {
-    /// `%LOCALAPPDATA%\qBittorrent`: `BT_backup`, `torrents.db`.
+    /// `%LOCALAPPDATA%\qBittorrent`, `~/.local/share/qBittorrent`: `BT_backup`, `torrents.db`.
     data: PathBuf,
-    /// `%APPDATA%\qBittorrent`: `qBittorrent.ini`, `categories.json`.
+    /// `%APPDATA%\qBittorrent`, `~/.config/qBittorrent`: `qBittorrent.ini`, `categories.json`.
     config: PathBuf,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Places {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    fn of_user() -> Option<Self> {
+        let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+        Some(Self::of_linux(&std::env::home_dir()?, var("XDG_DATA_HOME"), var("XDG_CONFIG_HOME")))
+    }
+
+    /// Of a package and of Flatpak, the list saved last when there are both.
+    #[cfg(target_os = "linux")]
+    fn of_linux(home: &Path, data: Option<PathBuf>, config: Option<PathBuf>) -> Self {
+        let data = data.unwrap_or_else(|| home.join(".local/share"));
+        let config = config.unwrap_or_else(|| home.join(".config"));
+        let flatpak = home.join(".var/app/org.qbittorrent.qBittorrent");
+        let places = |data: PathBuf, config: PathBuf| Self {
+            data: data.join("qBittorrent"),
+            config: config.join("qBittorrent"),
+        };
+        let own = places(data.clone(), config.clone());
+        let saved = |p: &Self| {
+            let at = |path: PathBuf| path.metadata().and_then(|m| m.modified()).ok();
+            at(p.backup()).max(at(p.data.join("torrents.db")))
+        };
+        [
+            // Before 4.2 its list was here.
+            places(data.join("data"), config),
+            places(flatpak.join("data"), flatpak.join("config")),
+        ]
+        .into_iter()
+        .filter(|p| saved(p).is_some())
+        .fold(own, |best, p| if saved(&p) > saved(&best) { p } else { best })
+    }
+
+    #[cfg(target_os = "macos")]
     fn of_user() -> Option<Self> {
         let home = std::env::home_dir()?;
         Some(Self {
@@ -118,7 +147,8 @@ impl Places {
 
     /// The text of `qBittorrent.ini`; empty without one.
     fn ini(&self) -> String {
-        std::fs::read(self.config.join("qBittorrent.ini"))
+        let name = if cfg!(target_os = "linux") { "qBittorrent.conf" } else { "qBittorrent.ini" };
+        std::fs::read(self.config.join(name))
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default()
     }
@@ -139,7 +169,6 @@ fn category_options<'a>(all: &'a Map<String, Value>, name: &str) -> Option<(&'a 
 
 impl QbImported {
     /// What of a category the import made could not come over as it was, once per category.
-    #[cfg(not(target_family = "wasm"))]
     fn note_category(&mut self, name: &str, made: &qb_import::QbCategory) {
         if made.removal_stopped && self.stopped_category_removals.insert(name.to_owned()) {
             tracing::warn!(
@@ -183,7 +212,6 @@ impl Drop for Done {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Services {
     /// Looks at qBittorrent's list. Reads only names, so it is quick.
     pub async fn qb_look(&self) -> Result<QbLook> {
@@ -211,14 +239,12 @@ impl Services {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// The hashes in BoltTorrent's list.
 fn listed(state: &AppState) -> HashSet<String> {
     let snap = state.engine.snapshot();
     snap.torrents.iter().map(|t| t.info_hash.clone()).collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn import(state: &Arc<AppState>, places: Places, stopped: bool) -> Result<QbImported> {
     let _done = {
         let mut running = running().lock();
@@ -294,7 +320,6 @@ enum Added {
     Already,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// One torrent brought over.
 struct AddedOne {
     added: Added,
@@ -304,7 +329,6 @@ struct AddedOne {
     kept_manual: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// `lost`: its files are not where qBittorrent had them, with the folder beside that holds
 /// them when there is one. `options`: its category in qBittorrent's `categories.json`.
 async fn add(
@@ -403,18 +427,15 @@ async fn add(
     Ok(one)
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// A file removed when it is not needed any more.
 struct Temp(PathBuf);
 
-#[cfg(not(target_family = "wasm"))]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// The category of that name here (names that differ only in capital letters are one category
 /// in BoltTorrent); made when there is none, with its folder, its folder for incomplete
 /// downloads and its share limits from qBittorrent's `categories.json` (`options`). One that
@@ -438,7 +459,6 @@ async fn category(
     Ok((name.to_owned(), Some(made)))
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// qBittorrent runs on this computer.
 #[cfg(windows)]
 fn is_open() -> bool {
@@ -470,8 +490,21 @@ fn is_open() -> bool {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[cfg(not(windows))]
+/// The user's own processes, by name only.
+#[cfg(target_os = "linux")]
+fn is_open() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: always succeeds.
+    let user = unsafe { libc::getuid() };
+    std::fs::read_dir("/proc").is_ok_and(|all| {
+        all.filter_map(|p| Some(p.ok()?.path()))
+            .filter(|p| p.metadata().is_ok_and(|m| m.uid() == user))
+            .filter_map(|p| std::fs::read_to_string(p.join("comm")).ok())
+            .any(|name| is_qbittorrent(name.trim()))
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn is_open() -> bool {
     // The programs of this user, by name only.
     std::process::Command::new("/bin/ps")
@@ -598,7 +631,7 @@ mod tests {
         let probe = Arc::new(SystemProbe::new(config.interface.clone()));
         let engine = Arc::new(Engine::start_offline(config, probe, rt.clone()).unwrap());
         let logging = crate::Logging::install("info");
-        let services = Services::new(engine, rt, &at("config.toml"), logging, true);
+        let services = Services::new(engine, rt, &at("config.toml"), logging, crate::RunMode::Check);
         let look = || places.look(&listed(&services.state), false);
         assert_eq!((look().total, look().fresh, look().database), (3, 3, false));
 
@@ -743,7 +776,7 @@ mod tests {
         let probe = Arc::new(SystemProbe::new(config.interface.clone()));
         let engine = Arc::new(Engine::start_offline(config, probe, rt.clone()).unwrap());
         let logging = crate::Logging::install("info");
-        let services = Services::new(engine, rt, &at("config.toml"), logging, true);
+        let services = Services::new(engine, rt, &at("config.toml"), logging, crate::RunMode::Check);
 
         let done = import(&services.state, places.clone(), false).await.unwrap();
         assert_eq!((done.added, done.lost.len()), (2, 2), "{done:?}");
@@ -790,6 +823,31 @@ mod tests {
             assert!(is_qbittorrent(exe), "{exe}");
         }
         assert!(!is_qbittorrent("bolttorrent.exe") && !is_qbittorrent(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_list_saved_last_is_taken_of_a_package_and_of_flatpak() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let own = home.join(".local/share/qBittorrent");
+        let flatpak = home.join(".var/app/org.qbittorrent.qBittorrent");
+        let found = || Places::of_linux(home, None, None);
+        assert_eq!((found().data, found().config), (own.clone(), home.join(".config/qBittorrent")));
+        let made = |dir: PathBuf, at: u64| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at);
+            std::fs::File::open(dir).unwrap().set_modified(at).unwrap();
+        };
+        made(flatpak.join("data/qBittorrent/BT_backup"), 1_700_000_000);
+        assert_eq!(found().data, flatpak.join("data/qBittorrent"));
+        assert_eq!(found().config, flatpak.join("config/qBittorrent"));
+        made(own.join("BT_backup"), 1_800_000_000);
+        assert_eq!(found().data, own);
+        made(home.join(".local/share/data/qBittorrent/BT_backup"), 1_900_000_000);
+        assert_eq!(found().data, home.join(".local/share/data/qBittorrent"));
+        let other = Places::of_linux(home, Some("/d".into()), Some("/c".into()));
+        assert_eq!(other.config, flatpak.join("config/qBittorrent"), "only that one is there");
     }
 
     #[test]

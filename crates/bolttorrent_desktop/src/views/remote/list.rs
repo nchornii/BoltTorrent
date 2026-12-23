@@ -154,7 +154,7 @@ impl Col {
             Col::Eta => L("Left", "Осталось"),
             Col::Ratio => L("Ratio", "Рейтинг"),
             Col::Category => L("Category", "Категория"),
-            Col::Added => L("Added", "Добавлен"),
+            Col::Added => L("Added", "Добавлена"),
         }
     }
 
@@ -165,7 +165,7 @@ impl Col {
             Col::Queue => 26.,
             Col::Size => 68.,
             Col::Progress => 112.,
-            Col::Status => 128.,
+            Col::Status => 134.,
             Col::Seeds | Col::Peers => 62.,
             Col::Down | Col::Up => 82.,
             Col::Eta => 72.,

@@ -2,7 +2,6 @@
 //! trackers, moving a download, seeding limits and queues, names, categories and tags,
 //! engine options and banned peers. Everything runs on loopback, like `seed.rs`; Intake's
 //! DHT, LSD and UPnP stay off (`test_config`).
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -61,7 +60,7 @@ async fn disk_guard_never_resumes_a_manual_pause() {
         ))
         .await
         .unwrap();
-    let folder = row(&engine, &hash).folder;
+    let folder = row(&engine, &hash).folder.clone();
     assert!(
         !engine
             .set_disk_guard_paused(&hash, &folder, true)
@@ -816,10 +815,7 @@ async fn intake_behind_a_proxy_fetches_local_links_directly() {
     .await;
     let cfg = test_config(tmp.path());
     let engine = start(&cfg).await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = format!("127.0.0.1:{}", free_port());
     engine
         .set_engine_options(EngineOptions {
             intake_proxy: Some(format!("socks5://{dead}")),

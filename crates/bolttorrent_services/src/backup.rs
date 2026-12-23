@@ -17,7 +17,8 @@
 //! password; the window names it in `settings_file/names.rs`. **A new file** in the data folder does not travel until it has its part here: read in
 //! `make`, compared in `plan`, put in place in `apply`, its passwords in `Secrets`. Left out on
 //! purpose: `config.toml` (the program's own file, made for one computer), `events.json`, the
-//! history and achievements, `plugins`, `i2p.key` (this program's address in I2P), `dht.json`.
+//! history and achievements, `plugins`, `i2p.key` (this program's address in I2P), `dht.json`,
+//! `peers.json` (whom the torrents met from this computer).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,29 +27,24 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-#[cfg(not(target_family = "wasm"))]
 use bolttorrent_core::{EngineOptions, ShareTry, engine::settings_out, store::write_atomic};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
-#[cfg(not(target_family = "wasm"))]
 use crate::{
     ServiceEvent, Services,
     files::now_unix,
-    state::AppState,
-};
-use crate::{
     remote::{CarriedSecret, RemotesCarried},
     rss::RssCarried,
+    search::Indexer,
+    state::AppState,
 };
 
 mod places;
-#[cfg(not(target_family = "wasm"))]
 mod plan;
 
 pub use places::{FolderGap, FolderOf};
-#[cfg(not(target_family = "wasm"))]
 use plan::Plan;
 
 pub const FORMAT: &str = "bolttorrent-settings";
@@ -61,7 +57,7 @@ const MAX_FILE: u64 = 2 << 30;
 const KEEP_BEFORE: usize = 10;
 
 /// The window's own keys (`window.json`) that belong to this computer or to the moment.
-pub const OWN_WINDOW: [&str; 17] = [
+pub const OWN_WINDOW: [&str; 19] = [
     "after_done",
     "interface",
     "config_path",
@@ -77,8 +73,10 @@ pub const OWN_WINDOW: [&str; 17] = [
     "last_tab",
     "last_torrent",
     "last_download",
+    "recent_folders",
     "locked",
     "air_worked",
+    "qb_declined",
     "journal_cleared",
     "hidden_troubles",
 ];
@@ -88,7 +86,7 @@ pub const OWN_WINDOW: [&str; 17] = [
 const LAYOUT_WINDOWS: &str = "windows";
 
 /// What of a copy is brought in or not, by the user's choice.
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum BackupPart {
     /// The engine's and the window's settings, notifications, the search sites.
@@ -134,7 +132,7 @@ impl BackupPart {
 pub type BackupParts = BTreeSet<BackupPart>;
 
 /// Something of a copy the user should know before bringing it in.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupNote {
     /// On in the copy and off here: it stays off, to be switched on by hand.
@@ -170,7 +168,7 @@ pub enum BackupNote {
     OrdinaryNetwork,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupService {
     WebUi,
@@ -187,7 +185,7 @@ pub enum BackupService {
 
 /// A setting that would be another one. `key` is its place in the copy: `net.anonymous`,
 /// `window.tray`, `alerts.added`, `webui.port`, `schedule.from`, `rss.fetching`.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct BackupChange {
     pub part: BackupPart,
     pub key: String,
@@ -196,7 +194,7 @@ pub struct BackupChange {
 }
 
 /// What a copy holds and what bringing it in would do.
-#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct BackupLook {
     /// Empty when it was sent through the Web API.
     pub file: PathBuf,
@@ -225,7 +223,7 @@ pub struct BackupLook {
 }
 
 /// A copy written.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackupMade {
     pub file: PathBuf,
     pub bytes: u64,
@@ -236,7 +234,7 @@ pub struct BackupMade {
 }
 
 /// What to bring in, and how.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BackupTake {
     pub parts: BackupParts,
     /// The passwords of the copy too.
@@ -246,7 +244,7 @@ pub struct BackupTake {
 }
 
 /// A copy brought in.
-#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct BackupDone {
     /// The settings as they were before.
     pub before: PathBuf,
@@ -369,7 +367,6 @@ fn without_login(proxy: &str) -> String {
 }
 
 /// Takes the passwords out of the parts of a copy.
-#[cfg(not(target_family = "wasm"))]
 fn take_out_secrets(state: &AppState, parts: &mut BTreeMap<&'static str, Value>) -> Secrets {
     let mut out = Secrets::default();
     if let Some(engine) = parts.get_mut("engine")
@@ -422,7 +419,26 @@ fn take_out_secrets(state: &AppState, parts: &mut BTreeMap<&'static str, Value>)
     out
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// A feed can be the search of an indexer, pasted with its key. Such an address goes without it: read
+/// here, or where the indexer has its key again, the feed is asked with it (`Indexers::keyed`).
+fn without_indexer_keys(rss: &mut Value, indexers: &[Indexer]) {
+    let keys: Vec<&str> = indexers.iter().map(|i| i.api_key.as_str()).filter(|k| !k.is_empty()).collect();
+    let clean = |address: &mut Value| {
+        if let Some(a) = address.as_str().filter(|a| a.contains("://")) {
+            *address = crate::search::without_params(a, |_, value| keys.contains(&value)).into();
+        }
+    };
+    let list = |v: &mut Value, name: &str| v.get_mut(name).and_then(Value::as_array_mut).map(std::mem::take);
+    if let Some(mut feeds) = list(rss, "feeds") {
+        feeds.iter_mut().filter_map(|f| f.get_mut("url")).for_each(clean);
+        rss["feeds"] = feeds.into();
+    }
+    // A rule names a feed that was removed by its address.
+    for rule in rss.get_mut("rules").and_then(Value::as_array_mut).into_iter().flatten() {
+        rule.get_mut("feeds").and_then(Value::as_array_mut).into_iter().flatten().for_each(clean);
+    }
+}
+
 fn opened(what: &str, sealed: &str) -> Option<String> {
     crate::dpapi::unprotect(sealed)
         .inspect_err(|e| tracing::warn!("Settings copy: {what} cannot be read: {e:#}"))
@@ -430,7 +446,6 @@ fn opened(what: &str, sealed: &str) -> Option<String> {
 }
 
 /// The text of a copy of `state`: `take`, with the passwords or without.
-#[cfg(not(target_family = "wasm"))]
 fn make(state: &AppState, take: &BackupParts, with: With) -> anyhow::Result<(String, BackupMade)> {
     let mut made = BackupMade::default();
     let mut parts: BTreeMap<&'static str, Value> = BTreeMap::new();
@@ -480,6 +495,11 @@ fn make(state: &AppState, take: &BackupParts, with: With) -> anyhow::Result<(Str
         parts.insert("remotes", serde_json::to_value(state.remote.carry_out())?);
     }
     let secrets = take_out_secrets(state, &mut parts);
+    if with != With::Plain
+        && let Some(rss) = parts.get_mut("rss")
+    {
+        without_indexer_keys(rss, &state.indexers.list());
+    }
     let mut texts: BTreeMap<&str, String> = BTreeMap::new();
     for (name, value) in parts {
         texts.insert(name, serde_json::to_string(&value)?);
@@ -557,7 +577,6 @@ fn told(what: &'static str, why: &dyn std::fmt::Display) -> anyhow::Error {
 }
 
 /// A copy read and checked: nothing of it is taken before every part of it is whole.
-#[cfg(not(target_family = "wasm"))]
 struct Copy<'a> {
     fingerprint: String,
     doc: Doc<'a>,
@@ -565,7 +584,6 @@ struct Copy<'a> {
     own: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl<'a> Copy<'a> {
     fn open(bytes: &'a [u8]) -> anyhow::Result<Self> {
         #[derive(Deserialize)]
@@ -645,7 +663,6 @@ fn read(file: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Keeps the settings as they are now in `backups` of the data folder, the passwords encrypted for
 /// this user, and only the last few of those copies.
-#[cfg(not(target_family = "wasm"))]
 fn keep_before(state: &AppState) -> anyhow::Result<PathBuf> {
     let parts = BackupPart::ALL.into_iter().filter(|p| *p != BackupPart::Torrents).collect();
     let (text, _) = make(state, &parts, With::Sealed)?;
@@ -695,7 +712,6 @@ impl Told<'_> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn apply(services: &Services, p: Plan, done: &mut BackupDone) {
     let state = &services.state;
     let engine = &state.engine;
@@ -811,7 +827,6 @@ impl BackupSource {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Services {
     /// The text of a copy without passwords, for the Web API.
     pub(crate) async fn backup_text(&self, parts: BackupParts) -> anyhow::Result<String> {

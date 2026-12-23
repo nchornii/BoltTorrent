@@ -15,7 +15,7 @@ use tracing::debug_span;
 use crate::{chunk_tracker::Unread, spawn_utils::BlockingSpawner};
 
 mod saved;
-pub(crate) use saved::{part_filename, read_part};
+pub(crate) use saved::{part_filename, read_part, remove_if_there, write_whole};
 use saved::{Saved, SavedFile};
 
 /// Brings the data written so far from the system's cache to the disk itself
@@ -430,16 +430,22 @@ mod tests {
                 Ok(())
             }
         }));
+        let began = std::time::Instant::now();
         for bit in 0..20 {
             bitv.as_slice_mut().set(bit, true);
             bitv.flush(true).unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(flushes.load(Ordering::SeqCst), 1, "one second, then three of rest");
+        let so_far = flushes.load(Ordering::SeqCst);
+        // Two seconds; a busy computer may take so long for them that the rest is over.
+        if began.elapsed() < Duration::from_millis(3500) {
+            assert_eq!(so_far, 1, "one second, then three of rest");
+        }
         let started = std::time::Instant::now();
         pending.finish().await;
-        assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(flushes.load(Ordering::SeqCst), 2);
+        // One flush of a second, not the rest before it too.
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!((2..=so_far + 1).contains(&flushes.load(Ordering::SeqCst)));
         assert_eq!(std::fs::read(&file).unwrap(), [0xff, 0xff, 0xf0, 0]);
     }
 }

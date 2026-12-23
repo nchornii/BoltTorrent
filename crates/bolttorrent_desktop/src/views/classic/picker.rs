@@ -3,8 +3,7 @@
 //! lifts under the mouse; ← and → move between them, Enter picks. The pick is saved, the window
 //! turns into the chosen layout and the choice fades away over it.
 
-use std::time::Duration;
-use web_time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AsyncApp, Context, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
@@ -13,9 +12,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::Kind,
     brand,
+    chrome::Corners as _,
     i18n::L,
     model::AppModel,
     motion,
@@ -23,7 +24,7 @@ use crate::{
     theme::{self, Palette},
 };
 
-use super::{anim, title, ui::tok};
+use super::{anim, ui::tok};
 
 /// The choice leaves like a page: it fades over the chosen layout, sinking a few px.
 const OUT: Duration = motion::PAGE;
@@ -139,8 +140,7 @@ fn mini_tablo(dark: bool) -> Div {
             .border_1()
             .border_color(p.line)
             .p(px(6.))
-            .flex()
-            .flex_col()
+            .col()
             .justify_between()
             .child(line(26., 3., p.text_2))
             .child(line(12. + 3. * lit as f32, 7., p.text))
@@ -154,9 +154,7 @@ fn mini_tablo(dark: bool) -> Div {
         div()
             .h(px(20.))
             .px(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
+            .row(6.)
             .when(first, |d| d.bg(p.raise_2).rounded(theme::r(4.)))
             .child(
                 div()
@@ -172,15 +170,12 @@ fn mini_tablo(dark: bool) -> Div {
     div()
         .size_full()
         .bg(p.bg)
-        .flex()
-        .flex_col()
+        .col()
         .child(
             div()
                 .h(px(20.))
                 .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
+                .row(6.)
                 .border_b_1()
                 .border_color(p.line)
                 .child(
@@ -213,8 +208,7 @@ fn mini_tablo(dark: bool) -> Div {
                 .child(
                     div()
                         .flex_1()
-                        .flex()
-                        .flex_col()
+                        .col()
                         .gap(px(6.))
                         .child(
                             div()
@@ -233,8 +227,7 @@ fn mini_tablo(dark: bool) -> Div {
                                 .border_1()
                                 .border_color(p.line)
                                 .py(px(3.))
-                                .flex()
-                                .flex_col()
+                                .col()
                                 .child(row(64., 9, true))
                                 .child(row(80., 3, false))
                                 .child(row(52., 12, false))
@@ -251,15 +244,13 @@ fn mini_tablo(dark: bool) -> Div {
                         .border_1()
                         .border_color(p.line)
                         .p(px(7.))
-                        .flex()
-                        .flex_col()
+                        .col()
                         .gap(px(6.))
                         .child(line(50., 3.5, p.text))
                         .child(line(30., 10., p.text))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
+                                .col()
                                 .gap(px(2.))
                                 .child(meter(64., 1., 3., p.text, p.piece_miss))
                                 .child(meter(64., 0.7, 3., p.text, p.piece_miss))
@@ -287,9 +278,7 @@ fn mini_classic(dark: bool) -> Div {
         div()
             .h(px(11.))
             .px(px(4.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
+            .row(4.)
             .rounded(theme::r(3.))
             .when(on, |d| d.bg(tk.card2).border_1().border_color(p.line_2))
             .child(div().size(px(4.)).rounded_full().bg(c))
@@ -300,9 +289,7 @@ fn mini_classic(dark: bool) -> Div {
             .relative()
             .h(px(14.))
             .px(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
+            .row(5.)
             .border_b_1()
             .border_color(p.line)
             .when(sel, |d| d.bg(tk.sel))
@@ -335,15 +322,12 @@ fn mini_classic(dark: bool) -> Div {
     div()
         .size_full()
         .bg(p.bg)
-        .flex()
-        .flex_col()
+        .col()
         .child(
             div()
                 .h(px(13.))
                 .px(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
+                .row(5.)
                 .bg(p.bg_2)
                 .child(div().size(px(7.)).rounded(theme::r(2.)).bg(p.text))
                 .child(line(12., 2.5, p.text_2))
@@ -355,9 +339,7 @@ fn mini_classic(dark: bool) -> Div {
             div()
                 .h(px(18.))
                 .px(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
+                .row(4.)
                 .bg(p.bg_2)
                 .border_b_1()
                 .border_color(p.line)
@@ -397,8 +379,7 @@ fn mini_classic(dark: bool) -> Div {
                         .border_r_1()
                         .border_color(p.line)
                         .p(px(4.))
-                        .flex()
-                        .flex_col()
+                        .col()
                         .gap(px(1.5))
                         .child(line(18., 2., p.text_3).my(px(2.)))
                         .child(item(p.text, 18., true))
@@ -413,15 +394,12 @@ fn mini_classic(dark: bool) -> Div {
                 .child(
                     div()
                         .flex_1()
-                        .flex()
-                        .flex_col()
+                        .col()
                         .child(
                             div()
                                 .h(px(11.))
                                 .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
+                                .row(6.)
                                 .border_b_1()
                                 .border_color(p.line)
                                 .child(line(30., 2., p.text_3))
@@ -442,8 +420,7 @@ fn mini_classic(dark: bool) -> Div {
                                 .border_t_1()
                                 .border_color(p.line_2)
                                 .p(px(5.))
-                                .flex()
-                                .flex_col()
+                                .col()
                                 .gap(px(4.))
                                 .child(
                                     div()
@@ -492,9 +469,7 @@ fn mini_classic(dark: bool) -> Div {
             div()
                 .h(px(9.))
                 .px(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
+                .row(5.)
                 .bg(p.bg_2)
                 .border_t_1()
                 .border_color(p.line)
@@ -581,8 +556,7 @@ impl Render for LookPicker {
                     .border_2()
                     .border_color(theme::mix(ground, p.line_2, ring))
                     .shadow(vec![shadow])
-                    .flex()
-                    .flex_col()
+                    .col()
                     .gap(px(12.))
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, on: &bool, _, cx| {
@@ -615,14 +589,11 @@ impl Render for LookPicker {
                         div()
                             .px(px(4.))
                             .pb(px(4.))
-                            .flex()
-                            .flex_col()
+                            .col()
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
+                                    .row(8.)
                                     .child(
                                         div()
                                             .font_family(theme::font_display())
@@ -638,9 +609,7 @@ impl Render for LookPicker {
                                             .rounded_full()
                                             .border_2()
                                             .border_color(theme::mix(p.k, p.line_2, ring))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
+                                            .middle()
                                             .child(
                                                 div()
                                                     .size(px(8.))
@@ -651,8 +620,7 @@ impl Render for LookPicker {
                             )
                             .child(
                                 div()
-                                    .text_size(theme::fs(13.))
-                                    .line_height(theme::fs(19.))
+                                    .text(13., 19.)
                                     .text_color(p.text_2)
                                     .child(text),
                             ),
@@ -665,14 +633,11 @@ impl Render for LookPicker {
             .track_focus(&self.focus)
             // Once picked it fades over the chosen layout, which answers the pointer at once.
             .when(self.closing.is_none(), |d| d.occlude())
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .cover()
             .opacity(1. - gone)
             .bg(p.bg)
-            .flex()
-            .flex_col()
+            .window_corners(window)
+            .col()
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 match e.keystroke.key.as_str() {
                     "left" => this.hi = 0,
@@ -697,9 +662,7 @@ impl Render for LookPicker {
                             .id("pick-drag")
                             .flex_1()
                             .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
+                            .row(10.)
                             .pl(px(crate::chrome::lead(14., window)))
                             .map(|d| crate::chrome::drag(d, window, cx))
                             .child(brand::tile(20.))
@@ -711,13 +674,12 @@ impl Render for LookPicker {
                                     .child("BoltTorrent"),
                             ),
                     )
-                    .child(title::caption_buttons(&p, window.is_maximized())),
+                    .child(crate::chrome::buttons(&p, window.is_maximized())),
             )
             .child(
                 div()
                     .flex_1()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .items_center()
                     .justify_center()
                     .gap(px(28.))
@@ -725,8 +687,7 @@ impl Render for LookPicker {
                     .mt(px(motion::RISE * gone))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .col()
                             .items_center()
                             .gap(px(8.))
                             .child(

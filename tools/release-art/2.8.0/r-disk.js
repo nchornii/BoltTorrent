@@ -1,0 +1,7 @@
+// fold
+// A line of the page, written by rows.py: change it there.
+rowFilm({ title: "Nothing comes twice: the gaps in a torrent at 99.9 % are filled from the disk, and it is complete with nothing downloaded", dur: 24, from: 0, calm: 2, draw(g, t) { const R = o => prow(g, t, o);
+  const GO = 5, BACK = 19, y = PHONE ? RC + 10.6 : RC, H = PHONE ? 5 : 6, GAP = [[.22, .012], [.47, .02], [.71, .012], [.9, .016]], END = GO + 2.6, w = PHONE ? "on the disk" : "found on the disk";
+  R({ n: "Nothing comes twice", sub: "What is on the disk is looked for there first", subS: "The disk is asked first", sign: [[0, DOWN, C.t2], [GO, "hard-drive", C.text], [END, DONE, C.fill], [BACK, DOWN, C.t2]], pc: [["99.9%"], [END, "100%"], [BACK, "99.9%"]], right: [["↓ 0 B/s"], [GO, "reading…"], [END, w], [BACK, "↓ 0 B/s"]], rc: s => s === w ? C.text : C.t2 });
+  rowBar(g, 1); GAP.forEach(([a, l], i) => { const T = GO + .7 + i * .42, k = t < BACK ? spring(t - T, 2.2, .72) : 1 - io(t, BACK + i * .06, BACK + .3 + i * .06), W = Math.max(PHONE ? 2 : 3, RB * l * 1.6), x = RBX + RB * a; if (k < .999) { g.fillStyle = C.track; g.fillRect(x, y - H / 2 - .4, W, H + .8); } const d = (1 - Math.min(1, k)) * 12; if (k > .01 && k < .999) { g.save(); g.beginPath(); g.rect(x - 1, y - H / 2 - .4, W + 2, 16); g.clip(); g.fillStyle = C.acc; g.fillRect(x, y - H / 2 + d, W, H); g.restore(); } else if (k >= .999) { const c = 1 - io(t, T + .8, T + 1.5); if (c > 0) { g.save(); g.globalAlpha *= c; g.fillStyle = C.acc; g.fillRect(x, y - H / 2, W, H); g.restore(); } } });
+} });

@@ -364,3 +364,31 @@ async fn i2p_torrents_never_use_web_seeds() {
     s.stop().await;
     server.abort();
 }
+
+/// Issue #51: a remembered peer of a network the torrent does not use now is not called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remembered_peers_stay_on_their_network() {
+    let bridge = FakeSamBridge::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path(), &bridge, false).await;
+    let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let on_ip = l.local_addr().unwrap();
+    let on_i2p = i2p_sam::addr::remember_hash([0x51; 32]).unwrap();
+    assert_eq!(crate::i2p::addr_of_b32(&crate::i2p::b32_of(&on_i2p).unwrap()), Some(on_i2p));
+    let known = |handle: &ManagedTorrentHandle| -> Vec<SocketAddr> {
+        peers(handle).iter().map(|p| p.0).collect()
+    };
+    for (trackers, called) in [(vec![TRACKER.into()], on_i2p), (vec![], on_ip)] {
+        let sub = dir.path().join(called.port().to_string());
+        std::fs::create_dir(&sub).unwrap();
+        let (t, _, _) = seed(&s, &sub, trackers).await;
+        s.pause(&t).await.unwrap();
+        s.peer_book.put(
+            t.info_hash(),
+            [on_ip, on_i2p].map(|addr| crate::UsefulPeer { addr, seen: 1, seed: false, from: 1 }),
+        );
+        s.unpause(&t).await.unwrap();
+        assert_eq!(known(&t), [called]);
+    }
+    s.stop().await;
+}

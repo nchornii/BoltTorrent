@@ -703,7 +703,7 @@ dependencies = [
  "arg_enum_proc_macro",
  "arrayvec",
  "log",
- "num-rational 0.4.2",
+ "num-rational",
  "num-traits",
  "pastey 0.1.1",
  "rayon",
@@ -722,7 +722,7 @@ dependencies = [
  "arrayvec",
  "log",
  "nom",
- "num-rational 0.4.2",
+ "num-rational",
  "v_frame",
 ]
 
@@ -818,7 +818,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
 dependencies = [
  "fastrand",
- "gloo-timers 0.3.0",
+ "gloo-timers",
  "tokio",
 ]
 
@@ -919,7 +919,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -974,32 +974,15 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent"
-version = "2.6.0"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "bolttorrent-core",
+ "bolttorrent-lang",
  "gpui-kit",
- "serde",
  "serde_json",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "bolttorrent-api"
-version = "2.6.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "bolttorrent-core",
- "bolttorrent-services",
- "bytes",
- "futures",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1007,15 +990,13 @@ name = "bolttorrent-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bolttorrent-lang",
  "bytes",
  "chrono",
  "futures",
- "getrandom 0.4.3",
  "hex 0.4.3",
  "libc",
  "librqbit",
- "librqbit-buffers",
- "librqbit-core",
  "librqbit-i2p-sam",
  "librqbit-upnp",
  "objc2 0.6.5",
@@ -1031,8 +1012,8 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "trash",
  "url",
- "web-time",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
@@ -1040,12 +1021,12 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-desktop"
-version = "2.6.0"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "async-channel",
- "bolttorrent-api",
  "bolttorrent-core",
+ "bolttorrent-lang",
  "bolttorrent-services",
  "chrono",
  "flate2",
@@ -1053,7 +1034,7 @@ dependencies = [
  "futures-timer",
  "gpui-kit",
  "image",
- "js-sys",
+ "ksni",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -1068,38 +1049,41 @@ dependencies = [
  "tracing",
  "tray-icon",
  "ttf-parser",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "bolttorrent-server"
-version = "2.6.0"
+name = "bolttorrent-lang"
+version = "2.8.0"
 dependencies = [
- "anyhow",
- "bolttorrent-api",
- "bolttorrent-core",
- "bolttorrent-services",
- "serde_json",
- "tokio",
- "tracing",
+ "bolttorrent-lang-macros",
+ "flate2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "bolttorrent-lang-macros"
+version = "2.8.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "bolttorrent-services"
-version = "2.6.0"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
  "base64 0.23.1",
  "block2 0.6.2",
  "bolttorrent-core",
+ "bolttorrent-lang",
  "bolttorrent-winint",
- "bytes",
  "chrono",
  "encoding_rs",
  "flate2",
@@ -1138,15 +1122,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "web-time",
  "windows-sys 0.61.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
 name = "bolttorrent-setup"
-version = "2.6.0"
+version = "2.8.0"
 dependencies = [
  "async-channel",
+ "bolttorrent-lang",
  "bolttorrent-winint",
  "gpui-kit",
  "png",
@@ -1163,11 +1148,21 @@ dependencies = [
 
 [[package]]
 name = "bolttorrent-winint"
-version = "2.6.0"
+version = "2.8.0"
 dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "bolttorrent-words"
+version = "2.8.0"
+dependencies = [
+ "bolttorrent-lang",
+ "proc-macro2",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1847,7 +1842,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "typenum",
 ]
 
@@ -2755,10 +2750,6 @@ name = "futures-timer"
 version = "3.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af43fadb8a98512d547e37b4e92e0ced13e205c061b87b4623eff01d918d6968"
-dependencies = [
- "gloo-timers 0.4.1",
- "send_wrapper",
-]
 
 [[package]]
 name = "futures-util"
@@ -2775,15 +2766,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "generic-array"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffdf9f34f1447443d37393cc6c2b8313aebddcd96906caf34e54c68d8e57d7bd"
-dependencies = [
- "typenum",
 ]
 
 [[package]]
@@ -2909,18 +2891,6 @@ name = "gloo-timers"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "gloo-timers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -3830,8 +3800,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_windows 0.34.0",
@@ -4934,6 +4902,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
+dependencies = [
+ "arc-swap",
+ "crossbeam-queue",
+ "futures-util",
+ "pastey 0.2.3",
+ "serde",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5044,13 +5027,10 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-compression",
- "async-stream",
  "async-trait",
  "axum",
  "backon",
- "base64 0.23.1",
  "bitvec",
- "byteorder",
  "bytes",
  "dashmap",
  "futures",
@@ -5092,8 +5072,6 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "serde_with",
- "size_format",
- "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5180,7 +5158,6 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures",
- "indexmap 2.14.2",
  "leaky-bucket",
  "librqbit-bencode",
  "librqbit-buffers",
@@ -5190,7 +5167,6 @@ dependencies = [
  "parking_lot",
  "rand 0.10.3",
  "serde",
- "serde_derive",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -5220,6 +5196,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5227,8 +5204,8 @@ name = "librqbit-i2p-sam"
 version = "9.1.0"
 dependencies = [
  "anyhow",
- "crypto-hash",
  "data-encoding",
+ "librqbit-sha1-wrapper",
  "parking_lot",
  "rand 0.10.3",
  "tempfile",
@@ -5264,7 +5241,6 @@ dependencies = [
  "byteorder",
  "bytes",
  "criterion",
- "itertools 0.15.0",
  "librqbit-bencode",
  "librqbit-buffers",
  "librqbit-clone-to-owned",
@@ -5282,8 +5258,6 @@ dependencies = [
  "assert_cfg",
  "aws-lc-rs",
  "crypto-hash",
- "sha1",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -5929,28 +5903,15 @@ dependencies = [
 
 [[package]]
 name = "num"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8536030f9fea7127f841b45bb6243b27255787fb4eb83958aa1ef9d2fdc0c36"
-dependencies = [
- "num-complex 0.2.4",
- "num-integer",
- "num-iter",
- "num-rational 0.2.4",
- "num-traits",
-]
-
-[[package]]
-name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
  "num-bigint",
- "num-complex 0.4.6",
+ "num-complex",
  "num-integer",
  "num-iter",
- "num-rational 0.4.2",
+ "num-rational",
  "num-traits",
 ]
 
@@ -5979,16 +5940,6 @@ dependencies = [
  "serde",
  "smallvec",
  "zeroize",
-]
-
-[[package]]
-name = "num-complex"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b19411a9719e753aff12e5187b74d60d3dc449ec3f4dc21e3989c3f554bc95"
-dependencies = [
- "autocfg",
- "num-traits",
 ]
 
 [[package]]
@@ -6032,17 +5983,6 @@ version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
 dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-rational"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c000134b5dbf44adc5cb772486d335293351644b801551abe8f75c84cfa4aef"
-dependencies = [
- "autocfg",
  "num-integer",
  "num-traits",
 ]
@@ -6454,7 +6394,7 @@ dependencies = [
  "hex 0.4.3",
  "hkdf",
  "md-5",
- "num 0.4.3",
+ "num",
  "num-bigint-dig",
  "pbkdf2 0.13.0",
  "serde",
@@ -8069,12 +8009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "send_wrapper"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
-
-[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8243,17 +8177,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8367,16 +8290,6 @@ name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
-
-[[package]]
-name = "size_format"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ed5f6ab2122c6dec69dca18c72fa4590a27e581ad20d44960fe74c032a0b23b"
-dependencies = [
- "generic-array 0.12.4",
- "num 0.2.1",
-]
 
 [[package]]
 name = "skrifa"
@@ -9231,6 +9144,21 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "trash"
+version = "5.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1720ba5e47e99caccf9c4ffa27fff6721ef3739be724bca9f1cff22e6a4e79"
+dependencies = [
+ "jiff 1.1.0",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "urlencoding",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -10738,6 +10666,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

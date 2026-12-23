@@ -1,6 +1,5 @@
 //! End-to-end tests of protocol encryption, super seeding and web seeds through the engine.
 //! Everything runs on the loopback pseudo-adapter and 127.0.0.1, like `seed.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

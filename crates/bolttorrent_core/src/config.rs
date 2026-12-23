@@ -50,7 +50,9 @@ impl<'de> Deserialize<'de> for DnsServer {
 #[serde(default)]
 pub struct Config {
     /// Name of Air's network adapter, as shown in "Network Connections" (for example `TorrentVPN`).
-    /// On macOS: the network service's name, `utun4`, or the tunnel's own IPv4 address.
+    /// On macOS: the network service's name, `utun4`, or the tunnel's own IPv4 address. On Linux: the
+    /// interface's name (`wg0`), letter case included.
+    /// Empty: none is chosen and Air is off, whatever adapters there are (how the server begins).
     pub interface: String,
     /// TCP port for incoming peer connections, on the adapter's address. 0 = pick any free port
     /// (default). Set a number only if the bridge forwards that port to this computer.
@@ -74,7 +76,9 @@ pub struct Config {
     /// How often the adapter is checked, in milliseconds.
     pub check_interval_ms: u64,
     /// Where the settings, the list of torrents and the resume data live.
-    /// Default: `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent`.
+    /// Default: `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent`; Linux:
+    /// `~/.local/share/bolttorrent`.
+    /// A relative one starts at the config file's folder: "." is that folder itself.
     pub data_dir: Option<PathBuf>,
     /// DHT for public torrents, on the adapter's address. Bootstrap names are resolved with
     /// `dns` through the adapter. Never used for private torrents. The window can switch it;
@@ -114,7 +118,7 @@ impl Default for Config {
 const TEMPLATE: &str = r#"# bolttorrent settings. Restart the program after editing.
 
 # Air uses this adapter for trackers, DNS and peers. Use the name from "Network Connections".
-# When the adapter disappears, Air waits for it and Intake stays online.
+# When the adapter disappears, Air waits for it and Intake stays online. "" switches Air off.
 # This value applies until you pick an adapter in the window (Settings, Network).
 interface = "TorrentVPN"
 
@@ -164,48 +168,59 @@ utp = false
 # peer_read_write_timeout_secs = 30
 "#;
 
-/// The file as it is first written. On macOS it speaks of macOS: a tunnel's `utun` number is
-/// another one after every reconnect, its address is not.
+/// The file as it is first written, in the words of the system it is on. On macOS a tunnel's `utun`
+/// number is another one after every reconnect, its address is not.
 fn template() -> std::borrow::Cow<'static, str> {
-    if !cfg!(target_os = "macos") {
-        return TEMPLATE.into();
-    }
-    TEMPLATE
-        .replace(
-            "Use the name from \"Network Connections\".\n",
+    let (name, folder, other_folder) = if cfg!(target_os = "macos") {
+        (
             "Use the VPN's name from System Settings,\n\
              # or the tunnel's own address, e.g. \"172.31.254.1\" (\"utun4\" works too, but macOS gives\n\
              # a tunnel another number after every reconnect).\n",
+            "~/Library/Application Support/BoltTorrent",
+            "/Volumes/Data/bolttorrent",
         )
+    } else if cfg!(target_os = "linux") {
+        (
+            "Use its name as \"ip address\"\n# shows it, e.g. \"wg0\", \"tun0\" or \"proton0\".\n",
+            "~/.local/share/bolttorrent",
+            "/mnt/data/bolttorrent",
+        )
+    } else {
+        return TEMPLATE.into();
+    };
+    TEMPLATE
+        .replace("Use the name from \"Network Connections\".\n", name)
         .replace(
             " (Windows reserves\n# some port ranges for Hyper-V/WSL; if the port is unavailable, a random one is used.)",
             "\n# If the port is unavailable, a random one is used.",
         )
-        .replace("%APPDATA%\\bolttorrent", "~/Library/Application Support/BoltTorrent")
-        .replace("D:\\\\bolttorrent-data", "/Volumes/Data/bolttorrent")
+        .replace("%APPDATA%\\bolttorrent", folder)
+        .replace("D:\\\\bolttorrent-data", other_folder)
         .into()
 }
 
 /// How a full path begins, for the messages that ask for one.
 pub const EXAMPLE_DIR: &str = if cfg!(target_os = "macos") {
     "/Users/you/"
+} else if cfg!(target_os = "linux") {
+    "/home/you/"
 } else {
     "D:\\"
 };
 
 impl Config {
-    /// `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent`; Linux:
-    /// `$XDG_CONFIG_HOME/bolttorrent`, else `~/.config/bolttorrent` (or
+    /// `%APPDATA%\bolttorrent`; macOS: `~/Library/Application Support/BoltTorrent`;
+    /// Linux: `$XDG_DATA_HOME/bolttorrent` or `~/.local/share/bolttorrent` (or
     /// `./bolttorrent-data` when the system does not say where that is).
     pub fn default_dir() -> PathBuf {
         let base = if cfg!(target_os = "macos") {
             std::env::home_dir().map(|h| h.join("Library/Application Support/BoltTorrent"))
         } else if cfg!(target_os = "linux") {
-            std::env::var_os("XDG_CONFIG_HOME")
+            std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-                .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
                 .map(|p| p.join("bolttorrent"))
+                .or_else(|| std::env::home_dir().map(|h| h.join(".local/share/bolttorrent")))
         } else {
             std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("bolttorrent"))
         };
@@ -216,28 +231,57 @@ impl Config {
         self.data_dir.clone().unwrap_or_else(Self::default_dir)
     }
 
+    /// The first `config.toml` of a server (`bolttorrent-server`): Air is off until an adapter is
+    /// written into it, and the data folder is named, so the window can open the same folder.
+    pub fn create_for_server(path: &Path, data_dir: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        // "." and not the path: the folder may be moved, or be a container's volume.
+        let own = std::path::absolute(path).ok().is_some_and(|p| {
+            p.parent().map(Path::to_path_buf) == std::path::absolute(data_dir).ok()
+        });
+        let dir = toml::Value::String(if own {
+            ".".to_owned()
+        } else {
+            data_dir.display().to_string()
+        });
+        let text: String = template()
+            .lines()
+            .map(|line| match line {
+                "interface = \"TorrentVPN\"" => "interface = \"\"\n".to_owned(),
+                l if l.starts_with("# data_dir = ") => format!("data_dir = {dir}\n"),
+                l => format!("{l}\n"),
+            })
+            .collect();
+        std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    }
+
     /// Reads the file; writes the commented default one first when it does not exist.
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("cannot create {}", dir.display()))?;
+                create_own(dir).with_context(|| format!("cannot create {}", dir.display()))?;
             }
             std::fs::write(path, template().as_bytes())
                 .with_context(|| format!("cannot write {}", path.display()))?;
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        let cfg: Self =
+        let mut cfg: Self =
             toml::from_str(&text).with_context(|| format!("error in {}", path.display()))?;
         cfg.validate()?;
+        // From the file's own folder, not from wherever the program was started.
+        if let Some(dir) = cfg.data_dir.as_mut().filter(|d| d.is_relative())
+            && let Some(own) = std::path::absolute(path)?.parent()
+        {
+            *dir = std::path::absolute(own.join(&*dir))?;
+        }
         Ok(cfg)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.interface.trim().is_empty() {
-            anyhow::bail!("`interface` is empty: set the network adapter name");
-        }
         anyhow::ensure!(
             self.quiet_upload_kib > 0,
             "`quiet_upload_kib` must be positive"
@@ -260,6 +304,15 @@ impl Config {
     }
 }
 
+/// Makes the folder of the settings and the list. Homes on Linux are often open to the other users
+/// of the computer: what somebody downloads is for nobody else to read. One that is there stays as it is.
+pub fn create_own(dir: &Path) -> std::io::Result<()> {
+    let mut new = std::fs::DirBuilder::new();
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    new.recursive(true).create(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +329,19 @@ mod tests {
         assert_eq!((cfg.dht, cfg.utp), (d.dht, d.utp));
         assert_eq!(cfg.peer_connect_timeout_secs, None);
         assert_eq!(cfg.peer_read_write_timeout_secs, None);
+    }
+
+    /// Nothing about Windows is written on a Mac or on Linux, and what is written is read back.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_file_speaks_of_the_system_it_is_on() {
+        let text = template();
+        for word in ["Windows", "Network Connections", "APPDATA", "D:"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+        assert!(EXAMPLE_DIR.starts_with('/'));
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.interface, Config::default().interface);
     }
 
     #[test]
@@ -306,12 +372,50 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn empty_interface_is_rejected() {
-        let cfg = Config {
-            interface: " ".into(),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_err());
+    fn the_folder_of_the_list_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = home.path().join("share/bolttorrent");
+        Config::load_or_create(&dir.join("config.toml")).unwrap();
+        assert_eq!((mode(&dir), mode(home.path())), (0o700, 0o755));
+    }
+
+    /// Whatever adapters this computer has, none of them is Air's then.
+    #[test]
+    fn an_empty_interface_switches_air_off() {
+        use crate::AdapterProbe as _;
+        for name in ["", " "] {
+            let cfg = Config {
+                interface: name.into(),
+                ..Default::default()
+            };
+            cfg.validate().unwrap();
+            let why = crate::SystemProbe::new(cfg.interface).probe().unwrap_err();
+            assert_eq!(why, crate::adapter::NO_ADAPTER);
+        }
+    }
+
+    #[test]
+    fn a_server_begins_with_air_off_and_its_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a server's \"data\"");
+        let file = dir.path().join("new").join("config.toml");
+        Config::create_for_server(&file, &data).unwrap();
+        let cfg = Config::load_or_create(&file).unwrap();
+        assert_eq!((cfg.interface.as_str(), cfg.data_dir()), ("", data));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("# Air uses this adapter"), "the comments are there: {text}");
+        assert_eq!(cfg.dns, Config::default().dns);
+
+        // in the data folder itself the two move together
+        let (old, new) = (dir.path().join("old"), dir.path().join("moved"));
+        Config::create_for_server(&old.join("config.toml"), &old).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let cfg = Config::load_or_create(&new.join("config.toml")).unwrap();
+        assert_eq!(cfg.data_dir(), new);
     }
 }

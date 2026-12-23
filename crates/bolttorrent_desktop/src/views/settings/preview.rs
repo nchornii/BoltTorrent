@@ -1,6 +1,7 @@
 //! «Оформление»'s live preview: a small drawing of the window in one theme. Tablo is the title
-//! bar with the tabs, the tiles and the list; Classic is the menu, the tool bar, the side bar
-//! and the table. The torrents are made up and nothing in it moves or reads live data, so it
+//! bar with the tabs, the tiles, the filters with «Добавить» and the rows with their bars; Classic is
+//! the menu, the tool bar, the side bar and the table. A change of the window's own rows, tiles or
+//! head is drawn here too. The torrents are made up and nothing in it moves or reads live data, so it
 //! costs one plain layout when the page is drawn. It takes the palette to show (the chosen
 //! theme, or the one under the pointer) and the window's own fonts, text size, corners and
 //! density, which `theme` already holds for every view. It is as wide as the column it stands in
@@ -8,78 +9,98 @@
 
 use gpui_kit::{
     AnyElement, Div, FontWeight, Hsla, IntoElement as _, ParentElement as _, Styled as _, div,
-    point, prelude::FluentBuilder as _, px, relative,
+    point, prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     brand,
     i18n::L,
     prefs::Look,
     tabs::TabId,
     theme::{self, Palette},
+    views::tablo::meters::{ink_soft, meter},
 };
 
 /// A made-up torrent of the drawing.
 struct Row {
     name: &'static str,
+    /// What it does: its icon, in both looks.
+    icon: &'static str,
     line: (&'static str, &'static str),
-    ratio: (&'static str, &'static str),
-    up: (&'static str, &'static str),
+    speed: (&'static str, &'static str),
+    /// How much of it is here; of a finished one, how far the bar of what it gives has come.
     done: f32,
+    seeds: bool,
 }
 
-// `done` never ends under the figure in the middle of Classic's bar: the figure has one colour.
+const DOWN: &str = "circle-arrow-down";
+const UP: &str = "circle-arrow-up";
+
 const ROWS: [Row; 7] = [
     Row {
-        name: "Blender Open Movies 4K",
-        line: ("230 GB uploaded · 5 peers", "отдано 230 ГБ · 5 пиров"),
-        ratio: ("3.6×", "3,6×"),
-        up: ("1.7 MB/s", "1,7 МБ/с"),
-        done: 0.72,
-    },
-    Row {
-        name: "Ubuntu 24.04.1 Desktop amd64",
-        line: ("70.8 GB uploaded · 4 peers", "отдано 70,8 ГБ · 4 пира"),
-        ratio: ("12×", "12×"),
-        up: ("316 KB/s", "316 КБ/с"),
-        done: 0.95,
-    },
-    Row {
-        name: "MIT 18.01 Calculus lectures, 2024",
-        line: ("32.8 GB uploaded · 3 peers", "отдано 32,8 ГБ · 3 пира"),
-        ratio: ("1.4×", "1,4×"),
-        up: ("1.0 MB/s", "1,0 МБ/с"),
-        done: 0.28,
-    },
-    Row {
         name: "Arch Linux 2026.12.01",
-        line: ("1.9 GB uploaded · 2 peers", "отдано 1,9 ГБ · 2 пира"),
-        ratio: ("1.2×", "1,2×"),
-        up: ("84 KB/s", "84 КБ/с"),
+        icon: DOWN,
+        line: ("861 MB of 1.3 GB", "861 МБ из 1,3 ГБ"),
+        speed: ("↓ 5.1 MB/s", "↓ 5,1 МБ/с"),
+        done: 0.64,
+        seeds: false,
+    },
+    Row {
+        name: "OpenStreetMap, Europe",
+        icon: DOWN,
+        line: ("882 MB of 3.9 GB", "882 МБ из 3,9 ГБ"),
+        speed: ("↓ 1.8 MB/s", "↓ 1,8 МБ/с"),
         done: 0.22,
+        seeds: false,
+    },
+    Row {
+        name: "Kdenlive lessons",
+        icon: DOWN,
+        line: ("447 MB of 6.2 GB", "447 МБ из 6,2 ГБ"),
+        speed: ("↓ 1.0 MB/s", "↓ 1,0 МБ/с"),
+        done: 0.07,
+        seeds: false,
+    },
+    Row {
+        name: "Godot 4.5, demo projects",
+        icon: UP,
+        line: ("downloaded", "скачано"),
+        speed: ("↑ 249 KB/s", "↑ 249 КБ/с"),
+        done: 0.08,
+        seeds: true,
     },
     Row {
         name: "Sintel 4K",
-        line: ("14.2 GB uploaded · 6 peers", "отдано 14,2 ГБ · 6 пиров"),
-        ratio: ("2.7×", "2,7×"),
-        up: ("640 KB/s", "640 КБ/с"),
-        done: 0.95,
+        icon: UP,
+        line: ("downloaded", "скачано"),
+        speed: ("↑ 639 KB/s", "↑ 639 КБ/с"),
+        done: 0.35,
+        seeds: true,
+    },
+    Row {
+        name: "Freesound, nature sounds",
+        icon: "circle-pause",
+        line: ("378 MB of 922 MB", "378 МБ из 922 МБ"),
+        speed: ("", ""),
+        done: 0.41,
+        seeds: false,
     },
     Row {
         name: "Fedora Workstation 43",
-        line: ("5.1 GB uploaded · 2 peers", "отдано 5,1 ГБ · 2 пира"),
-        ratio: ("2.2×", "2,2×"),
-        up: ("210 KB/s", "210 КБ/с"),
-        done: 0.81,
-    },
-    Row {
-        name: "LibriVox audiobooks, 2025",
-        line: ("3.4 GB uploaded · 1 peer", "отдано 3,4 ГБ · 1 пир"),
-        ratio: ("0.8×", "0,8×"),
-        up: ("48 KB/s", "48 КБ/с"),
-        done: 0.3,
+        icon: "clock",
+        line: ("2.4 GB", "2,4 ГБ"),
+        speed: ("", ""),
+        done: 0.,
+        seeds: false,
     },
 ];
+
+impl Row {
+    fn works(&self) -> bool {
+        self.icon == DOWN || self.icon == UP
+    }
+}
 
 fn l(pair: (&'static str, &'static str)) -> &'static str {
     L(pair.0, pair.1)
@@ -103,17 +124,18 @@ fn seg_on(q: &Palette) -> Hsla {
 /// The window drawn in `q` as `look` shows it, `w` px wide and no higher than `room` px: as many
 /// rows as fit, three at least.
 pub(super) fn window(look: Look, q: &Palette, w: f32, room: f32) -> Div {
-    // What stands over the rows: Tablo's title bar and tiles, Classic's menu, tools and header.
+    let wide = w >= 316. * super::ui::text_scale();
+    // What stands over the rows: Tablo's title bar, tiles and filters, Classic's menu, tools and
+    // header.
     let (over, row) = match look {
-        Look::Tablo => (130., row_h(42.)),
+        Look::Tablo => (163., row_h(42.)),
         Look::Classic => (79., row_h(42. * 0.74)),
     };
     let n = (((room - over) / row) as usize).clamp(3, ROWS.len());
     let root = div()
         .flex_shrink_0()
         .w(px(w))
-        .flex()
-        .flex_col()
+        .col()
         .overflow_hidden()
         .rounded(theme::r(10.))
         .bg(q.bg)
@@ -127,19 +149,19 @@ pub(super) fn window(look: Look, q: &Palette, w: f32, room: f32) -> Div {
             inset: false,
         }])
         .font_family(theme::font_text())
-        .text_size(theme::fs(11.))
-        .line_height(theme::fs(14.))
+        .text(11., 14.)
         .text_color(q.text)
         .whitespace_nowrap();
     match look {
         Look::Tablo => root
-            .child(tablo_title(q, w >= 316. * super::ui::text_scale()))
+            .child(tablo_title(q, wide))
             .child(tablo_tiles(q))
-            .child(tablo_list(q, n)),
+            .child(tablo_filters(q, wide))
+            .child(tablo_list(q, n, wide)),
         Look::Classic => root
             .child(classic_menu(q))
             .child(classic_tools(q))
-            .child(classic_split(q, n)),
+            .child(classic_split(q, n, wide)),
     }
 }
 
@@ -151,9 +173,7 @@ fn tablo_title(q: &Palette, words: bool) -> Div {
         div()
             .h(px(20.))
             .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
+            .row(4.)
             .rounded(theme::r(5.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if on { q.text } else { q.text_2 })
@@ -172,9 +192,7 @@ fn tablo_title(q: &Palette, words: bool) -> Div {
         .flex_shrink_0()
         .h(px(30.))
         .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(7.))
+        .row(7.)
         .child(brand::name(9.5, q.text, q.k))
         .child(
             div()
@@ -184,7 +202,7 @@ fn tablo_title(q: &Palette, words: bool) -> Div {
                 .gap(px(2.))
                 .rounded(theme::r(7.))
                 .bg(q.raise_2)
-                .child(tab(TabId::All.icon(), TabId::All.default_name(), "8", true))
+                .child(tab(TabId::All.icon(), TabId::All.default_name(), "3", true))
                 .child(tab(
                     TabId::Stats.icon(),
                     if words { TabId::Stats.default_name() } else { "" },
@@ -203,15 +221,14 @@ fn tablo_tiles(q: &Palette) -> Div {
     let tile = |w: Option<f32>| {
         div()
             .when_some(w, |d, w| d.flex_shrink_0().w(px(w)))
-            .when(w.is_none(), |d| d.flex_1().min_w_0())
+            .when(w.is_none(), |d| d.rest())
             .py(px(7.))
             .px(px(9.))
             .rounded(theme::r(10.))
             .bg(q.bg_2)
             .border_1()
             .border_color(q.line)
-            .flex()
-            .flex_col()
+            .col()
     };
     let small = |t: &str| {
         div()
@@ -228,8 +245,7 @@ fn tablo_tiles(q: &Palette) -> Div {
             .child(
                 div()
                     .font_family(theme::font_display())
-                    .text_size(theme::fs(22.))
-                    .line_height(theme::fs(23.))
+                    .text(22., 23.)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(n.to_owned()),
             )
@@ -257,18 +273,62 @@ fn tablo_tiles(q: &Palette) -> Div {
         .gap(px(8.))
         .child(
             tile(None)
-                .child(small(L("Upload", "Отдача")))
-                .child(fig(L("4.9", "4,9"), L("MB/s", "МБ/с")))
+                .child(small(L("Download", "Приём")))
+                .child(fig(L("7.9", "7,9"), L("MB/s", "МБ/с")))
                 .child(bars),
         )
         .child(
             tile(Some(92.))
-                .child(small(L("Copies", "Копии")))
-                .child(fig(L("1.4", "1,4"), "×")),
+                .child(small(L("Queue", "Очередь")))
+                .child(fig("28", L("min", "мин")))
+                .child(div().flex_1())
+                .child(meter(0.16, 4., q.text, q.piece_miss).w_full()),
         )
 }
 
-fn tablo_list(q: &Palette, n: usize) -> Div {
+/// The filters over the list, and «Добавить» at their end.
+fn tablo_filters(q: &Palette, wide: bool) -> Div {
+    let chip = |name: &'static str, n: &'static str, on: bool| {
+        div()
+            .flex_shrink_0()
+            .h(px(20.))
+            .px(px(if on { 9. } else { 5. }))
+            .row(4.)
+            .rounded_full()
+            .text_size(theme::fs(10.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if on { q.bg } else { q.text_2 })
+            .when(on, |d| d.bg(q.text))
+            .child(name)
+            .child(div().text_color(if on { q.bg } else { q.text_3 }).child(n))
+    };
+    div()
+        .flex_shrink_0()
+        .h(px(20.))
+        .mx(px(10.))
+        .mb(px(8.))
+        .row(3.)
+        .child(chip(L("All", "Все"), "7", true))
+        .child(chip(L("Active", "Активные"), "5", false))
+        .when(wide, |d| d.child(chip(L("Completed", "Завершены"), "2", false)))
+        .child(
+            div()
+                .ml_auto()
+                .flex_shrink_0()
+                .h(px(20.))
+                .px(px(9.))
+                .row(3.)
+                .rounded_full()
+                .bg(q.k)
+                .text_size(theme::fs(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(q.k_ink)
+                .child(theme::svg_icon("plus", 10., q.k_ink))
+                .child(L("Add", "Добавить")),
+        )
+}
+
+fn tablo_list(q: &Palette, n: usize, wide: bool) -> Div {
     let h = row_h(42.);
     let mut list = div()
         .mx(px(10.))
@@ -278,8 +338,7 @@ fn tablo_list(q: &Palette, n: usize) -> Div {
         .bg(q.bg_2)
         .border_1()
         .border_color(q.line)
-        .flex()
-        .flex_col();
+        .col();
     for (i, r) in ROWS.iter().take(n).enumerate() {
         let sel = i == 0;
         let row = div()
@@ -287,9 +346,7 @@ fn tablo_list(q: &Palette, n: usize) -> Div {
             .flex_shrink_0()
             .h(px(h))
             .px(px(9.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .when(i > 0, |d| d.border_t_1().border_color(q.line))
             .when(sel, |d| {
                 d.bg(q.raise_2).child(
@@ -308,14 +365,17 @@ fn tablo_list(q: &Palette, n: usize) -> Div {
                     .w(px(14.))
                     .flex()
                     .justify_center()
-                    .child(theme::svg_icon("circle-arrow-up", 11., q.text_2)),
+                    .child(theme::svg_icon_as(
+                        r.icon,
+                        12.,
+                        if r.works() { q.text } else { q.text_3 },
+                        r.works(),
+                    )),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
+                    .rest()
+                    .col()
                     .child(
                         div()
                             .truncate()
@@ -325,43 +385,28 @@ fn tablo_list(q: &Palette, n: usize) -> Div {
                     .child(
                         div()
                             .truncate()
-                            .text_size(theme::fs(9.5))
-                            .line_height(theme::fs(12.))
+                            .text(9.5, 12.)
                             .text_color(q.text_3)
                             .child(l(r.line)),
                     ),
             )
+            .when(wide, |d| {
+                // The white is what it gives over what it has, the soft one what a paused one has.
+                let (on, rest) = match r.seeds {
+                    true => (q.text, ink_soft(q)),
+                    false => (if r.works() { q.text } else { ink_soft(q) }, q.piece_miss),
+                };
+                d.child(meter(r.done, 4., on, rest).flex_shrink_0().w(px(56.)))
+            })
             .child(
                 div()
                     .flex_shrink_0()
+                    .min_w(px(62.))
                     .flex()
                     .justify_end()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(q.text_2)
-                    .child(l(r.ratio)),
-            )
-            .child(if sel {
-                div()
-                    .flex_shrink_0()
-                    .h(px(18.))
-                    .px(px(9.))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(q.k)
-                    .text_size(theme::fs(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(q.k_ink)
-                    .child(L("Paused", "Пауза"))
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .min_w(px(54.))
-                    .flex()
-                    .justify_end()
-                    .text_color(q.text_2)
-                    .child(l(r.up))
-            });
+                    .child(l(r.speed)),
+            );
         list = list.child(row);
     }
     // The picked first row keeps the list's round corners.
@@ -380,9 +425,7 @@ fn classic_menu(q: &Palette) -> Div {
         .flex_shrink_0()
         .h(px(25.))
         .px(px(9.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
+        .row(10.)
         .overflow_hidden()
         .child(
             brand::tile(15.),
@@ -403,9 +446,7 @@ fn classic_tools(q: &Palette) -> Div {
     let tool = |icon: &str, text: &str| {
         div()
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(4.))
+            .row(4.)
             .text_color(q.text_2)
             .child(theme::svg_icon(icon, 10., q.text_2))
             .child(text.to_owned())
@@ -414,9 +455,7 @@ fn classic_tools(q: &Palette) -> Div {
         .flex_shrink_0()
         .h(px(30.))
         .px(px(9.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
+        .row(10.)
         .border_b_1()
         .border_color(q.line)
         .child(
@@ -424,9 +463,7 @@ fn classic_tools(q: &Palette) -> Div {
                 .flex_shrink_0()
                 .h(px(21.))
                 .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
+                .row(4.)
                 .rounded(theme::r(5.))
                 .bg(q.text)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -437,13 +474,10 @@ fn classic_tools(q: &Palette) -> Div {
         .child(tool("pause", L("Pause", "Пауза")))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .rest()
                 .h(px(21.))
                 .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
+                .row(4.)
                 .overflow_hidden()
                 .rounded(theme::r(5.))
                 .border_1()
@@ -454,27 +488,25 @@ fn classic_tools(q: &Palette) -> Div {
         )
 }
 
-fn classic_split(q: &Palette, n: usize) -> Div {
-    let item = |name: &str, n: &str, on: bool| {
+fn classic_split(q: &Palette, n: usize, wide: bool) -> Div {
+    let item = |icon: &str, color: Hsla, name: &str, n: &str, on: bool| {
         div()
             .flex_shrink_0()
             .h(px(row_h(20.)))
             .px(px(6.))
-            .flex()
-            .items_center()
-            .justify_between()
+            .row(5.)
             .rounded(theme::r(5.))
             .text_color(if on { q.text } else { q.text_2 })
-            .when(on, |d| d.bg(q.card2).border_1().border_color(q.line))
-            .child(name.to_owned())
+            .when(on, |d| d.bg(q.raise_3))
+            .when(wide, |d| d.child(theme::svg_icon_as(icon, 10., color, on)))
+            .child(div().rest().child(name.to_owned()))
             .child(div().text_color(q.text_3).child(n.to_owned()))
     };
     let side = div()
         .flex_shrink_0()
         .w(px(108.))
         .p(px(6.))
-        .flex()
-        .flex_col()
+        .col()
         .gap(px(1.))
         .bg(q.bg_2)
         .border_r_1()
@@ -484,24 +516,21 @@ fn classic_split(q: &Palette, n: usize) -> Div {
                 .px(px(6.))
                 .pt(px(2.))
                 .pb(px(3.))
-                .text_size(theme::fs(8.5))
-                .line_height(theme::fs(11.))
+                .text(8.5, 11.)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(q.text_3)
                 .child(L("STATUS", "СТАТУС")),
         )
-        .child(item(L("All", "Все"), "8", true))
-        .child(item(L("Downloading", "Качаются"), "3", false))
-        .child(item(L("Seeding", "Раздаются"), "2", false))
-        .child(item(L("Errors", "Ошибки"), "1", false));
+        .child(item("layers", q.text, L("All", "Все"), "7", true))
+        .child(item(DOWN, q.blue, L("Downloading", "Качаются"), "3", false))
+        .child(item(UP, q.green, L("Seeding", "Раздаются"), "2", false))
+        .child(item("circle-check", q.green, L("Completed", "Завершены"), "2", false));
 
     // The columns: the name takes what is left.
     let cols = |d: Div, a: AnyElement, b: AnyElement| {
         d.px(px(9.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().truncate().child(a))
+            .row(8.)
+            .child(div().rest().truncate().child(a))
             .child(div().flex_shrink_0().w(px(84.)).child(b))
     };
     let text = |t: &'static str| div().child(t).into_any_element();
@@ -516,39 +545,26 @@ fn classic_split(q: &Palette, n: usize) -> Div {
         text(L("Name", "Название")),
         text(L("Progress", "Прогресс")),
     );
-    let mut table = div().flex_1().min_w_0().flex().flex_col().child(head);
+    let mut table = div().rest().col().child(head);
     let h = row_h(42. * 0.74);
     for (i, r) in ROWS.iter().take(n).enumerate() {
-        let fill = if r.done >= 0.95 {
-            q.green
-        } else {
-            q.blue
+        // Classic's bar is thin and has its figure beside it.
+        let (share, fill) = match (r.seeds, r.works()) {
+            (true, _) => (1., q.green),
+            (_, true) => (r.done, q.blue),
+            _ => (r.done, q.gray),
         };
-        let pct = (r.done * 100.).round() as u32;
+        let pct = (share * 100.).round() as u32;
         let bar = div()
-            .relative()
-            .h(theme::fs(13.))
-            .overflow_hidden()
-            .rounded(theme::r(3.))
-            .bg(q.raise_2)
+            .row(6.)
+            .child(meter(share, 4., fill, q.piece_miss).flex_1())
             .child(
                 div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(relative(r.done.max(0.04)))
-                    .bg(fill),
-            )
-            .child(
-                div()
-                    .relative()
+                    .flex_shrink_0()
+                    .w(theme::fs(10.) * 3.4)
                     .flex()
-                    .justify_center()
-                    .text_size(theme::fs(9.))
-                    .line_height(theme::fs(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(r.done > 0.5, |d| d.text_color(theme::ink_for(fill)))
+                    .justify_end()
+                    .text_size(theme::fs(10.))
                     .child(format!("{pct}\u{a0}%")),
             );
         table = table.child(cols(
@@ -557,7 +573,12 @@ fn classic_split(q: &Palette, n: usize) -> Div {
                 .h(px(h))
                 .border_b_1()
                 .border_color(q.line)
-                .when(i == 0, |d| d.bg(q.sel)),
+                .relative()
+                .when(i == 0, |d| {
+                    d.bg(q.sel).child(
+                        div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(q.select),
+                    )
+                }),
             text(r.name),
             bar.into_any_element(),
         ));

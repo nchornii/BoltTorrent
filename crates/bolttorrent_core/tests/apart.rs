@@ -2,7 +2,6 @@
 //! later download in the folder for incomplete downloads (issue #2), and finished files go to
 //! the download's own folder one by one (issue #1). Everything runs on loopback, like
 //! `pieces.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

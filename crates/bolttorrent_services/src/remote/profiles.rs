@@ -103,7 +103,7 @@ impl std::fmt::Debug for CarriedSecret {
 }
 
 /// What bringing a copy's servers in does or did.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RemotesCarried {
     /// The names of those that are not here yet.
     pub new: Vec<String>,
@@ -121,7 +121,6 @@ fn host_name(url: &str) -> String {
 
 /// Puts the servers of a copy into `saved` (`Profiles::carry_in`). True: a password could not be
 /// encrypted, and is not kept.
-#[cfg(not(target_family = "wasm"))]
 fn merge(saved: &mut Saved, list: &[CarriedServer], secrets: &[CarriedSecret]) -> (RemotesCarried, bool) {
     let (mut out, mut unkept) = (RemotesCarried::default(), false);
     for one in list {
@@ -201,13 +200,11 @@ pub(super) fn check(mut edit: RemoteEdit) -> Result<Checked> {
     Ok(Checked { edit, url })
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(super) struct Profiles {
     file: PathBuf,
     saved: Mutex<Saved>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Profiles {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join(FILE);
@@ -454,7 +451,6 @@ mod tests {
         assert!(!dir.path().join("remotes.json.bak").exists());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_secret_is_encrypted_and_only_for_its_door() {
         let dir = tempfile::tempdir().unwrap();
@@ -578,7 +574,6 @@ mod tests {
         assert_eq!((all[2].username.as_str(), all.len()), ("guest", 3));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn passwords_of_a_copy_open_only_their_own_doors() {
         let (there, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

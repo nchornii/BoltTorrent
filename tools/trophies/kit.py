@@ -78,6 +78,7 @@ EASE = {
     "out": (0.16, 0.84, 0.36, 1.0),     # arrives
     "in": (0.64, 0.0, 0.86, 0.36),      # leaves, falls
     "pop": (0.3, 1.5, 0.6, 1.0),        # arrives a little past the mark
+    "go": (0.3, 0.34, 0.36, 1.0),       # already under way, runs down slowly: a spin, a slide
     "hold": None,
 }
 
@@ -93,7 +94,7 @@ class K:
 
 
 class B:
-    """A value computed at every `step`-th frame and joined by straight lines."""
+    """A value computed at every `step`-th frame (or at the frames of a list) and joined by straight lines."""
 
     def __init__(self, fn, step=6, t0=0, t1=END):
         self.fn, self.step, self.t0, self.t1 = fn, step, t0, t1
@@ -102,6 +103,9 @@ class B:
         return B(lambda t: f(self.fn(t)), self.step, self.t0, self.t1)
 
     def frames(self):
+        if isinstance(self.step, (list, tuple)):
+            yield from sorted({self.t0, self.t1, *(t for t in self.step if self.t0 < t < self.t1)})
+            return
         t = self.t0
         while t < self.t1:
             yield t
@@ -147,13 +151,25 @@ def prop(v, f=num, scalar=False):
         if all(s == frames[0][1] for _, s in frames):
             v = v.fn(0)
         else:
-            return {"a": 1, "k": _linear(frames)}
+            return {"a": 1, "k": _linear(frames, v.step)}
     out = _vec(v, f)
     return {"a": 0, "k": out[0] if scalar or not isinstance(v, (tuple, list)) else out}
 
 
-def _linear(frames):
-    """Linear keys, without the ones a straight line already gives."""
+def _linear(frames, step=None):
+    """Linear keys, without the ones a straight line already gives. Where the frames follow a motion
+    (`Glide.drive`), each key eases to the next one as that motion does: few keys, and no corners."""
+    drive = getattr(step, "drive", None)
+
+    def ease(a, b):
+        if drive and a >= step.fast:
+            go = drive(b) - drive(a)
+            if abs(go) > 1e-3 * step.reach:
+                k = (b - a) / 3 / go
+                y0, y1 = (drive(a + 0.01) - drive(a)) / 0.01 * k, 1 - (drive(b) - drive(b - 0.01)) / 0.01 * k
+                if max(abs(y0), abs(y1)) < 1.6:
+                    return {"x": [0.333], "y": [round(y0, 2)]}, {"x": [0.667], "y": [round(y1, 2)]}
+        return {"x": [0.167], "y": [0.167]}, {"x": [0.833], "y": [0.833]}
     keep = [frames[0]]
     for i in range(1, len(frames) - 1):
         if not (frames[i][1] == keep[-1][1] == frames[i + 1][1]):
@@ -163,9 +179,26 @@ def _linear(frames):
     for i, (t, s) in enumerate(keep):
         key = {"t": t, "s": s}
         if i < len(keep) - 1:
-            key["o"], key["i"] = {"x": [0.167], "y": [0.167]}, {"x": [0.833], "y": [0.833]}
+            key["o"], key["i"] = ease(t, keep[i + 1][0])
         out.append(key)
     return out
+
+
+class Glide(list):
+    """The frames at which things driven by one motion are written. `drive(f)`: that motion; keys between which
+    nothing but it changes need no neighbours. `fast`: up to this frame it all moves too fast to be seen
+    closely, so it is written in whole pixels and straight lines."""
+
+    def __init__(self, frames, drive=None, fast=0):
+        super().__init__(sorted({*frames, 0, END}))
+        self.drive, self.fast = drive, fast
+        self.reach = max(abs(drive(f)) for f in range(max(fast, END - 60), END + 1)) or 1 if drive else 1
+
+
+def swing(cycles=1):
+    """The frames for whatever follows a sine of so many swings in a loop."""
+    return Glide([END * (i + q) / (2 * cycles) for i in range(2 * cycles) for q in (0, 1 / 6, 1 / 2, 5 / 6)] if 60 % cycles == 0 else
+                 range(0, END, max(3, round(15 / cycles))), lambda f: math.sin(TAU * cycles * f / END))
 
 
 # ---- paths ---------------------------------------------------------------------------------------
@@ -266,9 +299,10 @@ class Path:
                         x + (p[4] - p[0]) * rb, y + (p[5] - p[1]) * rb))
         return Path(out, self.closed)
 
-    def lottie(self):
+    def lottie(self, coarse=False):
+        """`coarse`: whole pixels, for a moment of a fast move that nobody can see so closely."""
         def r(v):
-            v = round(v, 1)
+            v = round(v, 0 if coarse else 1)
             return int(v) if v == int(v) else v
         return {"c": self.closed,
                 "v": [[r(p[0]), r(p[1])] for p in self.pts],
@@ -304,7 +338,8 @@ class Morph:
         return self._with(lambda p: p.inset(d))
 
     def bbox(self):
-        return self.fn(self.t0).bbox()
+        """Where it is at rest: a loop is there at both its ends, an entrance at its last frame."""
+        return self.fn(END if self.t1 == END and not self.t0 else self.t0).bbox()
 
 
 def poly(*pts, r=0, closed=True):
@@ -547,7 +582,9 @@ def _tr(pivot=(0, 0), d=(0, 0), r=0, s=(100, 100), o=100):
 
 def _sh(path):
     if isinstance(path, Morph):
-        frames = [(t, [path.at(t).lottie()]) for t in path.frames()]
+        step = getattr(path, "step", None)
+        fast = getattr(step, "fast", 0)
+        frames = [(t, [path.at(t).lottie(t < fast)]) for t in path.frames()]
         # Lottie interpolates corresponding vertices by index. A missing vertex
         # displaces everything that follows it, including clips and outlines.
         first = frames[0][1][0]
@@ -558,7 +595,7 @@ def _sh(path):
                                  f"closed {first['c']} to {shape['c']}")
         if all(f[1] == frames[0][1] for f in frames):
             return {"ty": "sh", "ks": {"a": 0, "k": frames[0][1][0]}}
-        return {"ty": "sh", "ks": {"a": 1, "k": _linear(frames)}}
+        return {"ty": "sh", "ks": {"a": 1, "k": _linear(frames, step)}}
     return {"ty": "sh", "ks": {"a": 0, "k": path.lottie()}}
 
 
@@ -601,6 +638,21 @@ class Group:
         self.items.append([*items, st, {"ty": "tr", **_tr()}])
         return self
 
+    def paint(self, path, *paints):
+        """One path under several paints, the first at the back: (paint) or (paint, opacity) fills it,
+        (paint, opacity, width) strokes it. A path that turns is written once, not once for each paint."""
+        styles = []
+        for p in paints:
+            ink, o, w = (*p, None, None)[:3] if isinstance(p, tuple) and not isinstance(p[0], (int, float)) else (p, None, None)
+            one = Group()
+            if w is None:
+                one.fill([], ink, 100 if o is None else o)
+            else:
+                one.stroke([], ink, w, 100 if o is None else o)
+            styles.append(one.items[0][0])
+        self.items.append([*map(_sh, self._paths(path)), *reversed(styles), {"ty": "tr", **_tr()}])
+        return self
+
     def lottie(self):
         out = []
         for it in reversed(self.items):
@@ -625,10 +677,25 @@ class Layer(Group):
 
 
 class Trophy:
-    def __init__(self, key):
-        self.key, self.layers = key, []
+    """`act`: a trophy drawn in two acts has two files of 180 frames each: "in", how it comes (once), and
+    "calm", how it lives after that (round and round). None: one scene that is both."""
+
+    def __init__(self, key, act=None):
+        self.key, self.act, self.layers = key, act, []
         self.poster = 0     # the frame that stands for it while it rests
         self.fit = None     # (k, point): all of it drawn k times the size about the point
+
+    @property
+    def enters(self):
+        return self.act == "in"
+
+    def live(self, fn, wake=(64, 172)):
+        """The calm motion (a function of the frame that closes its loop). While the trophy comes it is
+        still asleep and wakes up by the end, so the two acts meet in the same picture at the same speed."""
+        if not self.enters:
+            return fn
+        a, b = wake
+        return lambda f: fn(f) * smooth((f - a) / (b - a))
 
     def layer(self, name, parent=None, pivot=(256, 256), d=(0, 0), r=0, s=(100, 100), o=100, ip=0, op=END, null=False):
         l = Layer(name, parent, dict(pivot=pivot, d=d, r=r, s=s, o=o), ip, op, null)
@@ -783,7 +850,9 @@ def shine(g, path, box, t0, t1, power=0.85, ang=32.0, width=0.5):
 
 
 def glow(g, c, r, colour, o=0.6, opacity=100):
-    g.fill(ell(*c, r), rad(c, r, (0, colour, o), (0.45, colour, o * 0.45), (1, colour, 0)), o=opacity)
+    """Light that dies away like light: no disc with an edge round the thing, on dark or on white."""
+    g.fill(ell(*c, r), rad(c, r, *[(q, colour, o * k) for q, k in
+                                   ((0, 1), (0.18, 0.80), (0.36, 0.47), (0.54, 0.21), (0.74, 0.06), (1, 0))]), o=opacity)
 
 
 def gloss(g, path, o=0.75, colour="#ffffff"):

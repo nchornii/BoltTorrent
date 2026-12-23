@@ -10,6 +10,7 @@ use gpui_kit::{
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{StateName, Torrent},
     format::{bytes, local, speed},
@@ -19,7 +20,7 @@ use crate::{
     views::list::sort::cmp_names,
 };
 
-use super::{ClassicView, site, table::row_height, ui::tok};
+use super::{ClassicView, site, size, ui::tok};
 
 /// A group as this frame shows it: what passes the filters.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -78,7 +79,7 @@ pub fn group_of(by: GroupBy, t: &Torrent, now: u64) -> (u8, String) {
                 S::WaitingAdapter | S::WaitingNetwork => (4, L("Waiting", "Ждут сеть")),
                 S::Loading => (4, L("Waiting to load", "Ещё не открыты")),
                 S::Paused => (5, L("Paused", "На паузе")),
-                S::Done => (6, crate::stops::Stop::Limit.word()),
+                S::Done => (6, crate::stops::Stop::of(t).map_or("", crate::stops::Stop::word)),
                 S::Error => (7, L("Errors", "Ошибки")),
             };
             (i, name.to_owned())
@@ -220,9 +221,7 @@ impl ClassicView {
         let moving = |icon: &'static str, v: u64| {
             (v > 0).then(|| {
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.))
+                    .row(3.)
                     .child(theme::svg_icon_inherit(icon, 12.))
                     .child(speed(v))
             })
@@ -231,10 +230,8 @@ impl ClassicView {
             .id(("cl-group", i))
             .debug_selector(|| format!("cl-group-{}", g.label))
             .flex_shrink_0()
-            .h(px(theme::row_h(row_height())))
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .h(px(size::row()))
+            .row(8.)
             .px(px(10.))
             .border_b_1()
             .border_color(p.line)

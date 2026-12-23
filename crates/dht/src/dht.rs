@@ -402,11 +402,13 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         // the schedule of the others as it was.
                         let mut by_hand = false;
                         loop {
+                            let mut by_person = false;
                             trace!("round {}", round);
                             let woken = this.dht.woken.notified();
                             let manual = family.wake.notified();
                             if by_hand {
                                 let hand = family.by_hand.lock().take();
+                                by_person = hand.as_ref().is_some_and(|h| h.by_person);
                                 this.round.lock().start_by_hand(hand);
                             }
                             let sent = this.get_peers_root(is_v4);
@@ -418,7 +420,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                                 && n > 0
                             {
                                 counters.rounds.fetch_add(1, Ordering::Relaxed);
-                                if by_hand {
+                                if by_person {
                                     counters.manual_rounds.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -1607,11 +1609,21 @@ impl DhtState {
     /// `MANUAL_SEARCHES_AT_ONCE` torrents are searched for by hand at one time. A search that
     /// started comes with the peers it finds.
     pub fn search_now(&self, info_hash: Id20) -> (SearchNow, Option<FoundByHand>) {
+        self.search_out_of_turn(info_hash, true)
+    }
+
+    /// BoltTorrent (issue #53): the same begun by the program, for a download that wants more
+    /// peers. Under the same bounds; not counted among those started by hand.
+    pub fn search_for_more(&self, info_hash: Id20) -> (SearchNow, Option<FoundByHand>) {
+        self.search_out_of_turn(info_hash, false)
+    }
+
+    fn search_out_of_turn(&self, hash: Id20, by_person: bool) -> (SearchNow, Option<FoundByHand>) {
         let families = [
             self.routing_table_v4.read().len() > 0,
             self.routing_table_v6.read().len() > 0,
         ];
-        self.searches.search_now(info_hash, families, now())
+        self.searches.search_now(hash, families, now(), by_person)
     }
 
     pub fn with_routing_tables<R, F: FnOnce(&RoutingTable, &RoutingTable) -> R>(&self, f: F) -> R {
@@ -1942,6 +1954,13 @@ mod tests {
         let after = dht.stats();
         assert_eq!((after.lookup_rounds, after.manual_rounds), (3, 1));
         assert!(matches!(dht.search_now(a).0, SearchNow::TooSoon { .. }));
+        // Issue #53: one the program begins is the same, and nobody's by hand.
+        let (started, mut found) = dht.search_for_more(b);
+        assert_eq!(started, SearchNow::Started { lookups: 1 });
+        while found.as_mut().unwrap().next().await.is_some() {}
+        assert_eq!(asked(&b), 16);
+        let after = dht.stats();
+        assert_eq!((after.lookup_rounds, after.manual_rounds), (4, 1));
 
         until("the bytes on both sides agree", || {
             let s = dht.stats();

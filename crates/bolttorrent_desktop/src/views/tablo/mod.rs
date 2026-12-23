@@ -3,9 +3,10 @@
 
 pub mod anim;
 pub mod figure;
+pub mod glance;
 pub mod meters;
 
-use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, TextRun, Window, font};
+use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, TextRun, Window};
 
 use crate::{
     api::{StateName, Torrent},
@@ -15,7 +16,7 @@ use crate::{
 /// How wide `text` is drawn in the text font at `size` and `weight`: to tell whether a name is
 /// cut short, and which parts of a row of controls still fit before it is laid out.
 pub fn text_width(window: &Window, text: &str, size: Pixels, weight: FontWeight) -> f32 {
-    let mut f = font(theme::font_text());
+    let mut f = theme::font_of(theme::font_text());
     f.weight = weight;
     let run = TextRun {
         len: text.len(),
@@ -73,9 +74,15 @@ pub fn state_solid(state: StateName) -> bool {
 /// (`scan-search`) works, and it is not the clock of one queued to download.
 pub const CHECK_WAITS_SVG: &str = "text-search";
 
+/// What was asked of it waits for its turn (issue #50), in both looks.
+pub const ASKED_SVG: &str = "hourglass";
+
 /// The icon of a torrent in the list and whether it is the solid one: its state's, but
 /// [`CHECK_WAITS_SVG`] while it waits its turn for a check (it stands, as Classic draws it).
 pub fn torrent_svg(t: &Torrent) -> (&'static str, bool) {
+    if t.asked.is_some() {
+        return (ASKED_SVG, false);
+    }
     if t.check_waits() {
         return (CHECK_WAITS_SVG, false);
     }

@@ -1,0 +1,62 @@
+/* The globe of the head and its list, and what changes with the language of the page */
+/* "Русский" on a page whose own font has no Cyrillic */
+@font-face { font-family: Cyrillic; src: url(/fonts/inter-cyr-500.woff2) format("woff2"); size-adjust: 92%; font-display: swap; }
+[data-lang="ru"] { font-family: Cyrillic, sans-serif; } [data-lang="zh"] { font-family: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; letter-spacing: 0; }
+.langs { position: relative; }
+.langs summary { display: grid; place-items: center; width: 2.5rem; height: 2.5rem; border-radius: var(--r2); color: var(--grey); list-style: none; transition: background-color .14s, color .14s; }
+.langs summary::-webkit-details-marker { display: none; }
+.langs summary:hover, .langs [open] summary { background: var(--tint); color: var(--ink); }
+.langs-list, .langs-hint { position: absolute; z-index: 40; right: 0; top: calc(100% + .5rem); border: 1px solid var(--line-2); border-radius: var(--r3); background: var(--card); box-shadow: 0 .75rem 2rem -.75rem #0004; white-space: nowrap; }
+.langs-list { min-width: 11rem; padding: .3125rem; }
+.langs-list a { display: flex; align-items: center; justify-content: space-between; min-height: 2.375rem; padding: 0 .75rem .1rem; border-radius: calc(var(--r3) - .3125rem); font-weight: 500; text-decoration: none; }
+.langs-list a:hover { background: var(--tint); }
+.langs-list a[aria-current]::after { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: var(--lemon); box-shadow: 0 0 0 1px var(--ink); }
+.langs-hint { display: flex; align-items: center; padding: 0 .25rem 0 1rem; font-size: .9375rem; }
+.langs-hint[hidden], .langs [open] + .langs-hint { display: none; }
+.langs-hint a { font-weight: 500; }
+.langs-hint button { width: 2.25rem; height: 2.5rem; color: var(--grey); font-size: 1.125rem; }
+.langs-hint button:hover { color: var(--ink); }
+.langs-line { display: flex; flex-wrap: wrap; gap: .15rem .9rem; }
+.langs-line a { padding-block: .15rem; font-size: .9375rem; color: var(--grey); text-decoration: none; }
+.langs-line a:hover { color: var(--ink); text-decoration: underline; }
+.langs-line a[aria-current] { color: var(--ink); font-weight: 500; }
+@media (max-width: 860px) { .langs summary { width: 2.75rem; height: 2.75rem; } .langs-line a { padding-block: .45rem; } }
+@media print { .langs, .langs-line { display: none; } }
+
+/* Russian: Inter Display for the large lines. The words are longer, so the largest sizes are a step smaller. */
+:root:lang(ru) :is(h1, h2, .huge) { font-family: Large, Overused, sans-serif; letter-spacing: -.028em; }
+:root:lang(ru) .foot-index a[aria-current] b::after { content: " (вы здесь)"; }
+:root:lang(pt) .foot-index a[aria-current] b::after { content: " (você está aqui)"; }
+:root:lang(hu) .foot-index a[aria-current] b::after { content: " (itt jársz)"; }
+/* Russian, Portuguese and Hungarian words are longer than the English ones */
+@media (min-width: 861px) {
+  :root:is(:lang(ru), :lang(pt), :lang(hu)) .b-list li { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.3fr) minmax(0, 2.65fr); }
+  :root:is(:lang(ru), :lang(pt), :lang(zh)) .aw-head h1 { font-size: min(5.25rem, 5.75vw); }
+  :root:lang(ru) .fq-top h1 { font-size: min(4.75rem, 5.15vw); } :root:lang(ru) .fq-btns .btn { padding-inline: 1rem; }
+  :root:lang(zh) .b-words h1 { font-size: min(5.6rem, 6.1vw); }
+}
+:root:lang(hu) .kn h1 { font-size: calc(5.2 * var(--u)); }
+@media (min-width: 861px) and (max-width: 1320px) {
+  :root:is(:lang(ru), :lang(pt), :lang(hu)) .pieces-steps li { max-width: 19.25rem; }
+  :root:is(:lang(ru), :lang(pt), :lang(hu)) .b-do .btn { padding-inline: .65rem; gap: .35rem; font-size: .9375rem; } :root:is(:lang(ru), :lang(pt), :lang(hu)) .b-do .btn span { font-size: .9375rem !important; } :root:lang(ru) .b-do .btn small { font-size: .8125rem; }
+  :root:lang(ru) .sw-knobs .pair { grid-auto-columns: auto; } :root:lang(ru) .sw-knobs .pair span { padding-inline: .1rem; font-size: .8125rem; }
+  :root:is(:lang(ru), :lang(pt)) .b-words h1 { font-size: 6.4rem; }
+}
+@media (max-width: 860px) { :root:is(:lang(ru), :lang(pt), :lang(hu)) .pieces-text h2 { font-size: min(1.75rem, 6.6vw); } :root:is(:lang(ru), :lang(pt), :lang(hu)) .kb-head h1 { white-space: normal; } :root:is(:lang(ru), :lang(pt), :lang(hu)) .grow-text h2 { white-space: normal; }
+  :root:is(:lang(ru), :lang(pt), :lang(hu)) .b-gap h2 { white-space: normal; padding-right: var(--pad); }
+  :root:lang(ru) .hero h1 { font-size: clamp(1.6rem, 8.1vw, 4.2rem); } :root:lang(ru) .g-top h1 { font-size: 13vw; } :root:lang(ru)[data-device="phone"] .g-top h1 { font-size: 14.5vw; }
+  :root:lang(ru) .b-do { gap: .375rem; } :root:lang(ru) .b-do .btn { padding-inline: .6rem; gap: .3rem; font-size: .9375rem; } :root:lang(ru) .b-do .btn span { font-size: .9375rem !important; } :root:lang(ru) .b-do .btn small { font-size: .8125rem; }
+  :root:lang(ru) .g-cmd { flex-wrap: wrap; gap: .75rem; } :root:lang(ru) .g-cmd code { flex: 1 1 100%; } :root:lang(ru) .g-cmd button { margin-left: 0; }
+}
+/* Chinese: no space is taken away between the signs, the lines stand further apart, and every sign is as wide as it is tall, so the largest sizes are smaller.
+   A heading breaks between words only: src/i18n/zh.json has a zero-width space (U+200B) where it may. */
+:root:lang(zh) .foot-index a[aria-current] b::after { content: "（当前页）"; }
+:root:lang(zh) :is(body, h1, h2, h3, .lead, .btn, p, li, b:not(.b-band b), span, text) { letter-spacing: 0; } :root:lang(zh) .foot-index :is(b, h3) { word-break: keep-all; }
+:root:lang(zh) :is(body, .lead) { line-height: 1.65; } :root:lang(zh) body { line-break: strict; }
+:root:lang(zh) :is(h1, h2) { line-height: 1.14; font-weight: 600; word-break: keep-all; overflow-wrap: anywhere; }
+:root:lang(zh) .hero h1 { font-size: min(4.65rem, 5.15vw); } :root:lang(zh) .kn h1 { font-size: calc(4.5 * var(--u)); } :root:lang(zh) .fq-top h1 { font-size: 4.5rem; line-height: 1.08; }
+:root:lang(zh) .kn-word { line-height: 1; font-weight: 600; }
+@media (max-width: 860px) {
+  :root:lang(zh) h1 { font-size: clamp(2.1rem, 10.5vw, 4rem); } :root:lang(zh) h2:not(.huge, .pieces-text h2) { font-size: clamp(2rem, 8.6vw, 3rem); } :root:lang(zh) .pieces-text h2 { font-size: min(1.75rem, 6.3vw); }
+  :root:lang(zh) .hero h1 { font-size: clamp(1.7rem, 7.9vw, 4rem); } :root:lang(zh) .kn h1 { font-size: 11vw; } :root:lang(zh) .b-words h1 { font-size: 14.5vw; } :root:lang(zh) .fq-top h1 { font-size: 2.35rem; }
+}

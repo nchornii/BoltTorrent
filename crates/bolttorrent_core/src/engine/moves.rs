@@ -1,10 +1,12 @@
-//! Download relocation and the completion queue. The network lock is never held across a copy.
+//! Download relocation. The network lock is never held across a copy.
 use super::*;
 pub(super) mod files;
 pub(super) mod journal;
+pub(super) mod waiting;
 use std::{collections::BTreeSet, sync::atomic::AtomicU64};
 
 use journal::{DriveAway, Journal, Stamp};
+use waiting::{MoveBusy, Turn, WorkerFlag, move_retry_delay};
 
 /// What the name of a file being copied to another drive begins with, until it is whole.
 const COPY_PREFIX: &str = ".bolttorrent-";
@@ -26,6 +28,15 @@ impl MoveShare {
     pub fn set(&self, done: u64, total: u64) {
         self.total.store(total, Ordering::Relaxed);
         self.done.store(done, Ordering::Relaxed);
+    }
+}
+
+impl Engine {
+    /// Moves a download's files to another folder (also on another drive) and goes on from
+    /// there with its saved pieces. Returns when the move is done.
+    pub fn move_storage(&self, hash: &str, folder: PathBuf) -> Answer<()> {
+        let hash = hash.to_owned();
+        self.run(|sh| async move { sh.move_storage(&hash, folder).await })
     }
 }
 
@@ -66,13 +77,9 @@ impl Shared {
         };
         let share = Arc::new(MoveShare::default());
         let (seed, meta, new_folder) = {
-            let _guard = self.op_lock.lock().await;
-            ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
-            let session = self.session(Kind::Intake);
-            if let Some(session) = &session {
-                // A recheck can invalidate the saved completion while this move waits.
-                self.collect(Kind::Intake, session);
-            }
+            let _guard = self.lock_open().await?;
+            // A recheck can invalidate the saved completion while this move waits.
+            let session = self.collected(Kind::Intake);
             let seed = self.seed(hash)?;
             if let Some(pending) = pending {
                 if seed.kind != Kind::Intake
@@ -104,6 +111,10 @@ impl Shared {
             self.settle_held_move(hash, true)?;
             self.ensure_not_moving(hash)?;
             self.ensure_drop_over(hash)?;
+            if pending.is_some() && self.file_checks.is_on(hash) {
+                return Err(MoveBusy("Files of the download are being checked".into()).into());
+            }
+            self.end_file_check(hash, FilesCheckEnd::Interrupted).await;
             let meta = match self.metainfo(hash) {
                 Ok(meta) => meta,
                 Err(_) => Arc::new(read_seed_metainfo(&seed)?.1),
@@ -373,8 +384,27 @@ impl Shared {
         if let (Some(session), Ok(seed)) = (&session, self.seed(hash)) {
             self.attach(session, &seed, Vec::new(), false).await;
         }
-        let saved = self.finish_action(Kind::Intake, session.as_ref()).await;
+        let saved = self.finish_action(Kind::Intake).await;
         result.and(saved)
+    }
+
+    pub(super) fn ensure_not_moving(&self, hash: &str) -> anyhow::Result<()> {
+        if self.drops.lock().get(hash) == Some(&drop_files::DropState::Working) {
+            self.ensure_drop_over(hash)?;
+        }
+        if let Some(folder) = self.moving.lock().get(hash)
+            && self.verifying.lock().contains_key(hash)
+        {
+            bail!(
+                "Its files in {} are being checked. Wait until the check ends, or pause it",
+                folder.display()
+            );
+        }
+        ensure!(
+            !self.moving.lock().contains_key(hash),
+            "The files of this download are being moved. Wait until the move finishes"
+        );
+        Ok(())
     }
 
     /// Keeps a download whose move could be neither finished nor undone out of the session,
@@ -485,7 +515,7 @@ impl Shared {
                 if let (Some(session), Ok(seed)) = (&session, self.seed(&hash)) {
                     self.attach(session, &seed, Vec::new(), false).await;
                 }
-                if let Err(e) = self.finish_action(Kind::Intake, session.as_ref()).await {
+                if let Err(e) = self.finish_action(Kind::Intake).await {
                     tracing::warn!("{e:#}");
                 }
             }
@@ -494,168 +524,6 @@ impl Shared {
                 self.publish();
             }
         }
-    }
-
-    /// Moves downloads that just finished to `move_completed_to`: one worker, one download
-    /// after another. Called every tick, which also retries the moves put back.
-    pub(super) fn start_pending_moves(self: &Arc<Self>) {
-        // The finished files of downloads still downloading, one by one (`files.rs`).
-        self.start_file_moves();
-        if self.moves_held.load(Ordering::SeqCst)
-            || self.pending_moves.lock().is_empty()
-            || self.move_worker.swap(true, Ordering::SeqCst)
-        {
-            return;
-        }
-        let sh = self.clone();
-        tokio::spawn(async move {
-            let _flag = WorkerFlag(&sh.move_worker);
-            sh.run_pending_moves().await;
-        });
-    }
-
-    pub(super) async fn run_pending_moves(self: &Arc<Self>) {
-        let batch: Vec<PendingMove> = {
-            let mut queue = self.pending_moves.lock();
-            *self.moving_soon.lock() = queue.iter().map(|p| p.hash.clone()).collect();
-            queue.drain(..).collect()
-        };
-        let mut again = Vec::new();
-        for pending in batch {
-            if self.shutdown.is_cancelled() || self.moves_held.load(Ordering::SeqCst) {
-                // `Seed::move_due` keeps it for the next start.
-                return;
-            }
-            let hash = &pending.hash;
-            let turn = Turn(&self.moving_soon, hash.clone());
-            let Ok(seed) = self.seed(hash) else { continue };
-            if seed.kind != Kind::Intake || seed.finished_unix != Some(pending.finished_unix) {
-                self.move_shares.lock().remove(hash);
-                continue;
-            }
-            if self.moving.lock().contains_key(hash) {
-                again.push((pending, turn));
-                continue;
-            }
-            // Look up the current setting for each item. A copy ahead of it may have
-            // taken minutes, during which the user chose a different destination.
-            let global = self.store.lock().settings.move_completed_to.clone();
-            let target = seed.done_folder(global.as_ref()).cloned();
-            if target.is_none() && seed.split.is_none() {
-                // The user does not want it moved any more.
-                self.forget_move_due(hash);
-                self.report_done(&pending);
-                continue;
-            }
-            // Without a folder to go to, the files kept apart come into its own.
-            let folder = target.clone().unwrap_or_else(|| seed.folder.clone());
-            let (name, old) = (seed.shown_name(), &seed.folder);
-            match self.move_if_current(hash, target, Some(&pending)).await {
-                Ok(()) => {
-                    self.move_failures.lock().remove(hash);
-                    // There already, when no file had to move.
-                    self.forget_move_due(hash);
-                    self.report_done(&pending);
-                }
-                Err(e) if e.downcast_ref::<MoveBusy>().is_some() => {
-                    tracing::debug!("Moving \"{name}\" waits for another move: {e:#}");
-                    again.push((pending, turn));
-                }
-                Err(e) => {
-                    let failures = {
-                        let mut all = self.move_failures.lock();
-                        let entry = all.entry(hash.clone()).or_insert((Instant::now(), 0));
-                        entry.1 += 1;
-                        entry.0 = Instant::now() + move_retry_delay(entry.1);
-                        entry.1
-                    };
-                    let text = format!(
-                        "Could not move the finished download \"{name}\" to {}: {e:#}. It stays in {}",
-                        folder.display(),
-                        old.display()
-                    );
-                    if failures == 1 {
-                        // Said once; later tries (further and further apart) only in the log.
-                        tracing::warn!("{text}");
-                        if let Ok(seed) = self.seed(hash) {
-                            self.event(
-                                EventKind::TorrentError,
-                                Some(&seed),
-                                &format!("Could not move to {}: {e:#}", folder.display()),
-                            );
-                        }
-                    } else {
-                        tracing::debug!("{text} (try {failures})");
-                    }
-                    self.report_done(&pending);
-                }
-            }
-        }
-        // Refused only because another move was in flight: tried again on a later tick,
-        // still ahead of the downloads that finished since.
-        let mut queue = self.pending_moves.lock();
-        for (pending, _turn) in again.into_iter().rev() {
-            if pending.done_event {
-                self.waits_to_move(&pending.hash);
-            }
-            queue.push_front(pending);
-        }
-    }
-
-    fn forget_move_due(&self, hash: &str) {
-        if let Some(seed) = self.store.lock().find_mut(hash) {
-            seed.move_due = false;
-        }
-    }
-
-    /// A download that just finished is not done yet: its files wait for their turn to move.
-    pub(super) fn waits_to_move(&self, hash: &str) {
-        self.move_shares.lock().entry(hash.to_owned()).or_default();
-    }
-
-    /// The "Download complete" event that waited for the move, recorded now that the files are
-    /// where they stay (the new folder, or the old one when the move failed).
-    fn report_done(&self, pending: &PendingMove) {
-        self.move_shares.lock().remove(&pending.hash);
-        if !pending.done_event {
-            return;
-        }
-        let Ok(seed) = self.seed(&pending.hash) else {
-            return;
-        };
-        if seed.kind != Kind::Intake || seed.finished_unix != Some(pending.finished_unix) {
-            return;
-        }
-        if let Some(seed) = self.store.lock().find_mut(&pending.hash) {
-            seed.done_due = false;
-        }
-        self.event(EventKind::DownloadDone, Some(&seed), "Download complete");
-        self.publish();
-    }
-
-    /// Whether a finished download still in the folder for incomplete downloads is queued to
-    /// move to its own folder now: at its first look this run, or, after a failed move, once
-    /// that move's delay is over (not every tick: a move takes it out of the session).
-    pub(super) fn final_move_due(&self, hash: &str, first_look: bool) -> bool {
-        let mut failures = self.move_failures.lock();
-        match failures.get_mut(hash) {
-            None => first_look,
-            Some((next, _)) if Instant::now() >= *next => {
-                // Queued now; the try sets the next delay.
-                *next = Instant::now() + Duration::from_secs(24 * 3600);
-                true
-            }
-            Some(_) => false,
-        }
-    }
-}
-
-/// A download's place in `moving_soon`, given up when its turn is over, however it ends.
-struct Turn<'a>(&'a Mutex<HashSet<String>>, String);
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.0.lock().remove(&self.1);
     }
 }
 
@@ -792,25 +660,9 @@ fn copy_across(
 /// Removes the folders of a torrent under `root` that are empty now, and `root` itself for a
 /// multi-file torrent.
 fn remove_empty_dirs(root: &Path, files: &[(PathBuf, u64)], multi_file: bool) {
-    let mut dirs: Vec<PathBuf> = files
-        .iter()
-        .flat_map(|(rel, _)| {
-            rel.ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| root.join(p))
-                .collect::<Vec<_>>()
-        })
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    crate::disk::remove_empty_parents(root, files.iter().map(|(rel, _)| rel));
     if multi_file {
-        dirs.push(root.to_owned());
-    }
-    for dir in dirs {
-        // Fails on a folder that still holds something: it stays.
-        let _ = std::fs::remove_dir(dir);
+        let _ = std::fs::remove_dir(root);
     }
 }
 

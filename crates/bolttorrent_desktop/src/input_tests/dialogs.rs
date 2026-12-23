@@ -10,29 +10,17 @@ fn magnet(n: u8) -> Source {
     Source::Magnet(format!("magnet:?xt=urn:btih:{n:040x}&dn=Torrent+{n}"))
 }
 
-impl Win {
-    fn texts(&mut self) -> Vec<String> {
-        self.read(|m| m.toasts.iter().map(|t| t.text.clone()).collect())
-    }
-
-    fn links_box(&mut self) -> String {
-        let area = self.find(&[LINKS_PLACEHOLDER]);
-        area.value(&mut self.cx)
-    }
-}
-
-/// The same file opened twice comes into the add dialog once: the second, equal to the first,
-/// used to leave the dialog stuck with "Starting…". Several say which one this is, and all can
-/// be cancelled at once.
+/// The same file opened twice comes into the add dialog once. What goes into Air is asked about one
+/// by one: each says which this is, and all can be cancelled at once.
 #[gpui_kit::test]
 fn a_queue_of_torrents_counts_skips_twins_and_is_cancelled_at_once(cx: &mut TestAppContext) {
-    let mut w = open(cx, Look::Tablo);
+    let mut w = open_with(cx, Look::Tablo, Scenario::Normal, air_on(), StartOptions::default());
     let batch = vec![magnet(1), magnet(1), magnet(2), magnet(3)];
-    w.update_model(|m, cx| m.take_sources(Kind::Intake, batch, cx));
+    w.update_model(|m, cx| m.receive_as(Kind::Air, batch, cx));
     let gate = |w: &mut Win| w.read(|m| m.gate.clone().and_then(|g| g.source));
     assert_eq!(gate(&mut w), Some(magnet(1)));
     assert_eq!(w.read(|m| (m.gate_at, m.inbox.len())), (1, 2));
-    w.update_model(|m, cx| m.receive_as(Kind::Intake, vec![magnet(1), magnet(3)], cx));
+    w.update_model(|m, cx| m.receive_as(Kind::Air, vec![magnet(1), magnet(3)], cx));
     assert_eq!(w.read(|m| m.inbox.len()), 2, "both are here already");
     // «Отмена» goes to the next one.
     assert!(w.drawn("g-cancel-all"));
@@ -42,7 +30,7 @@ fn a_queue_of_torrents_counts_skips_twins_and_is_cancelled_at_once(cx: &mut Test
     w.click_at("g-cancel-all");
     assert_eq!(w.read(|m| (m.gate.is_none(), m.inbox.len())), (true, 0));
     // Alone, it has nobody to wait for it.
-    w.update_model(|m, cx| m.receive_as(Kind::Intake, vec![magnet(1)], cx));
+    w.update_model(|m, cx| m.receive_as(Kind::Air, vec![magnet(1)], cx));
     assert!(w.drawn("g-cancel") && !w.drawn("g-cancel-all"));
     assert_eq!(w.read(|m| m.gate_at), 1);
 }
@@ -60,30 +48,33 @@ fn a_magnet_can_use_a_folder_once_without_remembering_it(cx: &mut TestAppContext
     // The checkbox is available while a magnet is still looking for its files.
     assert!(w.read(|m| m.prefs.remembers_download_folder()));
     w.click_at("g-folder");
+    w.click_at("fm-pick");
     w.cx.simulate_path_prompt_response(|_| Some(vec![picked.clone()]));
-    w.click_at("g-remember-folder");
+    w.click_at("g-folder");
+    w.click_at("fm-remember");
     assert!(w.read(|m| !m.prefs.remembers_download_folder() && m.prefs.last_download.is_none()));
     w.click_at("g-start");
     w.wait(|m| m.gate.is_none());
 
     // Re-enabling the shared setting must not let the earlier add record its folder.
     w.update_model(|m, cx| m.open_links(Some(magnet(8).key().to_owned()), cx));
-    w.click_at("ln-remember-folder");
+    w.click_at("g-folder");
+    w.click_at("fm-remember");
     assert!(w.read(|m| m.prefs.remembers_download_folder()));
-    w.click_at("ln-cancel");
+    w.click_at("g-cancel");
     w.wait(|m| {
         m.snap.as_ref().is_some_and(|s| {
             s.torrents
                 .iter()
-                .any(|t| t.name.starts_with("Wikipedia") && t.folder.starts_with(&folder))
+                .any(|t| t.name == "Torrent 7" && t.folder.starts_with(&folder))
         })
     });
     assert!(w.read(|m| m.prefs.last_download.is_none()));
     assert_eq!(w.read(|m| m.add_folder(false)), default);
 }
 
-/// An explicit destination in Add Torrent carries over to Add Links. Cancelling a new
-/// choice leaves the previous one alone, and the configured download folder never changes.
+/// An explicit destination carries over to the next torrents, links too. Cancelling a new choice
+/// leaves the previous one alone, and the configured download folder never changes.
 #[gpui_kit::test]
 fn the_add_dialogs_share_the_last_manual_destination(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
@@ -97,8 +88,9 @@ fn the_add_dialogs_share_the_last_manual_destination(cx: &mut TestAppContext) {
             cx,
         );
     });
-    w.tick_until("the file preview", |w| w.drawn("g-folder"));
+    w.tick_until("the file preview", |w| w.drawn("g-dir-root"));
     w.click_at("g-folder");
+    w.click_at("fm-pick");
     w.cx.simulate_path_prompt_response(|_| Some(vec![picked.clone()]));
     w.click_at("g-start");
     w.wait(|m| m.gate.is_none());
@@ -106,60 +98,34 @@ fn the_add_dialogs_share_the_last_manual_destination(cx: &mut TestAppContext) {
     assert_eq!(w.read(|m| m.add_folder(true)), default);
 
     w.update_model(|m, cx| m.open_links(Some(magnet(8).key().to_owned()), cx));
-    w.click_at("ln-folder");
+    w.click_at("g-folder");
+    w.click_at("fm-pick");
     w.cx.simulate_path_prompt_response(|_| Some(vec![picked.join("cancelled")]));
-    w.click_at("ln-cancel");
+    w.click_at("g-cancel");
     assert_eq!(
         w.read(|m| m.prefs.last_download.as_ref().unwrap().folder.clone()),
         folder
     );
 
     w.update_model(|m, cx| m.open_links(Some(magnet(9).key().to_owned()), cx));
-    w.click_at("ln-go");
+    w.click_at("g-start");
     w.wait(|m| {
-        m.links.is_none()
+        m.gate.is_none()
             && m.snap.as_ref().is_some_and(|s| {
                 s.torrents
                     .iter()
-                    .any(|t| t.name.starts_with("Wikipedia") && t.folder.starts_with(&folder))
+                    .any(|t| t.name == "Torrent 9" && t.folder.starts_with(&folder))
             })
     });
-}
-
-/// "Add links" closed while it adds and opened again for other links: the old run neither
-/// closes the new dialog nor writes over its box, and what it did not add can be had back.
-#[gpui_kit::test]
-fn add_links_closed_in_the_middle_leaves_the_next_one_alone(cx: &mut TestAppContext) {
-    let mut w = open(cx, Look::Tablo);
-    let text = |a: u8, b: u8| {
-        let key = |n| magnet(n).key().to_owned();
-        format!("{}\n{}", key(a), key(b))
-    };
-    w.update_model(|m, cx| m.open_links(Some(text(1, 2)), cx));
-    assert_eq!(w.links_box(), text(1, 2));
-    w.click_at("ln-go");
-    w.update_model(|m, cx| m.open_links(None, cx));
-    w.frames(1);
-    w.update_model(|m, cx| m.open_links(Some(text(3, 4)), cx));
-    w.frames(1);
-    let en = crate::i18n::lang() == crate::i18n::Lang::En;
-    let said = if en { "Not added" } else { "Не добавлено" };
-    w.tick_until("the first run ends", |w| w.texts().iter().any(|t| t.starts_with(said)));
-    assert!(w.read(|m| m.links.is_some()), "the dialog open now stays open");
-    assert_eq!(w.links_box(), text(3, 4));
-    // The toast brings the link left back.
-    w.update_model(|m, cx| m.open_links(None, cx));
-    let run = w.read(|m| m.toasts.iter().find_map(|t| t.action.clone())).expect("a button");
-    w.update_model(|m, cx| (run.run)(m, cx));
-    assert!(text(1, 2).ends_with(&w.links_box()));
 }
 
 /// The window's own settings could not be written: said once, and again only after a good save.
 #[gpui_kit::test]
 fn an_unsaved_look_is_told_once(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
+    // The same said again is one toast that counts.
     let errors = |w: &mut Win| {
-        w.read(|m| m.toasts.iter().filter(|t| t.tone == ToastTone::Error).count())
+        w.read(|m| (m.toasts.iter().filter(|t| t.tone == ToastTone::Error)).map(|t| t.times).sum::<u32>())
     };
     let save = |w: &mut Win, ok: bool| {
         let r = if ok { Ok(()) } else { Err(anyhow::anyhow!("The disk is full")) };
@@ -225,7 +191,10 @@ fn a_refused_value_is_told_when_settings_closes(cx: &mut TestAppContext) {
     };
     let en = crate::i18n::lang() == crate::i18n::Lang::En;
     let said = if en { "Not saved: Upload limit" } else { "Не сохранено: Предел отдачи" };
-    let told = |w: &mut Win| w.texts().iter().filter(|t| t.starts_with(said)).count();
+    // The same said again is one toast that counts.
+    let told = |w: &mut Win| {
+        w.read(|m| (m.toasts.iter().filter(|t| t.text.starts_with(said))).map(|t| t.times).sum::<u32>())
+    };
     type_in(&mut w, "12x");
     w.update_model(|m, cx| m.open_settings(false, None, cx));
     w.frames(3);
@@ -305,8 +274,9 @@ fn series_torrent(dir: &std::path::Path) -> String {
 
 const SERIES: &str = "Сериал - ТВ3";
 
-/// «Имя папки» (issue #14), in both looks: filled with the torrent's name, a name Windows
-/// refuses said under it with «Скачать» held back, and the name typed is the download's folder.
+/// The download's own folder (issue #14), in both looks: the first line of the files, with the
+/// torrent's name; one Windows refuses is said under it with «Скачать» held back, and the name typed
+/// is the download's folder.
 #[gpui_kit::test]
 fn the_folder_name_of_a_download_is_asked_and_checked(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("bolt-root-{}", std::process::id()));
@@ -315,22 +285,33 @@ fn the_folder_name_of_a_download_is_asked_and_checked(cx: &mut TestAppContext) {
         let mut w = open(cx, look);
         let source = Source::File(file.clone());
         w.update_model(|m, cx| m.receive_as(Kind::Intake, vec![source], cx));
-        w.tick_until("the file preview", |w| w.drawn("g-root"));
-        let name = w.find(&[SERIES]);
-        assert_eq!(name.value(&mut w.cx), SERIES, "{look:?}");
-        assert!(!w.drawn("g-root-err"), "{look:?}");
+        w.tick_until("the file preview", |w| w.drawn("g-dir-root"));
+        w.click_at("g-ren-root");
+        assert_eq!(w.typed_name(), SERIES, "{look:?}");
         // A name Windows keeps for a device: said, and nothing is added.
-        w.click(&name);
         w.keys("ctrl-a");
         w.type_text("CON");
-        assert!(w.drawn("g-root-err"), "{look:?}");
+        w.keys("enter");
+        assert!(w.drawn("g-name-err"), "{look:?}");
         w.click_at("g-start");
         assert!(w.read(|m| m.gate.is_some()), "{look:?}: «Download» waits for a good name");
-        // Another name: the download's folder is called so.
-        w.click(&name);
-        w.keys("ctrl-a");
-        w.type_text("Мой сериал");
-        assert!(!w.drawn("g-root-err"), "{look:?}");
+        // Another name: the download's folder is called so. The arrow gives back its own.
+        for (name, back) in [("Не то", true), ("Мой сериал", false)] {
+            if !w.drawn("g-name-box") {
+                w.click_at("g-ren-root");
+            }
+            w.click_at("g-name-box");
+            w.keys("ctrl-a");
+            w.type_text(name);
+            w.keys("enter");
+            w.frames(2);
+            assert!(!w.drawn("g-name-err") && w.drawn("g-back-root"), "{look:?}");
+            if back {
+                w.click_at("g-back-root");
+                w.frames(2);
+                assert!(!w.drawn("g-back-root"), "{look:?}");
+            }
+        }
         w.click_at("g-start");
         w.wait(|m| m.gate.is_none());
         w.wait(|m| {

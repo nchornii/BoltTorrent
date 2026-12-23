@@ -19,8 +19,8 @@ from pathlib import Path
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
-import readme_media as rm  # noqa: E402
+sys.path.insert(0, str(HERE))
+import media as rm  # noqa: E402
 
 EDGE = next((p for p in (Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
                          Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")) if p.exists()), None)

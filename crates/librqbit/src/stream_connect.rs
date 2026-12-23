@@ -61,7 +61,6 @@ pub(crate) struct SocksProxyConfig {
     pub host: String,
     pub port: u16,
     pub username_password: Option<(String, String)>,
-    #[cfg(any(windows, target_os = "macos"))]
     pub remote_dns: bool,
 }
 
@@ -69,7 +68,6 @@ pub(crate) struct SocksProxyConfig {
 pub(crate) struct StreamConnectorArgs {
     pub enable_tcp: bool,
     pub socks_proxy_config: Option<SocksProxyConfig>,
-    #[cfg(any(windows, target_os = "macos"))]
     pub bound_net: Option<Arc<crate::bound_net::BoundTrackerNet>>,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
@@ -124,7 +122,6 @@ impl SocksProxyConfig {
             host: host.to_owned(),
             port,
             username_password: up,
-            #[cfg(any(windows, target_os = "macos"))]
             remote_dns: url.scheme() == "socks5h",
         })
     }
@@ -167,7 +164,6 @@ gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
 #[derive(Debug)]
 pub(crate) struct StreamConnector {
     proxy_config: Option<SocksProxyConfig>,
-    #[cfg(any(windows, target_os = "macos"))]
     bound_net: Option<Arc<crate::bound_net::BoundTrackerNet>>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
@@ -201,7 +197,6 @@ impl StreamConnector {
 
         Ok(Self {
             proxy_config: config.socks_proxy_config,
-            #[cfg(any(windows, target_os = "macos"))]
             bound_net: config.bound_net,
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,
@@ -302,7 +297,6 @@ impl StreamConnector {
         if let Some(proxy) = self.proxy_config.as_ref() {
             let stream = self
                 .with_stat(ConnectionKind::Socks, addr.is_ipv6(), async {
-                    #[cfg(any(windows, target_os = "macos"))]
                     if let Some(net) = self.bound_net.as_ref() {
                         return net.connect_proxy(addr).await.map_err(Error::Anyhow);
                     }

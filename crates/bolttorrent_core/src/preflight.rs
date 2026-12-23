@@ -8,9 +8,13 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail};
-use crate::rq::{NameRules, torrent_from_bytes};
+use librqbit::{NameRules, torrent_from_bytes};
 
-use crate::{request::PreviewFile, status::host_of};
+use crate::{
+    disk::{MAX_NAME, name_units},
+    engine::PreviewFile,
+    status::host_of,
+};
 
 #[derive(Debug, Clone)]
 pub struct Analysis {
@@ -118,7 +122,7 @@ pub(crate) struct Metainfo {
 pub(crate) struct DeletedFile {
     /// Its own path in the torrent's folder: what it is called, and where it comes back to.
     pub path: Vec<String>,
-    pub kept: crate::rq::KeptEnds,
+    pub kept: librqbit::KeptEnds,
 }
 
 impl Metainfo {
@@ -134,14 +138,14 @@ impl Metainfo {
         Self::from_torrent_with(meta, rules)
     }
 
-    pub fn from_torrent<B: AsRef<[u8]> + Clone + From<crate::rq::StaticBytes>>(
-        meta: crate::rq::TorrentMetaV1<B>,
+    pub fn from_torrent<B: AsRef<[u8]> + Clone + From<librqbit::StaticBytes>>(
+        meta: librqbit::TorrentMetaV1<B>,
     ) -> anyhow::Result<Self> {
         Self::from_torrent_with(meta, NameRules::default())
     }
 
-    fn from_torrent_with<B: AsRef<[u8]> + Clone + From<crate::rq::StaticBytes>>(
-        meta: crate::rq::TorrentMetaV1<B>,
+    fn from_torrent_with<B: AsRef<[u8]> + Clone + From<librqbit::StaticBytes>>(
+        meta: librqbit::TorrentMetaV1<B>,
         rules: NameRules,
     ) -> anyhow::Result<Self> {
         let mut tracker_hosts: Vec<_> = meta
@@ -359,20 +363,10 @@ fn is_refused(c: char) -> bool {
     c < ' ' || ":<>\"|?*".contains(c)
 }
 
-/// The longest name of a file or folder, in UTF-16 units: on Windows and on a Mac's drive.
-const LONGEST_NAME: usize = 255;
-
-/// Whether a file here can have this name. A Mac takes any but one that is too long.
+/// Whether a file here can have this name. A Mac and Linux take any but one that is too long.
 fn fits(name: &str) -> bool {
-    let too_long = || name.encode_utf16().count() > LONGEST_NAME;
-    if cfg!(windows) {
-        !(is_device(name)
-            || name.ends_with(['.', ' '])
-            || name.chars().any(is_refused)
-            || too_long())
-    } else {
-        !(cfg!(target_os = "macos") && too_long())
-    }
+    let refused = || is_device(name) || name.ends_with(['.', ' ']) || name.chars().any(is_refused);
+    name_units(name) <= MAX_NAME && !(cfg!(windows) && refused())
 }
 
 /// The name as it can be on disk, changed the way qBittorrent (libtorrent) does: "_" for each
@@ -386,17 +380,17 @@ fn fitted(name: &str) -> String {
         .chars()
         .map(|c| if cfg!(windows) && is_refused(c) { '_' } else { c })
         .collect();
-    if fit.encode_utf16().count() > LONGEST_NAME {
+    if name_units(&fit) > MAX_NAME {
         let extension = fit
             .rfind('.')
             .map(|dot| fit[dot..].to_owned())
-            .filter(|e| e.encode_utf16().count() <= 10)
+            .filter(|e| name_units(e) <= 10)
             .unwrap_or_default();
         let mut units = 0;
         fit = fit
             .chars()
             .take_while(|c| {
-                units += c.len_utf16();
+                units += name_units(c.encode_utf8(&mut [0; 4]));
                 units <= 240
             })
             .collect();
@@ -555,6 +549,28 @@ mod tests {
         let names: Vec<_> = files.iter().map(|f| f.path.join("/")).collect();
         assert_eq!(names[..3], ["What?.mkv", "nul.txt", "dots. ."]);
         assert_eq!(names[3], format!("{}.mkv", "ж".repeat(240)));
+    }
+
+    /// ext4, btrfs and xfs count bytes: a name of 150 Russian letters does not fit there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_names_too_long_in_bytes_are_changed_on_linux() {
+        let (long, longer) = ("ж".repeat(123), "ж".repeat(150));
+        let mut files = files(&[
+            "What?.mkv",
+            "nul.txt",
+            &format!("{long}.mkv"),
+            &format!("{longer}.mkv"),
+            &format!("{}/{}", "字".repeat(100), "a".repeat(255)),
+        ]);
+        names_on_disk(&mut files);
+        let names: Vec<_> = files.iter().map(|f| f.path.join("/")).collect();
+        assert_eq!(names[..3], ["What?.mkv".to_owned(), "nul.txt".into(), format!("{long}.mkv")]);
+        assert_eq!(names[3], format!("{}.mkv", "ж".repeat(120)));
+        assert_eq!(names[4], format!("{}/{}", "字".repeat(80), "a".repeat(255)));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(&names[3]), b"x").expect("the drive takes it");
+        assert!(std::fs::write(dir.path().join(format!("{longer}.mkv")), b"x").is_err());
     }
 
     #[cfg(windows)]

@@ -6,6 +6,7 @@
 //! * upload slots: how many peers get data from us at once, in the whole session and per
 //!   torrent (the rest are choked; see [`crate::choker`]);
 //! * whether a finished torrent connects out to peers;
+//! * how many useful peers a torrent remembers to call them back (`peer_book`);
 //! * how many block requests one peer may have waiting with us.
 
 use std::{
@@ -39,6 +40,8 @@ pub struct PeerRulesConfig {
     pub seeding_outgoing: bool,
     /// Block requests one peer may have waiting with us; more are dropped. None = no cap.
     pub max_peer_requests: Option<usize>,
+    /// Useful peers each torrent remembers and calls back (`peer_book`); 0 = none.
+    pub remembered_peers: usize,
 }
 
 impl Default for PeerRulesConfig {
@@ -51,6 +54,7 @@ impl Default for PeerRulesConfig {
             upload_slots_per_torrent: None,
             seeding_outgoing: true,
             max_peer_requests: None,
+            remembered_peers: crate::peer_book::REMEMBERED_PEERS,
         }
     }
 }
@@ -66,6 +70,7 @@ pub struct PeerRules {
     upload_slots_per_torrent: AtomicUsize,
     seeding_outgoing: AtomicBool,
     max_peer_requests: AtomicUsize,
+    remembered_peers: AtomicUsize,
     /// Wakes the choker before its next round: the slots changed or a peer became interested.
     pub(crate) wake_choker: Notify,
 }
@@ -86,6 +91,7 @@ impl PeerRules {
             upload_slots_per_torrent: AtomicUsize::new(0),
             seeding_outgoing: AtomicBool::new(true),
             max_peer_requests: AtomicUsize::new(0),
+            remembered_peers: AtomicUsize::new(0),
             wake_choker: Notify::new(),
         };
         rules.set(config);
@@ -103,6 +109,8 @@ impl PeerRules {
         self.seeding_outgoing.store(c.seeding_outgoing, Relaxed);
         self.max_peer_requests
             .store(c.max_peer_requests.unwrap_or(0), Relaxed);
+        self.remembered_peers
+            .store(c.remembered_peers.min(crate::peer_book::MAX_REMEMBERED_PEERS), Relaxed);
         self.wake_choker.notify_one();
     }
 
@@ -116,6 +124,7 @@ impl PeerRules {
             upload_slots_per_torrent: cap(&self.upload_slots_per_torrent),
             seeding_outgoing: self.seeding_outgoing.load(Relaxed),
             max_peer_requests: cap(&self.max_peer_requests),
+            remembered_peers: self.remembered_peers(),
         }
     }
 
@@ -143,6 +152,11 @@ impl PeerRules {
 
     pub(crate) fn seeding_outgoing(&self) -> bool {
         self.seeding_outgoing.load(Relaxed)
+    }
+
+    /// 0 = nobody is remembered or called back.
+    pub(crate) fn remembered_peers(&self) -> usize {
+        self.remembered_peers.load(Relaxed)
     }
 
     /// 0 = no cap.

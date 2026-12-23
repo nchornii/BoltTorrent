@@ -28,11 +28,15 @@ pub enum Act {
     Close,
     Mode(Kind),
     Stats,
-    /// What «Restart and update» does.
+    /// What «Update and restart» does; before a version is here, what «Check» does.
     Update,
+    /// What «Move to Applications» does (a Mac, from the disk image).
+    ToApplications,
     /// What `--toast` takes.
     Toast(String),
     Move(f32, f32),
+    /// The pointer moves with the left button down: after `down` it drags what is under it.
+    Pull(f32, f32),
     Down(f32, f32),
     Up(f32, f32),
     /// Down and up at once.
@@ -45,7 +49,8 @@ pub enum Act {
     Type(String),
     /// Files brought over the window from outside, as Explorer does it: `drag <path> x,y`. The
     /// path need not exist (a folder is told from a file only if it does).
-    Drag(PathBuf, f32, f32),
+    /// Several with `|` between them.
+    Drag(Vec<PathBuf>, f32, f32),
     /// They move on: `dragto x,y`.
     DragTo(f32, f32),
     /// They are let go there: `drop x,y`.
@@ -107,10 +112,15 @@ pub fn parse_acts(s: &str) -> Result<Vec<(u64, Act)>, String> {
             "intake" => Act::Mode(Kind::Intake),
             "stats" => Act::Stats,
             "update" => Act::Update,
+            "applications" => Act::ToApplications,
             "toast" => Act::Toast(arg),
             "move" => {
                 let (x, y) = xy(&arg)?;
                 Act::Move(x, y)
+            }
+            "pull" => {
+                let (x, y) = xy(&arg)?;
+                Act::Pull(x, y)
             }
             "down" => {
                 let (x, y) = xy(&arg)?;
@@ -133,7 +143,7 @@ pub fn parse_acts(s: &str) -> Result<Vec<(u64, Act)>, String> {
                     .rsplit_once(' ')
                     .ok_or_else(|| format!("«{part}»: drag <path> x,y"))?;
                 let (x, y) = xy(at)?;
-                Act::Drag(PathBuf::from(path), x, y)
+                Act::Drag(path.split('|').map(PathBuf::from).collect(), x, y)
             }
             "dragto" => {
                 let (x, y) = xy(&arg)?;
@@ -164,7 +174,7 @@ pub fn parse_acts(s: &str) -> Result<Vec<(u64, Act)>, String> {
             "type" if !arg.is_empty() => Act::Type(arg),
             _ => {
                 return Err(format!(
-                    "«{verb}»: acts are open, close, air, intake, stats, update, toast, move, down, up, \
+                    "«{verb}»: acts are open, close, air, intake, stats, update, applications, toast, move, pull, down, up, \
                      click, menu, key, type, wheel, drag, dragto, drop, dragout"
                 ));
             }
@@ -208,14 +218,28 @@ pub fn perform(act: &Act, model: &Entity<AppModel>, window: &mut Window, cx: &mu
         Act::Close => model.update(cx, |m, cx| m.escape(cx)),
         Act::Mode(kind) => model.update(cx, |m, cx| m.set_mode(*kind, cx)),
         Act::Stats => model.update(cx, |m, cx| m.open_stats(cx)),
-        Act::Update => model.update(cx, |m, cx| m.install_update(cx)),
+        Act::Update => model.update(cx, |m, cx| {
+            if m.update.phase == crate::api::UpdatePhase::Ready {
+                m.install_update(cx)
+            } else {
+                m.check_update(cx)
+            }
+        }),
+        Act::ToApplications => model.update(cx, |m, cx| {
+            let moved = m.backend().move_to_applications();
+            cx.spawn(async move |_, cx: &mut gpui_kit::AsyncApp| match moved.await {
+                Ok(()) => cx.update(|cx| cx.quit()),
+                Err(e) => eprintln!("not moved: {e:#}"),
+            })
+            .detach();
+        }),
         Act::Toast(which) => model.update(cx, |m, cx| m.film_toast(which, cx)),
-        Act::Move(x, y) => pointer(
+        Act::Move(x, y) | Act::Pull(x, y) => pointer(
             window,
             cx,
             PlatformInput::MouseMove(MouseMoveEvent {
                 position: at(*x, *y),
-                pressed_button: None,
+                pressed_button: matches!(act, Act::Pull(..)).then_some(MouseButton::Left),
                 modifiers: m,
             }),
         ),
@@ -277,12 +301,12 @@ pub fn perform(act: &Act, model: &Entity<AppModel>, window: &mut Window, cx: &mu
                 }),
             );
         }
-        Act::Drag(path, x, y) => pointer(
+        Act::Drag(paths, x, y) => pointer(
             window,
             cx,
             PlatformInput::FileDrop(FileDropEvent::Entered {
                 position: at(*x, *y),
-                paths: ExternalPaths([path.clone()].into_iter().collect()),
+                paths: ExternalPaths(paths.iter().cloned().collect()),
             }),
         ),
         Act::DragTo(x, y) => pointer(
@@ -377,7 +401,7 @@ mod tests {
         assert_eq!(
             parse_acts("10 drag D:\\My files 300,200; 20 dragto 900,300; 30 drop 900,300").unwrap(),
             vec![
-                (10, Act::Drag("D:\\My files".into(), 300., 200.)),
+                (10, Act::Drag(vec!["D:\\My files".into()], 300., 200.)),
                 (20, Act::DragTo(900., 300.)),
                 (30, Act::Drop(900., 300.)),
             ]

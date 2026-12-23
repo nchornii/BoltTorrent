@@ -35,7 +35,7 @@ use crate::{
         ConnectionKind, ConnectionOptions, SocksProxyConfig, StreamConnector, StreamConnectorArgs,
     },
     torrent_state::{
-        ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
+        HandMade, ManagedTorrentHandle, ManagedTorrentLocked, ManagedTorrentOptions, ManagedTorrentState,
         TorrentMetadata, TorrentStateLive, initializing::TorrentStateInitializing,
     },
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite, PeerStream},
@@ -96,11 +96,59 @@ pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFi
 #[derive(Default)]
 pub struct SessionDatabase {
     torrents: HashMap<TorrentId, ManagedTorrentHandle>,
+    /// BoltTorrent: the id of the torrent with an info hash. The engine asks for each torrent of its
+    /// list by hash several times a second, and a walk over all of them for each made that the
+    /// square of the list.
+    by_hash: HashMap<Id20, TorrentId>,
+    /// BoltTorrent: the same for the other hash of a hybrid torrent (`ManagedTorrent::alt_info_hash`),
+    /// which its peers of BEP 52 name.
+    by_alt_hash: HashMap<Id20, TorrentId>,
+    /// BoltTorrent (issue #61): either hash of a torrent by the HASH('req2', …) of it that an encrypted
+    /// connection begins with. Every such connection had all torrents hashed until one fitted.
+    by_req2: HashMap<[u8; 20], Id20>,
 }
 
 impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
+        self.by_hash.insert(torrent.info_hash(), id);
+        if let Some(alt) = torrent.alt_info_hash() {
+            self.by_alt_hash.entry(alt).or_insert(id);
+        }
+        for hash in Self::hashes(&torrent) {
+            self.by_req2.insert(crate::mse::req2_hash(&hash), hash);
+        }
         self.torrents.insert(id, torrent);
+    }
+
+    fn remove_torrent(&mut self, id: TorrentId) -> Option<ManagedTorrentHandle> {
+        let torrent = self.torrents.remove(&id)?;
+        self.by_hash.remove(&torrent.info_hash());
+        if let Some(alt) = torrent.alt_info_hash()
+            && self.by_alt_hash.get(&alt) == Some(&id)
+        {
+            self.by_alt_hash.remove(&alt);
+        }
+        for hash in Self::hashes(&torrent) {
+            // The v2 part of a hybrid may be here as a torrent of its own.
+            if self.of_either_hash(hash).is_none() {
+                self.by_req2.remove(&crate::mse::req2_hash(&hash));
+            }
+        }
+        Some(torrent)
+    }
+
+    fn hashes(torrent: &ManagedTorrentHandle) -> impl Iterator<Item = Id20> {
+        [Some(torrent.info_hash()), torrent.alt_info_hash()].into_iter().flatten()
+    }
+
+    fn of_hash(&self, hash: Id20) -> Option<&ManagedTorrentHandle> {
+        self.torrents.get(self.by_hash.get(&hash)?)
+    }
+
+    /// The torrent a peer means by this hash.
+    fn of_either_hash(&self, hash: Id20) -> Option<&ManagedTorrentHandle> {
+        self.of_hash(hash)
+            .or_else(|| self.torrents.get(self.by_alt_hash.get(&hash)?))
     }
 }
 
@@ -119,7 +167,6 @@ pub struct Session {
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
     pub(crate) tracker_net: Arc<dyn tracker_comms::TrackerNet>,
-    #[cfg(any(windows, target_os = "macos"))]
     bound_net: Option<Arc<crate::bound_net::BoundTrackerNet>>,
     pub(crate) udp_tracker_client: UdpTrackerClient,
     pub(crate) disable_trackers: bool,
@@ -143,6 +190,8 @@ pub struct Session {
 
     // Limits and throttling
     pub(crate) concurrent_initialize_semaphore: Arc<tokio::sync::Semaphore>,
+    /// BoltTorrent (issues #54, #62): one border piece at a time is read.
+    pub(crate) quiet_reads: Arc<crate::quiet_reads::QuietReads>,
     pub ratelimits: Limits,
     /// Places for connected peers across all torrents of the session, if capped.
     pub(crate) peer_semaphore: Option<Arc<tokio::sync::Semaphore>>,
@@ -184,6 +233,10 @@ pub struct Session {
     pub(crate) read_cache: Arc<crate::read_cache::ReadCache>,
     /// BoltTorrent (issue #37): what happened to the torrents and their peers.
     pub(crate) journal: Arc<crate::journal::Journal>,
+    /// BoltTorrent (issue #51): the last useful peers of each torrent.
+    pub(crate) peer_book: Arc<crate::peer_book::PeerBook>,
+    /// BoltTorrent: told each time a check of a torrent's files ends.
+    pub(crate) check_ended: Arc<Notify>,
 }
 
 /// Whether `key` was not in `log` for an hour; it is there from `now` on then.
@@ -204,7 +257,7 @@ fn first_in_an_hour<K: std::hash::Hash + Eq>(
 }
 
 /// What `Session::search_dht_now` did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DhtSearch {
     pub result: dht::SearchNow,
     /// Of a search that started: the journal's entry about it. The entry with what it found comes
@@ -357,6 +410,12 @@ pub struct AddTorrentOptions {
     /// without reading; if one turned up, it waits for a slot and reads as ever.
     #[serde(default)]
     pub absent_files: Option<Vec<usize>>,
+
+    /// BoltTorrent (issue #55): files left out that cannot be written now (by index): the drive
+    /// their parts are kept on is away. The pieces they lie in are asked of nobody until the torrent
+    /// is added again.
+    #[serde(default)]
+    pub no_place_for: Vec<usize>,
     /// BoltTorrent (issue #21): take the saved bitfield without reading the files first, and
     /// hash each claimed piece the first time anything of it is to be uploaded (to a peer or a
     /// local stream); a piece that fails is never sent, loses its `have` bit and is reported
@@ -371,6 +430,12 @@ pub struct AddTorrentOptions {
     /// piece is checked, never just a sample of it.
     #[serde(default)]
     pub saved_bitfield_unchecked: bool,
+    /// BoltTorrent (issue #62): a check that finds it has to read every piece, though a saved
+    /// bitfield or the caller promised less, does not go on with that at once: it ends, and the
+    /// torrent waits for its check again, paused (`ManagedTorrent::needs_full_check`). Whoever
+    /// starts the checks lets the short ones of other torrents go first.
+    #[serde(default)]
+    pub full_check_waits: bool,
     /// How the names of a .torrent file are read: the rules a torrent was first added with, so
     /// that its files are found under the names they were given. Ignored for a magnet link,
     /// whose files are new.
@@ -604,6 +669,9 @@ pub struct SessionOptions {
     /// how many concurrent torrent initializations can happen
     pub concurrent_init_limit: Option<usize>,
 
+    /// BoltTorrent: begins as after [`Session::hold_quiet_reads`].
+    pub hold_quiet_reads: bool,
+
     /// How many blocking threads does the tokio runtime have.
     /// Will limit blocking work to that number to avoid starving the runtime.
     pub runtime_worker_threads: Option<usize>,
@@ -674,6 +742,12 @@ pub struct SessionOptions {
     /// BoltTorrent: the journal of torrents and peers. Given by the caller, it outlives the
     /// session (a restart keeps what was written); None: the session keeps its own.
     pub journal: Option<Arc<crate::journal::Journal>>,
+    /// BoltTorrent (issue #51): the useful peers of torrents. Given by the caller, they outlive
+    /// the session; None: the session keeps its own.
+    pub peer_book: Option<Arc<crate::peer_book::PeerBook>>,
+    /// BoltTorrent: told (`notify_one`) each time a check of a torrent's files ends, however it
+    /// ends: whoever starts the checks has a free place again.
+    pub check_ended: Option<Arc<Notify>>,
 }
 
 impl Default for SessionOptions {
@@ -691,6 +765,7 @@ impl Default for SessionOptions {
             default_storage_factory: None,
             cancellation_token: None,
             concurrent_init_limit: None,
+            hold_quiet_reads: false,
             runtime_worker_threads: None,
             root_span: None,
             ratelimits: LimitsConfig::default(),
@@ -716,6 +791,8 @@ impl Default for SessionOptions {
             env_proxy: None,
             read_cache: None,
             journal: None,
+            peer_book: None,
+            check_ended: None,
         }
     }
 }
@@ -815,7 +892,7 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     let builder = builder.tls_backend_native();
     // macOS asks around in the same way when it is the one to check: the roots it trusts are
     // read once and the check is ours (`tls_roots`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.tls_certs_only(crate::tls_roots::for_reqwest());
     builder
 }
@@ -972,18 +1049,13 @@ impl Session {
                 } else {
                     #[allow(unused_mut)]
                     let mut b = builder;
-                    #[cfg(not(any(windows, target_os = "macos")))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
                     // Defence in depth: the general HTTP client (not used for trackers in
                     // bound mode) still leaves with the adapter's address only.
-                    #[cfg(any(windows, target_os = "macos"))]
                     if let Some(bd) = bind_device.as_ref()
                         && let Some(ip) = bd.ipv4()
                     {
                         b = b.local_address(std::net::IpAddr::V4(ip));
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
                         {
                             b = b.interface(bd.system_name());
                         }
@@ -1009,7 +1081,6 @@ impl Session {
                 reqwest_client.clone()
             };
 
-            #[cfg(any(windows, target_os = "macos"))]
             let bound_net = bind_device.as_ref().map(|bd| {
                 let mut dns = opts.dns_servers.clone();
                 if dns.is_empty() {
@@ -1023,14 +1094,10 @@ impl Session {
                     opts.accept_invalid_tracker_certs,
                 )
             });
-            #[cfg(any(windows, target_os = "macos"))]
             let tracker_net: Arc<dyn tracker_comms::TrackerNet> = match bound_net.as_ref() {
                 Some(net) => net.clone(),
                 None => Arc::new(tracker_comms::SystemTrackerNet::new(tracker_client)),
             };
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let tracker_net: Arc<dyn tracker_comms::TrackerNet> =
-                Arc::new(tracker_comms::SystemTrackerNet::new(tracker_client));
             let tracker_net: Arc<dyn tracker_comms::TrackerNet> =
                 match opts.max_concurrent_http_announces {
                     Some(limit) => Arc::new(tracker_comms::LimitedTrackerNet::new(
@@ -1048,12 +1115,9 @@ impl Session {
 
             // Bound to an adapter, the DHT resolves its bootstrap names through the adapter's
             // DNS client too, never through the system resolver.
-            #[cfg(any(windows, target_os = "macos"))]
             let dht_resolver = bound_net
                 .clone()
                 .map(|net| net as Arc<dyn dht::BootstrapResolver>);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let dht_resolver: Option<Arc<dyn dht::BootstrapResolver>> = None;
 
             // A DHT that cannot start is not worth losing the trackers and the peers for: the
             // session goes on without it (`get_dht()` tells), as it does without uTP.
@@ -1093,7 +1157,6 @@ impl Session {
                 StreamConnector::new(StreamConnectorArgs {
                     enable_tcp: opts.connect.as_ref().map(|c| c.enable_tcp).unwrap_or(true),
                     socks_proxy_config: proxy_config,
-                    #[cfg(any(windows, target_os = "macos"))]
                     bound_net: bound_net.clone(),
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
@@ -1164,7 +1227,6 @@ impl Session {
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
                 tracker_net,
-                #[cfg(any(windows, target_os = "macos"))]
                 bound_net,
                 seed_only: opts.seed_only,
                 bound_to_device: bind_device.is_some(),
@@ -1174,6 +1236,7 @@ impl Session {
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
+                quiet_reads: Arc::new(crate::quiet_reads::QuietReads::new(opts.hold_quiet_reads)),
                 udp_tracker_client,
                 ratelimits: match opts.shared_upload_limit {
                     Some(limits) => limits.share_upload(opts.ratelimits.download_bps),
@@ -1204,7 +1267,12 @@ impl Session {
                 i2p,
                 read_cache: opts.read_cache.unwrap_or_default(),
                 journal: opts.journal.unwrap_or_default(),
+                peer_book: opts.peer_book.unwrap_or_default(),
+                check_ended: opts.check_ended.unwrap_or_default(),
             });
+            if session.peer_rules.remembered_peers() == 0 {
+                session.peer_book.clear();
+            }
 
             if let Some(rt) = session.i2p.clone() {
                 let acceptor =
@@ -1282,13 +1350,10 @@ impl Session {
                     let listen_port = listen.addr.port();
                     info!(port = listen_port, "starting UPnP port forwarder");
                     let bind_device = bind_device.clone();
-                    #[cfg(any(windows, target_os = "macos"))]
                     let http = session
                         .bound_net
                         .clone()
                         .map(|net| net as Arc<dyn librqbit_upnp::UpnpHttp>);
-                    #[cfg(not(any(windows, target_os = "macos")))]
-                    let http = None;
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = listen_port),
                         "upnp_forward",
@@ -1336,6 +1401,7 @@ impl Session {
             }
 
             session.start_speed_estimator_updater();
+            session.start_measuring_torrents();
 
             Ok(session)
         }
@@ -1424,10 +1490,8 @@ impl Session {
         let (id, torrent) = self
             .db
             .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash || t.alt_info_hash() == Some(h.info_hash))
-            .map(|(id, t)| (*id, t.clone()))
+            .of_either_hash(h.info_hash)
+            .map(|t| (t.id(), t.clone()))
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
 
         // BoltTorrent: an I2P torrent without mixed mode takes only I2P peers, the others none.
@@ -1455,14 +1519,8 @@ impl Session {
     }
 
     /// The torrent whose HASH('req2', info hash) an MSE handshake carries.
-    fn find_torrent_by_req2(&self, req2: &[u8; 20]) -> Option<Id20> {
-        self.db
-            .read()
-            .torrents
-            .values()
-            .flat_map(|t| [Some(t.info_hash()), t.alt_info_hash()])
-            .flatten()
-            .find(|hash| crate::mse::req2_hash(hash) == *req2)
+    pub(crate) fn find_torrent_by_req2(&self, req2: &[u8; 20]) -> Option<Id20> {
+        self.db.read().by_req2.get(req2).copied()
     }
 
     async fn task_listener<A: Accept>(
@@ -1552,6 +1610,29 @@ impl Session {
     /// is not known yet, an I2P-only torrent, a session without DHT and a torrent that is not
     /// running: none of them has a lookup to wake.
     pub fn search_dht_now(&self, t: &ManagedTorrent) -> anyhow::Result<DhtSearch> {
+        self.search_dht(t, true)
+    }
+
+    /// BoltTorrent (issue #53): a running download could use more peers. First those it knows:
+    /// the useful ones that wait to be called back (`peer_book`), then the others it is not
+    /// connected to. Its trackers are asked as soon as each allows it, never sooner; the DHT now,
+    /// unless the torrent is private or the DHT is not for it. Other peers cannot be asked: they
+    /// tell of theirs once a minute by themselves (PEX).
+    ///
+    /// The caller sees to it that this is rare: a round in the DHT asks up to hundreds of nodes.
+    /// It takes the place of the next one the torrent would have made by itself.
+    pub fn look_for_more_peers(&self, t: &ManagedTorrent) {
+        /// The next search comes in a minute at the earliest: enough to go through in the meantime.
+        const KNOWN_AT_ONCE: usize = 50;
+        let Some(live) = t.live() else { return };
+        live.try_known_peers(KNOWN_AT_ONCE);
+        t.shared().more_peers.notify_waiters();
+        if let Err(e) = self.search_dht(t, false) {
+            debug!(id = t.id(), "no DHT for more peers: {e:#}");
+        }
+    }
+
+    fn search_dht(&self, t: &ManagedTorrent, by_hand: bool) -> anyhow::Result<DhtSearch> {
         let private = t
             .with_metadata(|m| m.info.info().private)
             .map_err(|_| anyhow::anyhow!("The torrent's metadata is not known yet"))?;
@@ -1569,10 +1650,11 @@ impl Session {
         );
         // Before the first answer: those found later and not here are new.
         let known = live.known_peers();
-        let (mut result, found) = dht.search_now(t.info_hash());
+        let search = |hash| if by_hand { dht.search_now(hash) } else { dht.search_for_more(hash) };
+        let (mut result, found) = search(t.info_hash());
         let mut searches = Vec::from_iter(found);
         if let Some(alt) = t.alt_info_hash() {
-            let (other, found) = dht.search_now(alt);
+            let (other, found) = search(alt);
             result = join_searches(result, other);
             searches.extend(found);
         }
@@ -1580,10 +1662,12 @@ impl Session {
         if !searches.is_empty() {
             let scope = crate::JournalScope::Torrent(t.info_hash());
             let journal = self.journal.clone();
-            line = Some(journal.push(scope, None, crate::JournalEvent::DhtSearchStarted));
+            // One the program began says so in its own line (`JournalEvent::LooksForPeers`).
+            line = by_hand
+                .then(|| journal.push(scope, None, crate::JournalEvent::DhtSearchStarted));
             self.spawn(
-                debug_span!(parent: self.rs(), "dht_search_by_hand"),
-                "dht_search_by_hand",
+                debug_span!(parent: self.rs(), "dht_search_now", by_hand),
+                "dht_search_now",
                 async move {
                     let mut found = HashSet::new();
                     for mut search in searches {
@@ -1747,10 +1831,7 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            #[cfg(any(windows, target_os = "macos"))]
                             let bound = self.bound_net.is_some();
-                            #[cfg(not(any(windows, target_os = "macos")))]
-                            let bound = false;
                             if bound {
                                 let bytes =
                                     self.fetch_torrent_url(&url, 10 * 1024 * 1024, 5).await?;
@@ -1940,6 +2021,7 @@ impl Session {
 
         let start = !opts.paused && !opts.list_only;
         let reannounce = Arc::new(Notify::new());
+        let more_peers = Arc::new(Notify::new());
         let make_peer_rx = |discovery, peers, alt_info_hash| {
             self.make_peer_rx(
                 info_hash,
@@ -1949,6 +2031,7 @@ impl Session {
                 peers,
                 discovery,
                 reannounce.clone(),
+                Some(more_peers.clone()),
                 tracker_tiers.clone(),
                 alt_info_hash,
             )
@@ -2097,18 +2180,14 @@ impl Session {
 
         let _permit = self.spawner.semaphore().acquire_owned().await?;
 
+        let here = |db: &SessionDatabase| {
+            let handle = db.of_hash(info_hash).or_else(|| db.torrents.get(&id))?.clone();
+            Some(AddTorrentResponse::AlreadyManaged(handle.id(), handle))
+        };
+        if let Some(here) = here(&self.db.read()) {
+            return Ok(here);
+        }
         let (managed_torrent, metadata) = {
-            let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
-                    Some((*eid, t.clone()))
-                } else {
-                    None
-                }
-            }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
-            }
-
             let span = debug_span!(parent: self.rs(), "torrent", id);
             let peer_opts = self.merge_peer_opts(opts.peer_opts);
             let metadata = Arc::new(metadata);
@@ -2120,6 +2199,7 @@ impl Session {
                 ratelimits: Limits::new(opts.ratelimits),
                 peer_limit: AtomicUsize::new(opts.peer_limit.or(self.peer_limit).unwrap_or(0)),
                 reannounce,
+                more_peers,
                 high_priority_files: RwLock::new(Vec::new()),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
@@ -2137,6 +2217,7 @@ impl Session {
                     } else {
                         opts.initial_peers.unwrap_or_default()
                     },
+                    no_place_for: opts.no_place_for.clone(),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
@@ -2146,6 +2227,7 @@ impl Session {
                 tracker_failures: Default::default(),
                 traffic: Default::default(),
                 last_hns: Default::default(),
+                unproven: Default::default(),
                 super_seeding: std::sync::atomic::AtomicBool::new(opts.super_seeding),
                 web_seeds: parking_lot::RwLock::new(web_seeds),
                 piece_order: std::sync::atomic::AtomicU8::new(opts.piece_order.to_bits()),
@@ -2154,9 +2236,13 @@ impl Session {
                 http_seeds: parking_lot::RwLock::new(http_seeds),
                 tracker_tiers: RwLock::new(tracker_tiers),
                 journal: self.journal.clone(),
+                runs: Default::default(),
                 upload_gate: Default::default(),
             });
 
+            // BoltTorrent (issue #62): the storage may ask the drive for its folders, and a busy one
+            // answers after seconds. Not with the table of torrents locked: everything stood
+            // meanwhile, the rows of the list and the peers of the others too.
             let initializing = Arc::new(TorrentStateInitializing::new(
                 minfo.clone(),
                 metadata.clone(),
@@ -2177,6 +2263,9 @@ impl Session {
             if opts.saved_bitfield_unchecked {
                 initializing.saved_bitfield_unchecked();
             }
+            if opts.full_check_waits {
+                initializing.full_check_waits();
+            }
             let handle = Arc::new(ManagedTorrent {
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
@@ -2188,6 +2277,10 @@ impl Session {
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
             });
 
+            let mut g = self.db.write();
+            if let Some(here) = here(&g) {
+                return Ok(here);
+            }
             g.add_torrent(handle.clone(), id);
             (handle, metadata)
         };
@@ -2195,7 +2288,7 @@ impl Session {
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
-            self.db.write().torrents.remove(&id);
+            self.db.write().remove_torrent(id);
             return Err(e);
         }
 
@@ -2217,13 +2310,7 @@ impl Session {
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
         match id {
             TorrentIdOrHash::Id(id) => self.db.read().torrents.get(&id).cloned(),
-            TorrentIdOrHash::Hash(id) => self.db.read().torrents.iter().find_map(|(_, v)| {
-                if v.info_hash() == id {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }),
+            TorrentIdOrHash::Hash(hash) => self.db.read().of_hash(hash).cloned(),
         }
     }
 
@@ -2249,22 +2336,14 @@ impl Session {
             TorrentIdOrHash::Hash(h) => self
                 .db
                 .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
-                .context("no such torrent in db")?,
+                .of_hash(h)
+                .context("no such torrent in db")?
+                .id(),
         };
         let removed = self
             .db
             .write()
-            .torrents
-            .remove(&id)
+            .remove_torrent(id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
         self.peer_sources.forget(removed.info_hash());
 
@@ -2343,6 +2422,11 @@ impl Session {
         self.peer_sources.of(info_hash, addr)
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_peer_source(&self, info_hash: Id20, addr: SocketAddr, source: u8) {
+        self.peer_sources.note(info_hash, addr, source);
+    }
+
     /// Queued and running disk jobs (the statistics' I/O queue).
     pub fn io_stats(&self) -> crate::spawn_utils::IoStats {
         self.spawner.io_stats()
@@ -2363,6 +2447,7 @@ impl Session {
             t.shared().options.initial_peers.clone(),
             PeerDiscovery::for_torrent(is_private),
             t.shared().reannounce.clone(),
+            Some(t.shared().more_peers.clone()),
             t.shared().tracker_tiers.read().clone(),
             t.alt_info_hash(),
         )
@@ -2379,6 +2464,7 @@ impl Session {
         initial_peers: Vec<SocketAddr>,
         discovery: PeerDiscovery,
         reannounce: Arc<Notify>,
+        more_peers: Option<Arc<Notify>>,
         tracker_tiers: HashMap<url::Url, usize>,
         alt_info_hash: Option<Id20>,
     ) -> Option<PeerStream> {
@@ -2463,6 +2549,7 @@ impl Session {
             self.tracker_net.clone(),
             self.udp_tracker_client.clone(),
             Some(reannounce),
+            more_peers,
             self.tracker_options.clone(),
             tracker_tiers,
         );
@@ -2711,6 +2798,9 @@ impl Session {
         let old_cap = self.peer_rules.max_peer_requests();
         let old_outgoing = self.peer_rules.seeding_outgoing();
         self.peer_rules.set(rules);
+        if self.peer_rules.remembered_peers() == 0 {
+            self.peer_book.clear();
+        }
         // "Seeding outgoing connections" turned back on: the peers held back meanwhile are
         // connected to now.
         if !old_outgoing && self.peer_rules.seeding_outgoing() {
@@ -2733,12 +2823,64 @@ impl Session {
         }
     }
 
+    /// BoltTorrent (issue #51): brings the peer book up to date with the peers connected now. A
+    /// torrent that pauses or stops does it by itself.
+    pub fn note_useful_peers(&self) {
+        let torrents: Vec<_> = self.db.read().torrents.values().cloned().collect();
+        for live in torrents.iter().filter_map(|t| t.live()) {
+            live.note_useful_peers();
+        }
+    }
+
+    /// BoltTorrent (issue #51): the network is reached another way than before, for example because
+    /// a VPN came or went under a session that is bound to no adapter. The peers met until now are
+    /// not called over the new way: they would learn that both addresses are one computer's.
+    pub fn network_changed(&self) {
+        self.peer_book.other_way();
+        let torrents: Vec<_> = self.db.read().torrents.values().cloned().collect();
+        for live in torrents.iter().filter_map(|t| t.live()) {
+            live.forget_who_was_met();
+        }
+    }
+
+    /// Whether every socket is bound to one adapter.
+    pub(crate) fn bound_to_device(&self) -> bool {
+        self.bound_to_device
+    }
+
     pub fn peer_rules(&self) -> crate::peer_rules::PeerRulesConfig {
         self.peer_rules.get()
     }
 
     pub async fn clear_fastresume(&self, hash: Id20) -> anyhow::Result<()> {
         self.bitv_factory.clear(TorrentIdOrHash::Hash(hash)).await
+    }
+
+    /// BoltTorrent (issue #54): the torrent is off the list for good. The sums of its parts, which a
+    /// check leaves (`delete`, `clear_fastresume`), go too.
+    pub async fn forget_part_sums(&self, hash: Id20) -> anyhow::Result<()> {
+        let none = crate::torrent_state::SavedBorders::default();
+        self.bitv_factory.store_borders(TorrentIdOrHash::Hash(hash), &none).await
+    }
+
+    /// BoltTorrent (issue #62): whether the reads nobody waits for (`quiet_reads.rs`) wait: the disk
+    /// has a list to load, say.
+    pub fn hold_quiet_reads(&self, is_held: bool) {
+        self.quiet_reads.hold(is_held);
+    }
+
+    /// BoltTorrent (issues #29, #62): saves what was said of a torrent by hand
+    /// (`ManagedTorrent::made_by_hand`). The pieces it does not have are looked for on the disk once
+    /// more: they may have been put right since the last time.
+    pub async fn store_hand_made(&self, hash: Id20, said: HandMade) -> anyhow::Result<()> {
+        let id = TorrentIdOrHash::Hash(hash);
+        let mut borders = self.bitv_factory.load_borders(id).await.unwrap_or_default();
+        borders.read.clear();
+        borders.lacking = said.lacking;
+        borders.by_hand = true;
+        // Before the map, as ever: what it says of a piece the map has counts for nothing.
+        self.bitv_factory.store_borders(id, &borders).await?;
+        self.store_fastresume(hash, said.have).await
     }
 
     /// BoltTorrent (issue #14): saves `have` (as `CheckedPieces::have` gives it) as a torrent's
@@ -2750,6 +2892,55 @@ impl Session {
                 crate::type_aliases::BF::from_boxed_slice(have),
             )
             .await?;
+        Ok(())
+    }
+
+    /// BoltTorrent (issue #42): a check of chosen files has read these pieces (`pieces` in all) of
+    /// a torrent whose own check has not begun: whole or not. What is saved of them changes, and
+    /// of no other piece: one nobody has read stays so (`<hash>.part`, issue #32), or stays what
+    /// the saved bitfield says. It is one new file under the old one's name: after a crash there is
+    /// the old state or this one. `anew`: when nothing is saved yet, that is made too.
+    pub async fn note_checked_pieces(
+        &self,
+        hash: Id20,
+        pieces: u32,
+        read: &[(u32, bool)],
+        anew: bool,
+    ) -> anyhow::Result<()> {
+        use crate::type_aliases::BF;
+        let id = TorrentIdOrHash::Hash(hash);
+        let pieces = pieces as usize;
+        let len = pieces.div_ceil(8);
+        let none = || BF::from_boxed_slice(vec![0u8; len].into_boxed_slice());
+        let put = |bits: &mut BF, on: &dyn Fn(bool) -> bool| {
+            for (piece, whole) in read.iter().filter(|(p, _)| (*p as usize) < pieces) {
+                bits.set(*piece as usize, on(*whole));
+            }
+        };
+        let saved = self.bitv_factory.load(id).await?;
+        if let Some(saved) = saved.filter(|s| s.as_bytes().len() == len) {
+            let mut here = BF::from_boxed_slice(saved.as_bytes().into());
+            put(&mut here, &|whole| whole);
+            self.bitv_factory.store_initial_check(id, here).await?;
+            return Ok(());
+        }
+        let (mut here, mut missing) = match self.bitv_factory.load_unread(id, len).await? {
+            Some(known) => known,
+            None if anew => (none(), none()),
+            None => return Ok(()),
+        };
+        put(&mut here, &|whole| whole);
+        put(&mut missing, &|whole| !whole);
+        let mut unknown = none();
+        for piece in 0..pieces {
+            unknown.set(piece, !here[piece] && !missing[piece]);
+        }
+        let unread = crate::chunk_tracker::Unread {
+            claimed: here,
+            unknown,
+            absent: none(),
+        };
+        self.bitv_factory.store_unread(id, &unread).await?;
         Ok(())
     }
 
@@ -2777,6 +2968,15 @@ impl Session {
             .store_initial_check(TorrentIdOrHash::Hash(hash), bits)
             .await?;
         Ok(())
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.reqwest_client
+    }
+
+    /// The adapter-only way out of a session bound to one.
+    pub(crate) fn bound_net(&self) -> Option<&crate::bound_net::BoundTrackerNet> {
+        self.bound_net.as_deref()
     }
 
     /// The HTTP client for web seeds: the session's own, on the regular network (through
@@ -2905,14 +3105,11 @@ impl Session {
     /// The HTTP client the session's own UPnP uses: bound to its adapter (None when the
     /// session is not bound). For another UPnP forwarder of the same network.
     pub fn upnp_http(&self) -> Option<Arc<dyn librqbit_upnp::UpnpHttp>> {
-        #[cfg(any(windows, target_os = "macos"))]
         {
             self.bound_net
                 .clone()
                 .map(|net| net as Arc<dyn librqbit_upnp::UpnpHttp>)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        None
     }
 
     /// Downloads a .torrent file over HTTP(S). In a session bound to an adapter the request
@@ -2929,7 +3126,6 @@ impl Session {
             "http" | "https" => {}
             other => bail!("unsupported URL scheme {other:?}"),
         }
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(net) = self.bound_net.as_ref() {
             let response = net.get_limited(url, max_bytes, max_redirects).await?;
             if !(200..300).contains(&response.status) {

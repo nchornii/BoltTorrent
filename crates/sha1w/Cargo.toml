@@ -12,17 +12,22 @@ readme = "README.md"
 
 [features]
 default = ["sha1-crypto-hash"]
+# What the system hashes with, on the Mac; aws-lc on Windows and Linux (src/lib.rs says why).
 sha1-crypto-hash = ["crypto-hash"]
 sha1-ring = ["aws-lc-rs"]
 
 [dependencies]
 assert_cfg.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-crypto-hash = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 
-# a browser has neither OpenSSL nor aws-lc
-[target.'cfg(target_family = "wasm")'.dependencies]
-sha1 = "0.10"
-sha2 = "0.10"
+[target.'cfg(target_os = "macos")'.dependencies]
+crypto-hash = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# The assembler's part comes ready: nobody needs NASM to build this.
+aws-lc-rs = { workspace = true, features = ["prebuilt-nasm"] }
+
+# Linux has no hashes of its own: `crypto-hash` would take the distribution's OpenSSL, whose library has another name
+# in each (libcrypto.so.1.1, .so.3), and one program could not run on all of them.
+[target.'cfg(target_os = "linux")'.dependencies]
+aws-lc-rs.workspace = true

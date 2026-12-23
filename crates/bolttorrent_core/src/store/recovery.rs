@@ -1,4 +1,5 @@
 //! Inspect first, apply only the exact copy the user reviewed. No network or engine is running.
+use bolttorrent_lang::{L, Lf};
 use super::{Kind, Store};
 use anyhow::{Context, ensure};
 use std::{
@@ -80,30 +81,38 @@ impl Recovery {
         }))
     }
 
-    pub fn message(&self, ru: bool) -> String {
-        let date = &self.date;
-        let (air, intake) = (self.air, self.intake);
-        let count = air + intake;
-        let dir = self.root.display();
-        let comparison = match (ru, self.diff) {
-            (true, Some((a, b, c))) => format!(
-                "Только в копии — {a}. Только в основном списке — {b}. Другая папка или пауза — {c}."
+    /// The question, in the language of the program.
+    pub fn message(&self) -> String {
+        let comparison = match self.diff {
+            Some((added, removed, changed)) => Lf!(
+                "Only in backup: {added}. Only in current list: {removed}. Different folder or pause: {changed}.",
+                "Только в копии — {added}. Только в основном списке — {removed}. Другая папка или пауза — {changed}.",
             ),
-            (false, Some((a, b, c))) => format!(
-                "Only in backup: {a}. Only in current list: {b}. Different folder or pause: {c}."
-            ),
-            (true, None) => "Сравнить задачи нельзя. Основной список недоступен.".into(),
-            (false, None) => "The current list is unavailable for comparison.".into(),
+            None => L(
+                "The current list is unavailable for comparison.",
+                "Сравнить задачи нельзя. Основной список недоступен.",
+            )
+            .to_owned(),
         };
-        if ru {
-            format!(
-                "Не удалось загрузить список раздач.\n\nКопия от {date}\nТоррентов — {count}: {intake} в обычной сети, {air} через VPN.\n{comparison}\n\nПапка данных\n{dir}\n\nЕсли исходный файл сохранился, его копия останется в этой папке под именем «seeds.json.damaged-…». Вернутся настройки движка и старые задачи, включая автоматические действия.\n\nВосстановить список из копии и запустить BoltTorrent?"
-            )
-        } else {
-            format!(
-                "The torrent list could not be loaded.\n\nBackup from {date}\n{count} torrents: {intake} on the regular network, {air} through the VPN.\n{comparison}\n\nData folder\n{dir}\n\nAny existing file will be kept as seeds.json.damaged-… in this folder. Previous engine settings, tasks and automatic actions will return.\n\nRestore this backup and start BoltTorrent?"
-            )
-        }
+        Lf!(
+            "The torrent list could not be loaded.\n\nBackup from {date}\n{count} torrents: {intake} on the regular network, {air} through the VPN.\n{comparison}\n\nData folder\n{dir}\n\nAny existing file will be kept as seeds.json.damaged-… in this folder. Previous engine settings, tasks and automatic actions will return.\n\nRestore this backup and start BoltTorrent?",
+            "Не удалось загрузить список раздач.\n\nКопия от {date}\nТоррентов — {count}: {intake} в обычной сети, {air} через VPN.\n{comparison}\n\nПапка данных\n{dir}\n\nЕсли исходный файл сохранился, его копия останется в этой папке под именем «seeds.json.damaged-…». Вернутся настройки движка и старые задачи, включая автоматические действия.\n\nВосстановить список из копии и запустить BoltTorrent?",
+            date = self.date,
+            count = self.air + self.intake,
+            intake = self.intake,
+            air = self.air,
+            dir = self.root.display(),
+        )
+    }
+
+    /// The copy in one line, for a program without a window.
+    pub fn summary(&self) -> String {
+        let (air, intake) = (self.air, self.intake);
+        format!(
+            "from {}, {} torrents: {intake} on the regular network, {air} through the VPN",
+            self.date,
+            air + intake
+        )
     }
 
     pub fn restore(self) -> anyhow::Result<()> {
@@ -145,7 +154,7 @@ mod tests {
         fs::write(&main, bad).unwrap();
         let offer = Recovery::inspect(root).unwrap().unwrap();
         assert_eq!(offer.diff, Some((0, 1, 0)));
-        assert!(offer.message(true).contains("Только в основном списке — 1"));
+        assert!(bolttorrent_lang::speaking(bolttorrent_lang::Lang::Ru, || offer.message()).contains("Только в основном списке — 1"));
         drop(offer);
         assert_eq!(fs::read(&main).unwrap(), bad);
         Recovery::inspect(root).unwrap().unwrap().restore().unwrap();

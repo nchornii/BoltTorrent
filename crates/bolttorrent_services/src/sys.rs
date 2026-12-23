@@ -14,6 +14,11 @@ pub fn existing(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The drive a folder is on (or would be): its size and what is left. Waits for the drive.
+pub fn disk_room(path: &Path) -> Option<bolttorrent_core::disk::DiskRoom> {
+    bolttorrent_core::disk::disk_room(&existing(path)?)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::{os::windows::process::CommandExt, path::Path, process::Command};
@@ -62,6 +67,11 @@ mod imp {
             cmd.arg(&target);
         }
         cmd.spawn().map(|_| ())
+    }
+
+    /// Opens the Recycle Bin.
+    pub fn open_bin() -> std::io::Result<()> {
+        Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn().map(|_| ())
     }
 
     /// Opens a file with the program Windows associates with it (a playlist in the user's player).
@@ -139,18 +149,26 @@ mod imp {
         Ok((status != ERROR_ALREADY_EXISTS).then_some(lock))
     }
 
-    /// False when another BoltTorrent (old or new window) already uses the same data folder.
-    pub fn single_instance(key: &str) -> bool {
-        // the same name the first BoltTorrent window uses, so the two never run on one list
-        let name = instance_key("bolttorrent", key);
-        match claim_lock(&name) {
-            Ok(Some(lock)) => {
-                // Keep the handle open until the process ends: that is the lock.
-                std::mem::forget(lock);
-                true
-            }
-            Ok(None) => false,
-            Err(_) => false,
+    /// The file `path` for this process alone; None: another one has it. It goes away with the
+    /// handle, also when the process is killed.
+    pub fn lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE},
+            Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE},
+        };
+        let file = std::fs::File::options()
+            .access_mode(GENERIC_WRITE | DELETE)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path);
+        match file {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }
@@ -162,14 +180,21 @@ mod imp {
         io,
         os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
         path::{Path, PathBuf},
-        process::{Command, Stdio},
     };
+    #[cfg(target_os = "macos")]
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "linux")]
+    use crate::linux;
+    #[cfg(target_os = "linux")]
+    pub use linux::{open::open_bin, session::is_ending as windows_is_closing};
 
     pub fn free_space(path: &Path) -> Option<u64> {
         bolttorrent_core::disk::free_room(&super::existing(path)?)
     }
 
     /// Runs one of the system's small tools and waits for it: it only hands a request over.
+    #[cfg(target_os = "macos")]
     fn tell(tool: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
         let out = Command::new(tool).args(args).stdin(Stdio::null()).output()?;
         if out.status.success() {
@@ -180,6 +205,7 @@ mod imp {
     }
 
     /// Opens Finder on the folder, or with the file selected.
+    #[cfg(target_os = "macos")]
     pub fn reveal(path: &Path) -> io::Result<()> {
         let Some(target) = super::existing(path) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Folder not found"));
@@ -191,30 +217,108 @@ mod imp {
         }
     }
 
+    /// Opens the Trash.
+    #[cfg(target_os = "macos")]
+    pub fn open_bin() -> io::Result<()> {
+        let home = std::env::home_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Folder not found"))?;
+        tell("/usr/bin/open", &[home.join(".Trash").as_os_str()])
+    }
+
+    /// Opens the file manager on the folder, or with the file selected.
+    #[cfg(target_os = "linux")]
+    pub fn reveal(path: &Path) -> io::Result<()> {
+        let Some(target) = super::existing(path) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Folder not found"));
+        };
+        linux::open::reveal(&target)
+    }
+
     /// Opens a file with the app macOS associates with it (a playlist in the user's player).
+    #[cfg(target_os = "macos")]
     pub fn shell_open(path: &Path) -> io::Result<()> {
         tell("/usr/bin/open", &[path.as_os_str()])
     }
 
+    /// Opens a file with the program the desktop associates with it.
+    #[cfg(target_os = "linux")]
+    pub fn shell_open(path: &Path) -> io::Result<()> {
+        linux::open::open(path.as_os_str())
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn sleep() -> bool {
         tell("/usr/bin/pmset", &["sleepnow".as_ref()]).is_ok()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn sleep() -> bool {
+        linux::power::sleep().inspect_err(|e| tracing::warn!("{e:#}")).is_ok()
+    }
+
     /// macOS asks the user once whether BoltTorrent may control System Events.
+    #[cfg(target_os = "macos")]
     pub fn shutdown() -> io::Result<()> {
         let script = "tell application \"System Events\" to shut down";
         tell("/usr/bin/osascript", &["-e".as_ref(), script.as_ref()])
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn shutdown() -> io::Result<()> {
+        linux::power::shut_down().map_err(|e| io::Error::other(format!("{e:#}")))
+    }
+
     /// macOS quits the programs first, and says nothing of why.
+    #[cfg(target_os = "macos")]
     pub fn windows_is_closing() -> bool {
         false
     }
 
-    /// The folder for locks and sockets of running copies. Not a temporary one: macOS clears
-    /// those of files nobody touched for three days.
+    /// Set once, before anything is locked (`run_dir_or`).
+    static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+    /// The locks and sockets of this process go into `dir` when their usual folder is not there and
+    /// cannot be made: the user of a service or a container often has no home.
+    pub fn run_dir_or(dir: &Path) {
+        if RUN_DIR.get().is_none() && !is_writable(&run_dir()) {
+            let _ = RUN_DIR.set(dir.join("run"));
+        }
+    }
+
+    /// Made if it is not there yet.
+    fn is_writable(dir: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the path ends with a 0.
+        dir.is_absolute()
+            && std::fs::create_dir_all(dir).is_ok()
+            && unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0
+    }
+
+    /// The folder for locks and sockets of running copies.
+    /// On Linux, prefers an absolute `$XDG_RUNTIME_DIR/bolttorrent` when available.
     pub fn run_dir() -> PathBuf {
+        if let Some(own) = RUN_DIR.get() {
+            return own.clone();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return runtime.join("bolttorrent");
+        }
         bolttorrent_core::Config::default_dir().join("run")
+    }
+
+    /// `dir` is a folder, no link to one, and this user's.
+    pub fn own_folder(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: asks for a number and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        dir.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == me)
     }
 
     /// A file locked for as long as this lives; the system lets go of it when the process ends.
@@ -275,16 +379,24 @@ mod imp {
         }
     }
 
-    /// False when another BoltTorrent already uses the same data folder.
-    pub fn single_instance(key: &str) -> bool {
-        match claim_lock(&instance_key("bolttorrent", key)) {
-            Ok(Some(lock)) => {
-                // Kept until the process ends: that is the lock.
-                std::mem::forget(lock);
-                true
-            }
-            _ => false,
+    /// The file `path` for this process alone; None: another one has it. The file stays, the
+    /// system lets go of the lock when the process ends.
+    pub fn lock_file(path: &Path) -> io::Result<Option<File>> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // SAFETY: the File owns the live descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
         }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(e)
     }
 
     #[cfg(test)]
@@ -302,6 +414,15 @@ mod imp {
         }
 
         #[test]
+        fn a_folder_nobody_can_make_is_not_for_locks() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(super::is_writable(&dir.path().join("made/now")));
+            // What a user without a home gets, and what lies on a disk that cannot be written.
+            assert!(!super::is_writable("bolttorrent-data/run".as_ref()));
+            assert!(!super::is_writable("/proc/run".as_ref()));
+        }
+
+        #[test]
         fn there_is_room_to_tell_of() {
             let free = super::free_space(&std::env::temp_dir().join("not/there")).unwrap();
             assert!(free > 1 << 20);
@@ -310,6 +431,79 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// A data folder taken by this process (`take_folder`), until this is dropped.
+pub struct FolderLock {
+    _name: InstanceLock,
+    _file: Option<std::fs::File>,
+}
+
+/// The data folder for this process alone, or None when another BoltTorrent still has it after
+/// `wait` (one that has just closed lets go of it a moment later). Two locks: the name every
+/// window has used since the first one, which only the user's own session sees, and a file in the
+/// folder, which also holds against a server started before anybody signed in, by another user or
+/// in a container that has the folder as a volume.
+pub fn take_folder(dir: &Path, wait: std::time::Duration) -> Option<FolderLock> {
+    let until = std::time::Instant::now() + wait;
+    let name = instance_key("bolttorrent", &dir.to_string_lossy());
+    let file = dir.join("bolttorrent.lock");
+    let (mut named, mut filed) = (None, None);
+    loop {
+        if named.is_none() {
+            named = claim_lock(&name).ok().flatten();
+        }
+        if named.is_some() && filed.is_none() {
+            filed = match lock_file(&file) {
+                Ok(f) => f.map(Some),
+                Err(e) => {
+                    // A disk without such locks must not keep BoltTorrent from starting.
+                    tracing::warn!("Could not lock {}: {e}", file.display());
+                    Some(None)
+                }
+            };
+        }
+        if let (Some(_), Some(_)) = (&named, &filed) {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Some(FolderLock {
+        _name: named?,
+        _file: filed?,
+    })
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_data_folder_belongs_to_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = take_folder(dir.path(), Duration::ZERO).expect("free");
+        assert!(take_folder(dir.path(), Duration::ZERO).is_none(), "taken");
+        // the file alone holds too, as against another session, where the name is not seen
+        let file = dir.path().join("bolttorrent.lock");
+        assert!(lock_file(&file).unwrap().is_none(), "the file is taken");
+        drop(held);
+        let other = lock_file(&file).unwrap().expect("free again");
+        assert!(take_folder(dir.path(), Duration::ZERO).is_none(), "the file is another's");
+        drop(other);
+        assert!(take_folder(dir.path(), Duration::from_secs(5)).is_some());
+    }
+
+    /// A list on a disk that is gone or read-only is told of by the engine, not here.
+    #[test]
+    fn a_folder_that_cannot_be_locked_does_not_stop_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(take_folder(&dir.path().join("not/there"), Duration::ZERO).is_some());
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -343,10 +537,9 @@ mod tests {
             };
             let held = CreateMutexW(&attributes, 0, wide.as_ptr());
             assert!(!held.is_null());
-            assert!(!super::single_instance(&key));
             assert!(matches!(super::claim_lock(&name), Ok(None)));
             CloseHandle(held);
         }
-        assert!(super::single_instance(&key), "free again");
+        assert!(super::claim_lock(&name).unwrap().is_some(), "free again");
     }
 }

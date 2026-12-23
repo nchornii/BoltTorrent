@@ -16,9 +16,10 @@ use gpui_kit::{
 };
 
 use super::{Key, SettingsView, ui};
+use crate::theme::Words as _;
 use crate::{
     api::{AppSettings, Kind},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     layout::{
         ClassicLayout, Column, InspectorDock, Layout, PaneDock, Panel, Section, StatusItem,
         TabloLayout, Tile,
@@ -59,13 +60,16 @@ fn tab_line(t: TabId) -> &'static str {
 
 /// The keys that open the `n` tabs of the bar, as many as there are.
 fn tab_keys(n: usize) -> String {
-    crate::i18n::here(match (lang(), n) {
-        (Lang::En, 1) => "Ctrl+1 opens it.".to_owned(),
-        (Lang::Ru, 1) => "Ctrl+1 открывает её.".to_owned(),
-        (Lang::En, 2) => "Ctrl+1 and 2 open them in this order.".to_owned(),
-        (Lang::Ru, 2) => "Ctrl+1 и 2 открывают их в этом порядке.".to_owned(),
-        (Lang::En, _) => "Ctrl+1, 2 and 3 open them in this order.".to_owned(),
-        (Lang::Ru, _) => "Ctrl+1, 2 и 3 открывают их в этом порядке.".to_owned(),
+    crate::i18n::here(match n {
+        1 => L("Ctrl+1 opens it.", "Ctrl+1 открывает её.").to_owned(),
+        2 => L(
+            "Ctrl+1 and 2 open them in this order.",
+            "Ctrl+1 и 2 открывают их в этом порядке.",
+        ).to_owned(),
+        _ => L(
+            "Ctrl+1, 2 and 3 open them in this order.",
+            "Ctrl+1, 2 и 3 открывают их в этом порядке.",
+        ).to_owned(),
     })
 }
 
@@ -83,9 +87,7 @@ fn mini(
         .flex_shrink_0()
         .size(px(28.))
         .rounded(theme::r(6.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .middle()
         .text_color(if enabled {
             p.text_2
         } else {
@@ -113,8 +115,7 @@ fn tile_net(t: Tile) -> &'static str {
 /// The frame of an ordered list in a wide row: lines under one another with hairlines.
 fn list_box(p: &Palette) -> Div {
     div()
-        .flex()
-        .flex_col()
+        .col()
         .rounded(theme::r(8.))
         .border_1()
         .border_color(p.line)
@@ -125,9 +126,7 @@ fn list_box(p: &Palette) -> Div {
 /// One line of a list; `last` has no hairline under it.
 fn list_line(last: bool, p: &Palette) -> Div {
     div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
+        .row(8.)
         .min_h(px(40.))
         .pt(px(4.))
         .pb(px(4.))
@@ -139,19 +138,15 @@ fn list_line(last: bool, p: &Palette) -> Div {
 /// The name of a line (cut with an ellipsis) and optional quiet words, in a column after it.
 fn line_text(name: &'static str, line: Option<SharedString>, p: &Palette) -> Div {
     div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(12.))
+        .rest()
+        .row(12.)
         .child(
             div()
                 // In a Mac's smallest window the name gives room to the line.
                 .when(line.is_some(), |d| d.w(px(200. * ui::text_scale())).flex_shrink(1.))
                 .min_w_0()
                 .truncate()
-                .text_size(theme::fs(13.))
-                .line_height(theme::fs(18.))
+                .text(13., 18.)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
                 .child(name),
@@ -163,8 +158,7 @@ fn line_text(name: &'static str, line: Option<SharedString>, p: &Palette) -> Div
                     .min_w(px(100. * ui::text_scale()))
                     .line_clamp(2)
                     .text_ellipsis()
-                    .text_size(theme::fs(12.5))
-                    .line_height(theme::fs(18.))
+                    .text(12.5, 18.)
                     .text_color(p.text_2)
                     .child(s),
             )
@@ -249,9 +243,7 @@ impl SettingsView {
             .h(px(28.))
             .ml(px(-6.))
             .rounded(theme::r(5.))
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .text_color(p.text_3)
             .cursor_grab()
             .hover(move |s| s.text_color(hover))
@@ -412,7 +404,7 @@ impl SettingsView {
         };
         // What a tab shows is said beside its name where two lines of it have the room: not in a
         // Mac's smallest window.
-        let room = window.viewport_size().width.as_f32() - 746. > 90. * ui::text_scale();
+        let room = crate::chrome::room(window).width.as_f32() - 746. > 90. * ui::text_scale();
         let mut list = list_box(p);
         for (i, &t) in rows.iter().enumerate() {
             let hidden = i >= n_shown;
@@ -445,8 +437,7 @@ impl SettingsView {
                 .child(name_box)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .rest()
                         .line_clamp(2)
                         .text_ellipsis()
                         .text_size(theme::fs(12.5))
@@ -454,10 +445,10 @@ impl SettingsView {
                         .when(room, |d| d.child(if hidden {
                             // The key after the shown tabs' opens a hidden Statistics.
                             let n = n_shown + 1;
-                            crate::i18n::here(match lang() {
-                                Lang::En => format!("Hidden: Ctrl+{n} still opens it"),
-                                Lang::Ru => format!("Скрыта: Ctrl+{n} по-прежнему открывает"),
-                            })
+                            crate::i18n::here(Lf!(
+                                "Hidden: Ctrl+{n} still opens it",
+                                "Скрыта: Ctrl+{n} по-прежнему открывает",
+                            ))
                         } else {
                             tab_line(t).to_owned()
                         })),
@@ -527,7 +518,7 @@ impl SettingsView {
             "{} {}",
             L(
                 "Their order and names; an empty box keeps the tab's own name. In the window: drag a tab, double click it to rename it, right click it for the rest.",
-                "Порядок и названия; пустое поле оставляет вкладке её имя. В\u{a0}окне: перетащите вкладку, двойной щелчок переименовывает, правый щелчок\u{a0}— остальное.",
+                "Порядок и названия; пустое поле оставляет вкладке её имя. В\u{a0}окне: перетащите вкладку, двойной щелчок переименовывает, правый открывает остальное.",
             ),
             tab_keys(n_shown)
         ))
@@ -565,11 +556,7 @@ impl SettingsView {
             "Выключено: один список, сначала ошибки, потом загрузки, потом раздачи. В\u{a0}Табло переключатель в\u{a0}плитке скорости выбирает, о\u{a0}какой из двух сетей говорят плитки",
         ))
         .keywords("merge split all together объединить разделить все вместе")
-        .on_click(cx.listener(|this, _, _, cx| this.edit_tab_bar(cx, |t| t.merged = !t.merged)))
-        .changed(
-            tabs.merged != d.merged,
-            cx.listener(move |this, _, _, cx| this.edit_tab_bar(cx, |t| t.merged = d.merged)),
-        );
+        .flips(tabs.merged, d.merged, cx, |this, cx, to| this.edit_tab_bar(cx, |t| to(&mut t.merged)));
         group.row(split)
     }
 
@@ -594,21 +581,17 @@ impl SettingsView {
             }))
         });
         let width_line = match t.inspector_w {
-            Some(w) => match lang() {
-                Lang::En => format!("{w:.0} px, set by dragging its edge."),
-                Lang::Ru => format!("{w:.0} пкс\u{a0}— задана перетаскиванием края"),
-            },
+            Some(w) => Lf!(
+                "{w:.0} px, set by dragging its edge.",
+                "{w:.0} пкс, задана перетаскиванием края",
+            ),
             // The widths of `layout::Tablo::inspector_width`.
             None => {
                 let (wide, narrow) = (crate::layout::INSPECTOR_W, crate::layout::INSPECTOR_NARROW);
-                match lang() {
-                    Lang::En => format!(
-                        "Follows the window: {wide:.0} px, {narrow:.0} in a narrow one. Drag its inner edge to change it."
-                    ),
-                    Lang::Ru => format!(
-                        "Следует за окном: {wide:.0} пкс, в\u{a0}узком\u{a0}— {narrow:.0}. Перетащите внутренний край, чтобы изменить"
-                    ),
-                }
+                Lf!(
+                    "Follows the window: {wide:.0} px, {narrow:.0} in a narrow one. Drag its inner edge to change it.",
+                    "Следует за окном: {wide:.0} пкс, в узком {narrow:.0}. Перетащите внутренний край, чтобы изменить",
+                )
             }
         };
 
@@ -645,19 +628,11 @@ impl SettingsView {
 
         let hero = ui::switch_row("lay-hero", t.hero, L("Row of tiles", "Ряд плиток"), p, window, cx)
             .hint(L(
-                "The speed, the chart and the small tiles over the list. Ctrl+H makes it compact for a while.",
-                "Скорость, график и малые плитки над списком. Ctrl+H ненадолго делает его компактным",
+                "The speed, the chart and the small tiles over the list. Ctrl+H folds them into one line; in a low window they fold by themselves.",
+                "Скорость, график и малые плитки над списком. Ctrl+H складывает их в одну строку, в низком окне они складываются сами",
             ))
             .keywords("hero")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.edit_arrangement(cx, |l| l.tablo.hero = !l.tablo.hero);
-            }))
-            .changed(
-                t.hero != d_hero,
-                cx.listener(move |this, _, _, cx| {
-                    this.edit_arrangement(cx, |l| l.tablo.hero = d_hero)
-                }),
-            );
+            .flips(t.hero, d_hero, cx, |this, cx, to| this.edit_arrangement(cx, |l| to(&mut l.tablo.hero)));
         let tiles_row = ui::Row::new("lay-tiles-row", L("Tiles", "Плитки"))
             .hint(L(
                 "Their order in the row. In the window: drag a tile by its title, right click it to hide it.",
@@ -736,16 +711,11 @@ impl SettingsView {
                 }),
             );
 
-        let side_line = match lang() {
-            Lang::En => format!(
-                "{:.0} px. Drag its right edge to change it; a double click there makes it 214 again.",
-                c.side_w
-            ),
-            Lang::Ru => format!(
-                "{:.0} пкс. Перетащите правый край, чтобы изменить; двойной щелчок по нему вернёт\u{a0}214",
-                c.side_w
-            ),
-        };
+        let side_line = Lf!(
+            "{side_w:.0} px. Drag its right edge to change it; a double click there makes it 214 again.",
+            "{side_w:.0} пкс. Перетащите правый край, чтобы изменить; двойной щелчок по нему вернёт\u{a0}214",
+            side_w = c.side_w,
+        );
         let d_side = d.side;
         let side = ui::switch_row(
             "lay-side",
@@ -756,15 +726,7 @@ impl SettingsView {
             cx,
         )
         .hint(side_line)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_arrangement(cx, |l| l.classic.side = !l.classic.side);
-        }))
-        .changed(
-            c.side != d_side,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_arrangement(cx, |l| l.classic.side = d_side)
-            }),
-        );
+        .flips(c.side, d_side, cx, |this, cx, to| this.edit_arrangement(cx, |l| to(&mut l.classic.side)));
 
         // The sidebar's sections; its networks are a choice only with Air (`at`: as the tiles).
         let air = self.air_on(cx);
@@ -861,11 +823,9 @@ impl SettingsView {
             } else {
                 let w = c.width_of(col);
                 let set = c.widths.contains_key(&col);
-                match (lang(), set) {
-                    (Lang::En, true) => format!("{w:.0} px, set by hand"),
-                    (Lang::En, false) => format!("{w:.0} px"),
-                    (Lang::Ru, true) => format!("{w:.0} пкс, задана вручную"),
-                    (Lang::Ru, false) => format!("{w:.0} пкс"),
+                match set {
+                    true => Lf!("{w:.0} px, set by hand", "{w:.0} пкс, задана вручную"),
+                    false => Lf!("{w:.0} px", "{w:.0} пкс"),
                 }
                 .into()
             };
@@ -888,7 +848,7 @@ impl SettingsView {
         let columns_row = ui::Row::new("lay-columns-row", L("Table columns", "Колонки таблицы"))
             .hint(L(
                 "In the window: drag a header to move its column, drag its edge to resize it (a double click fits it), right click the header for this list. A narrow window still lets the minor ones go.",
-                "В\u{a0}окне: перетащите заголовок, чтобы переставить колонку, его край\u{a0}— чтобы изменить ширину (двойной щелчок\u{a0}— по содержимому); правый щелчок по заголовкам\u{a0}— этот же список. Узкое окно по-прежнему убирает второстепенные",
+                "В окне: перетащите заголовок, чтобы переставить колонку, или его край, чтобы изменить ширину. Двойной щелчок по краю подгоняет её по содержимому, правый по заголовкам открывает этот же список. Узкое окно убирает второстепенные колонки само",
             ))
             .keywords("width ширина")
             .wide()
@@ -916,15 +876,7 @@ impl SettingsView {
             "Off: the buttons keep only their icons; the hints still say what they do.",
             "Выкл.: у\u{a0}кнопок остаются только значки, подсказки по-прежнему объясняют",
         ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_arrangement(cx, |l| l.classic.labels = !l.classic.labels);
-        }))
-        .changed(
-            c.labels != d_labels,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_arrangement(cx, |l| l.classic.labels = d_labels)
-            }),
-        );
+        .flips(c.labels, d_labels, cx, |this, cx, to| this.edit_arrangement(cx, |l| to(&mut l.classic.labels)));
         let menu = ui::switch_row(
             "lay-menu",
             c.menu_bar,
@@ -937,15 +889,7 @@ impl SettingsView {
             "Off: Alt shows it for a while, as in other Windows programs.",
             "Выкл.: Alt ненадолго показывает её, как в\u{a0}других программах Windows",
         ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_arrangement(cx, |l| l.classic.menu_bar = !l.classic.menu_bar);
-        }))
-        .changed(
-            c.menu_bar != d_menu,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_arrangement(cx, |l| l.classic.menu_bar = d_menu)
-            }),
-        );
+        .flips(c.menu_bar, d_menu, cx, |this, cx, to| this.edit_arrangement(cx, |l| to(&mut l.classic.menu_bar)));
 
         // The status bar's parts, as chips; the adapter's only with Air.
         let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -1036,7 +980,7 @@ impl SettingsView {
         let reset = ui::Row::new("lay-reset-row", L("Reset the layout", "Сбросить раскладку"))
             .hint(L(
                 "Tabs, panels, docks, columns, sections and tiles as they were out of the box.",
-                "Вкладки, панели, их места, колонки, разделы и плитки\u{a0}— как было сразу после установки",
+                "Вкладки, панели, колонки, разделы и плитки станут как сразу после установки",
             ))
             .control(
                 ui::button("lay-reset", Some("rotate-ccw"), L("Reset", "Сбросить"), p).map(|b| {
@@ -1082,20 +1026,20 @@ impl SettingsView {
                 "Вернуть вкладки, панели и колонки как после установки",
             ))
             .row(reset);
-        // The look in use first: its group is the one people come for.
+        // The look in use first: its group is the one people come for. The other one's long lists
+        // end the page.
         let (first, second) = if self.model.read(cx).look() == Look::Classic {
             (classic, tablo)
         } else {
             (tablo, classic)
         };
         div()
-            .flex()
-            .flex_col()
+            .col()
             .child(tabs.build(p))
             .child(first.build(p))
-            .child(second.build(p))
             .child(windows.build(p))
             .child(everything.build(p))
+            .child(second.build(p))
     }
 
     /// The whole layout as it was out of the box, the tabs included (the windows' places stay);

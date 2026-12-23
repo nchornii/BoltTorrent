@@ -1,0 +1,33 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import { sheets } from '../data/site';
+import { folder } from '../i18n/base';
+import '../styles/404.css';
+const main = ['features', 'from', 'releases', 'help', 'download'].map((id) => sheets.find((s) => s.id === id)!);
+---
+<Sheet title="Not in the box" description="There is no sheet at this address. The finder and the main sheets of the BoltTorrent manual are here." noindex>
+<script is:inline slot="head" define:vars={{ folder }}>
+  // A host has one /404.html for every address that is not there. Under /ru/ and the others the page in that language takes its place,
+  // and there scripts/404.ts puts the address that was asked for back.
+  (function (h, l) {
+    if (!l || h.lang !== 'en') return;
+    h.style.visibility = 'hidden';
+    location.replace(folder + '/' + l[1] + '/404/?at=' + encodeURIComponent(location.pathname));
+  })(document.documentElement, /^\/(ru|pt|zh|hu)\//.exec(location.pathname.slice(folder.length)));
+</script>
+<div class="p-miss">
+  <div class="m-words">
+    <h1>This part is not in the box.</h1>
+    <p class="lead"><span id="m-asked" hidden>You asked for <code id="m-path"></code>. </span>There is no sheet at this address. <span id="m-near" hidden>The nearest thing is <a href="/">Cover</a>.</span></p>
+    <p class="m-do"><button type="button" class="btn solid" id="m-find">Find it</button><a class="btn" href="/">Back to the cover</a></p>
+    <ul class="m-list" aria-label="Parts that are in the box">
+      {main.map((s) => <li><a href={s.href}><b>{s.t}</b><span>{s.d}</span></a></li>)}
+    </ul>
+  </div>
+  <div class="m-fig" data-live>
+    <svg class="d" viewBox="-10 -150 700 770" role="group" aria-label="The program taken apart: the keys above, the switch and the forest below, and between them an empty place. Five spare parts lie beside it"></svg>
+    <p class="m-said" id="m-said" role="status"></p>
+  </div>
+</div>
+</Sheet>
+<script>import '../scripts/404';</script>

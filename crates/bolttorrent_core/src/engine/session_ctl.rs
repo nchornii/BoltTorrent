@@ -2,11 +2,9 @@
 //! finished downloads, and the Advanced options the sessions take when they start
 //! (`crate::behaviour`).
 
-use std::future::Future;
-
 use librqbit::{ConnectionOptions, PeerConnectionOptions, SessionOptions};
 
-use super::{DHT_BOOTSTRAP, Engine, Shared};
+use super::{Answer, Engine, Shared, sessions::DHT_BOOTSTRAP};
 use crate::{
     behaviour::Behaviour,
     store::{EngineSettings, Kind, PauseReason, Seed},
@@ -22,13 +20,8 @@ impl Engine {
     /// Pauses (or resumes) the session of `kind`, or of both: every running or queued torrent
     /// stops and remembers it was the session's doing; resuming starts exactly those again.
     /// Returns how many torrents changed.
-    pub fn pause_session(
-        &self,
-        kind: Option<Kind>,
-        paused: bool,
-    ) -> impl Future<Output = anyhow::Result<usize>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.pause_session(kind, paused).await })
+    pub fn pause_session(&self, kind: Option<Kind>, paused: bool) -> Answer<usize> {
+        self.run(|sh| async move { sh.pause_session(kind, paused).await })
     }
 
     /// Whether the session of `kind` (or either) is paused, with or without torrents waiting
@@ -57,10 +50,7 @@ impl Engine {
 
     /// Start paused, Mark-of-the-Web, peer timeouts and DHT entry points. Timeouts and entry
     /// points reach a session when it starts next.
-    pub fn set_behaviour(
-        &self,
-        behaviour: Behaviour,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
+    pub fn set_behaviour(&self, behaviour: Behaviour) -> Answer<()> {
         self.update_settings(move |settings| {
             settings.behaviour = behaviour.validated()?;
             Ok(())
@@ -76,9 +66,7 @@ impl Shared {
             .filter(|k| kind.is_none_or(|x| x == *k))
             .collect();
         for k in &kinds {
-            if let Some(session) = self.session(*k) {
-                self.collect(*k, &session);
-            }
+            self.collected(*k);
         }
         let changed = {
             let mut store = self.store.lock();
@@ -121,6 +109,12 @@ impl Shared {
         let b = &settings.behaviour;
         // Issue #37: both sessions read for peers into one cache, under one budget.
         opts.read_cache = Some(self.read_cache.clone());
+        opts.check_ended = Some(self.check_ended.clone());
+        let road = super::peer_memory::Road {
+            adapter: opts.bind_device_name.clone(),
+            proxy: opts.connect.as_ref().and_then(|c| c.proxy_url.clone()),
+        };
+        opts.peer_book = Some(self.peer_memory.for_session(kind, settings.net.anonymous, road));
         let (connect, rw) = b.timeouts(kind, &self.cfg);
         if connect.is_some() || rw.is_some() {
             let conn = opts.connect.get_or_insert_with(ConnectionOptions::default);

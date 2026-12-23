@@ -58,6 +58,10 @@ pub enum Error {
     AdapterDown(String),
     #[error("network adapter {0:?} has no usable {1} address")]
     AdapterNoAddress(String, &'static str),
+    /// Linux before 5.7, or a container without the right: the address alone does not choose the
+    /// way a packet goes, so nothing is opened.
+    #[error("The system does not let BoltTorrent keep its connections to one adapter, so it opens none. Linux 5.7 or newer lets it; a container needs the right NET_RAW")]
+    AdapterRefused,
     #[error("refusing to bind to {addr}: it is not an address of adapter {adapter:?}")]
     AddrNotOnAdapter { addr: std::net::IpAddr, adapter: String },
     #[error("error listing network adapters (system error {0})")]

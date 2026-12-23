@@ -14,7 +14,6 @@
 
 pub mod meta;
 pub mod python;
-#[cfg(not(target_family = "wasm"))]
 mod run;
 #[cfg(test)]
 mod with_python;
@@ -23,10 +22,8 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
-use std::time::SystemTime;
-use web_time::Instant;
 
 use anyhow::{Context as _, bail};
 use parking_lot::Mutex;
@@ -101,6 +98,9 @@ pub struct PluginSettings {
     /// The warning about running someone else's code was shown and accepted.
     #[serde(default)]
     pub warned: bool,
+    /// Whether Search asks the Internet Archive; None: while no other source is on (`archive_on`).
+    #[serde(default)]
+    pub archive: Option<bool>,
 }
 
 impl Default for PluginSettings {
@@ -112,6 +112,7 @@ impl Default for PluginSettings {
             keep_results: false,
             middle_click_closes: true,
             warned: false,
+            archive: None,
         }
     }
 }
@@ -162,10 +163,16 @@ pub struct PluginSearchPage {
     pub hits: Vec<Hit>,
     /// Where the next poll starts.
     pub next: usize,
-    /// Plugins still searching.
+    /// Sources still searching.
     pub running: u32,
-    /// Plugins that failed, every one so far.
+    /// Sources that failed, every one so far.
     pub errors: Vec<IndexerError>,
+    /// The names of those still searching.
+    #[serde(default)]
+    pub waiting: Vec<String>,
+    /// How many were asked in all; 0: none that is on knows the category.
+    #[serde(default)]
+    pub asked: u32,
 }
 
 /// The result filters of a search tab.
@@ -216,16 +223,81 @@ struct Stored {
     plugins: Vec<SearchPlugin>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-struct Job {
+/// A search under way: its sources answer into it.
+pub(crate) struct Job {
     hits: Vec<Hit>,
     errors: Vec<IndexerError>,
-    running: u32,
+    /// Who has not answered yet.
+    waiting: Vec<String>,
+    asked: u32,
     tasks: Vec<tokio::task::AbortHandle>,
     finished: Option<Instant>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+impl Job {
+    /// `who` is done: with its results (those not handed over before), or it failed.
+    pub(crate) fn answered(&mut self, who: &str, res: anyhow::Result<Vec<Hit>>) {
+        match res {
+            Ok(hits) => self.hits.extend(hits),
+            Err(e) => {
+                let error = format!("{e:#}");
+                tracing::warn!("Search: {who}: {error}");
+                self.errors.push(IndexerError { indexer: who.to_owned(), error });
+            }
+        }
+        if let Some(i) = self.waiting.iter().position(|w| w == who) {
+            self.waiting.remove(i);
+        }
+        if self.waiting.is_empty() {
+            self.finished = Some(Instant::now());
+        }
+    }
+
+    /// The task of a source goes with the search when it is stopped.
+    pub(crate) fn keep(&mut self, task: tokio::task::AbortHandle) {
+        self.tasks.push(task);
+    }
+}
+
+/// The plugins one search asks.
+pub(crate) struct Chosen {
+    list: Vec<SearchPlugin>,
+    /// Those that are on and cannot be asked, with the reason.
+    failed: Vec<IndexerError>,
+    runner: Option<run::Runner>,
+    /// Some plugin that is on works, whatever the category.
+    usable: bool,
+}
+
+impl Chosen {
+    pub(crate) fn usable(&self) -> bool {
+        self.usable
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = String> {
+        self.list.iter().map(|p| p.display_name().to_owned())
+    }
+
+    pub(crate) fn errors(&self) -> Vec<IndexerError> {
+        self.failed.clone()
+    }
+
+    /// Starts them all; their results come into `job` as they are found.
+    pub(crate) fn ask(self, job: &Arc<Mutex<Job>>, cat: &'static str, query: &str) {
+        let Some(runner) = self.runner else { return };
+        let query = query.trim().to_owned();
+        for p in self.list {
+            let (job2, runner, query) = (job.clone(), runner.clone(), query.clone());
+            let task = tokio::spawn(async move {
+                let found = |r| job2.lock().hits.push(hit(r, &p));
+                let res = runner.search(&p.id, cat, &query, SEARCH_LIMIT, found).await;
+                job2.lock().answered(p.display_name(), res.map(|_| Vec::new()));
+            });
+            job.lock().keep(task.abort_handle());
+        }
+    }
+}
+
 /// The plugins' folder, their list and the searches under way.
 pub struct Plugins {
     root: PathBuf,
@@ -244,7 +316,6 @@ pub struct Plugins {
     route: crate::route::Route,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Plugins {
     pub fn load(data_dir: &Path) -> Self {
         let root = data_dir.join("search");
@@ -625,6 +696,29 @@ impl Plugins {
         only: Option<Vec<String>>,
     ) -> anyhow::Result<u64> {
         let cat = meta::category(category).unwrap_or("all");
+        let (chosen, no_python) = self.pick(cat, only).await;
+        if let Some(e) = no_python {
+            return Err(e);
+        }
+        let (id, job) = self.open_job(chosen.names().collect(), chosen.errors());
+        chosen.ask(&job, cat, query);
+        Ok(id)
+    }
+
+    /// The plugins that are on and know `cat`. Without a Python to run them they are one error.
+    pub(crate) async fn chosen(&self, cat: &str) -> Chosen {
+        let (mut chosen, no_python) = self.pick(cat, None).await;
+        if let Some(e) = no_python {
+            let names: Vec<String> = chosen.names().collect();
+            let error = format!("{e:#}");
+            chosen.failed.push(IndexerError { indexer: names.join(", "), error });
+            chosen.list.clear();
+        }
+        chosen
+    }
+
+    /// The plugins of a search, and why they cannot run when they cannot.
+    async fn pick(&self, cat: &str, only: Option<Vec<String>>) -> (Chosen, Option<anyhow::Error>) {
         let chosen: Vec<SearchPlugin> = self
             .list()
             .await
@@ -635,7 +729,7 @@ impl Plugins {
             })
             .collect();
         // Plugins that don't load are named in the errors rather than left out silently.
-        let broken: Vec<IndexerError> = chosen
+        let failed: Vec<IndexerError> = chosen
             .iter()
             .filter_map(|p| {
                 p.error.as_ref().map(|e| IndexerError {
@@ -644,22 +738,33 @@ impl Plugins {
                 })
             })
             .collect();
-        let plugins: Vec<SearchPlugin> = chosen
-            .into_iter()
-            .filter(|p| p.error.is_none())
-            .filter(|p| cat == "all" || p.categories.iter().any(|c| c == cat))
-            .collect();
-        let runner = if plugins.is_empty() {
-            None
-        } else {
-            Some(self.runner().await?)
+        let mut list: Vec<SearchPlugin> = chosen.into_iter().filter(|p| p.error.is_none()).collect();
+        let any = !list.is_empty();
+        list.retain(|p| cat == "all" || p.categories.iter().any(|c| c == cat));
+        let (runner, error) = match any {
+            true => match self.runner().await {
+                Ok(r) => (Some(r), None),
+                Err(e) => (None, (!list.is_empty()).then_some(e)),
+            },
+            false => (None, None),
         };
+        let usable = runner.is_some();
+        (Chosen { list, failed, runner, usable }, error)
+    }
+
+    /// A search that waits for the sources named, those in `errors` having failed at once.
+    pub(crate) fn open_job(
+        &self,
+        waiting: Vec<String>,
+        errors: Vec<IndexerError>,
+    ) -> (u64, Arc<Mutex<Job>>) {
         let job = Arc::new(Mutex::new(Job {
             hits: Vec::new(),
-            errors: broken,
-            running: plugins.len() as u32,
+            asked: (waiting.len() + errors.len()) as u32,
+            errors,
+            finished: waiting.is_empty().then(Instant::now),
+            waiting,
             tasks: Vec::new(),
-            finished: plugins.is_empty().then(Instant::now),
         }));
         let id = {
             let mut n = self.next_job.lock();
@@ -676,34 +781,7 @@ impl Plugins {
             });
             jobs.insert(id, job.clone());
         }
-        let query = query.trim().to_owned();
-        for p in plugins {
-            let (job2, runner) = (job.clone(), runner.clone().expect("plugins need a runner"));
-            let query = query.clone();
-            let task = tokio::spawn(async move {
-                let engine = p.display_name().to_owned();
-                let res = runner
-                    .search(&p.id, cat, &query, SEARCH_LIMIT, |r| {
-                        job2.lock().hits.push(hit(r, &p));
-                    })
-                    .await;
-                let mut j = job2.lock();
-                if let Err(e) = res {
-                    let error = format!("{e:#}");
-                    tracing::warn!("Search plugin {}: {error}", p.id);
-                    j.errors.push(IndexerError {
-                        indexer: engine,
-                        error,
-                    });
-                }
-                j.running = j.running.saturating_sub(1);
-                if j.running == 0 {
-                    j.finished = Some(Instant::now());
-                }
-            });
-            job.lock().tasks.push(task.abort_handle());
-        }
-        Ok(id)
+        (id, job)
     }
 
     pub fn poll(&self, id: u64, from: usize) -> anyhow::Result<PluginSearchPage> {
@@ -718,8 +796,10 @@ impl Plugins {
         Ok(PluginSearchPage {
             hits: j.hits[from..].to_vec(),
             next: j.hits.len(),
-            running: j.running,
+            running: j.waiting.len() as u32,
             errors: j.errors.clone(),
+            waiting: j.waiting.clone(),
+            asked: j.asked,
         })
     }
 
@@ -732,7 +812,7 @@ impl Plugins {
         for t in j.tasks.drain(..) {
             t.abort();
         }
-        j.running = 0;
+        j.waiting.clear();
         j.finished.get_or_insert_with(Instant::now);
     }
 
@@ -882,6 +962,7 @@ fn hit(r: meta::ResultLine, p: &SearchPlugin) -> Hit {
             u.starts_with("https://") || u.starts_with("http://")
         }),
         plugin: Some(p.id.clone()),
+        info_hash: None,
     }
 }
 
@@ -896,7 +977,6 @@ pub fn id_from_url(url: &str) -> Option<String> {
 /// Largest plugin file.
 const MAX_PLUGIN_BYTES: usize = 2 * 1024 * 1024;
 
-#[cfg(not(target_family = "wasm"))]
 /// A plugin's text over https only (a redirect to plain http is refused too), read piece by
 /// piece and given up as soon as it passes `MAX_PLUGIN_BYTES`.
 async fn fetch_text(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
@@ -942,7 +1022,6 @@ fn https_of(url: &str) -> Option<String> {
         .then(|| format!("https://{}", &url[7..]))
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// A file of a plugin update. A plain http:// address is read over https:// instead (a
 /// plugin is a program and plain http lets anyone on the way swap it); when that fails the
 /// update says it needs https rather than failing without a reason.
@@ -976,7 +1055,6 @@ fn clean_downloads(dir: &Path) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub async fn search_plugins(&self, fresh_python: bool) -> PluginsView {
         self.state.plugins.view(fresh_python).await
@@ -1090,6 +1168,7 @@ mod tests {
             pub_unix: None,
             info_url: None,
             plugin: Some("e".into()),
+            info_hash: None,
         };
         let s = SearchSession {
             tabs: vec![SavedTab {
@@ -1159,11 +1238,7 @@ mod tests {
         assert_eq!(https_of("http"), None);
         // a plain http index on this computer: https is tried (nothing answers there) and the
         // update says it needs https
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = crate::testserver::free_port();
         let base = format!("http://localhost:{port}");
         let dir = tempfile::tempdir().unwrap();
         let p = Plugins::load(dir.path());

@@ -6,20 +6,30 @@
 #   tools/mac/build.sh --universal     # for Apple silicon and Intel in one app
 #   tools/mac/build.sh --dmg           # and dist/mac/bolttorrent-<version>-macos-<arch>.dmg
 #   tools/mac/build.sh --dmg --lang ru # with Russian words in its window (tools/mac/dmg)
+#   tools/mac/build.sh --pack          # and dist/mac/bolttorrent-update-macos-<arch>.tar.xz: what the app itself downloads to
+#                                      # update (its two names stand in update/manifest.rs)
 #   tools/mac/build.sh --no-build      # packs the program that is already built
 #   tools/mac/build.sh --sign <name>   # a certificate of the keychain; "-" signs ad hoc
 #   tools/mac/build.sh --local         # the profile local of Cargo.toml (tools\mac-deploy.ps1): faster to
 #                                      # build again after a change; releases are built with release
+#   tools/mac/build.sh --for-checks    # another app to macOS («BoltTorrent Update Test», no Dock icon, opens no links and
+#                                      # files), so that a check never gets in the way of the real one
+#
+# BOLTTORRENT_BUILD_VERSION=99.0.0 in front of it makes the same code call itself that version (checks of updates).
 #
 # Needs Xcode 26 or later (the icon) and Rust. Without --sign it takes this Mac's own certificate
-# if there is one (tools/mac/identity.sh makes it), else it signs ad hoc: macOS then asks again for
-# the keychain and the folders after every new build, since nothing says it is the same program.
+# if there is one (tools/mac/identity.sh makes it), else it signs ad hoc.
+#
+# macOS remembers what a person has allowed an app (folders, the local network) by the signature's «designated
+# requirement». One made ad hoc would be the checksum of this very build, and macOS would ask for everything again after
+# each update; so such a build says that it is known by its identifier. With a certificate codesign writes the identifier
+# and the certificate, which no other program can claim.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/tools/mac
 out=$root/dist/mac
-arch= dmg= build=1 sign= lang=en profile=release
+arch= dmg= pack= build=1 sign= lang=en profile=release name=BoltTorrent id=dev.bolttorrent.app
 while [ $# -gt 0 ]; do
     case $1 in
         --universal|--arch)
@@ -35,6 +45,8 @@ while [ $# -gt 0 ]; do
             ;;
         --local) profile=local ;;
         --dmg) dmg=1 ;;
+        --pack) pack=1 ;;
+        --for-checks) name="BoltTorrent Update Test" id=dev.bolttorrent.updatetest ;;
         --no-build) build= ;;
         --sign) sign=$2; shift ;;
         --lang) lang=$2; shift ;;
@@ -52,7 +64,7 @@ command -v cargo >/dev/null || { echo "Rust is not installed: https://rustup.rs"
 # SMAppService («Open at login») is of macOS 13.
 export MACOSX_DEPLOYMENT_TARGET=13.0
 target=${CARGO_TARGET_DIR:-$root/target}
-version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$root/crates/bolttorrent_desktop/Cargo.toml" | head -1)
+version=${BOLTTORRENT_BUILD_VERSION:-$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$root/crates/bolttorrent_desktop/Cargo.toml" | head -1)}
 commit=$(cat "$root/.commit" 2>/dev/null || git -C "$root" rev-parse --short HEAD 2>/dev/null || true)
 
 # ---- the program ---------------------------------------------------------------------------------
@@ -77,7 +89,7 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-app=$work/BoltTorrent.app
+app=$work/$name.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 if [ "$arch" = universal ]; then
     set --
@@ -95,11 +107,17 @@ else
 fi
 
 # ---- the bundle ----------------------------------------------------------------------------------
-say "BoltTorrent.app"
+say "$name.app"
 # macOS wants numbers: the commit's date tells two builds of one version apart
 number=$(date -u +%Y%m%d.%H%M)
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$number/" -e "s/@COMMIT@/${commit:-unknown}/" \
     "$here/Info.plist" > "$app/Contents/Info.plist"
+# The languages of languages/ beside the two of the code: macOS says its own parts of the app (the file
+# panels, the lines it adds to the menus) in a language only when the app has it in this list.
+for po in "$here"/../../languages/*.po; do
+    [ -e "$po" ] || continue
+    plutil -insert CFBundleLocalizations.0 -string "$(basename "$po" .po)" "$app/Contents/Info.plist"
+done
 printf 'APPL????' > "$app/Contents/PkgInfo"
 for l in en ru; do
     mkdir -p "$app/Contents/Resources/$l.lproj"
@@ -107,6 +125,7 @@ for l in en ru; do
 done
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD-PARTY-NOTICES.md" \
     "$root/crates/bolttorrent_setup/assets/LICENSE-with-icons.txt" "$app/Contents/Resources/"
+cp "$here/TorrentFile.icns" "$app/Contents/Resources/"  # the icon of .torrent files
 # Assets.car for macOS 26 and later (light, dark, tinted), AppIcon.icns for those before
 xcrun actool "$here/AppIcon.icon" --compile "$app/Contents/Resources" --app-icon AppIcon \
     --platform macosx --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
@@ -114,6 +133,13 @@ xcrun actool "$here/AppIcon.icon" --compile "$app/Contents/Resources" --app-icon
     || { cat "$work/actool.txt" >&2; exit 1; }
 [ -f "$app/Contents/Resources/AppIcon.icns" ] && [ -f "$app/Contents/Resources/Assets.car" ] \
     || { cat "$work/actool.txt" >&2; echo "actool made no icon (Xcode 26 or later is needed)" >&2; exit 1; }
+if [ "$name" != BoltTorrent ]; then
+    plist=$app/Contents/Info.plist
+    plutil -replace CFBundleIdentifier -string "$id" "$plist"
+    for k in CFBundleName CFBundleDisplayName; do plutil -replace $k -string "$name" "$plist"; done
+    for k in CFBundleURLTypes CFBundleDocumentTypes UTImportedTypeDeclarations; do plutil -remove $k "$plist"; done
+    plutil -insert LSUIElement -bool true "$plist"
+fi
 plutil -lint -s "$app/Contents/Info.plist"
 
 # ---- the signature -------------------------------------------------------------------------------
@@ -127,6 +153,7 @@ if [ -z "$sign" ] && [ -f "$own" ]; then
 fi
 sign=${sign:--}
 case $sign in
+    -) set -- "$@" -r="designated => identifier \"$id\"" ;;
     "Developer ID"*) set -- "$@" --options runtime --timestamp --entitlements "$here/BoltTorrent.entitlements" ;;
 esac
 say "signing ($([ "$sign" = - ] && echo "ad hoc" || echo "certificate $sign"))"
@@ -134,9 +161,20 @@ codesign "$@" --sign "$sign" "$app"
 codesign --verify --strict --deep "$app"
 
 mkdir -p "$out"
-rm -rf "$out/BoltTorrent.app"
-ditto "$app" "$out/BoltTorrent.app"
-say "$out/BoltTorrent.app  $(du -sh "$out/BoltTorrent.app" | cut -f1)"
+rm -rf "$out/$name.app"
+ditto "$app" "$out/$name.app"
+say "$out/$name.app  $(du -sh "$out/$name.app" | cut -f1)"
+
+# ---- what the app downloads to update itself ------------------------------------------------------
+if [ -n "$pack" ]; then
+    file=$out/bolttorrent-update-macos-$arch.tar.xz
+    # The signature stands in the program and in _CodeSignature: no extended attributes are needed.
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$work" -cJf "$file" "$name.app"
+    mkdir "$work/back"
+    tar -xf "$file" -C "$work/back"
+    codesign --verify --strict --deep "$work/back/$name.app"
+    say "$file  $(du -h "$file" | cut -f1)"
+fi
 
 # ---- the disk image ------------------------------------------------------------------------------
 if [ -n "$dmg" ]; then

@@ -46,9 +46,8 @@ mod api_error;
 mod bitv;
 mod bitv_factory;
 mod choker;
-#[cfg(any(windows, target_os = "macos"))]
 mod bound_net;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod tls_roots;
 mod chunk_tracker;
 mod create_torrent_file;
@@ -56,6 +55,8 @@ mod dht_utils;
 mod error;
 pub mod file_info;
 mod file_ops;
+/// BoltTorrent (issue #46): a file over HTTP(S), read as it comes.
+mod http_get;
 /// BoltTorrent: the way of each HTTP client, never reqwest's own look at the environment.
 mod http_proxy;
 mod ip_ranges;
@@ -67,8 +68,10 @@ mod mse;
 mod peer_connection;
 mod peer_info_reader;
 mod peer_sources;
+pub mod peer_book;
 pub mod peer_rules;
 mod piece_tracker;
+mod quiet_reads;
 mod read_buf;
 /// BoltTorrent (issue #37): blocks read for peers, kept in a bounded amount of RAM.
 pub mod read_cache;
@@ -78,6 +81,7 @@ mod scrape;
 mod session;
 mod session_persistence;
 pub mod session_stats;
+mod size_text;
 pub mod spawn_utils;
 
 pub mod storage;
@@ -98,6 +102,7 @@ pub use create_torrent_file::{
     TorrentFormat, create_torrent,
 };
 pub use dht;
+pub use http_get::{HttpAnswer, get_local};
 pub use http_proxy::{EnvProxy, HttpRoute};
 pub use ip_ranges::IpRanges;
 pub use journal::{
@@ -105,15 +110,17 @@ pub use journal::{
     JournalWire, PeerEnd,
 };
 pub use tracker_comms::TrackerOptions;
-pub use librqbit_core::Id20;
+pub use librqbit_core::{Id20, merkle::sha256};
+pub use librqbit_core::speed_estimator::SpeedEstimator;
 pub use librqbit_dualstack_sockets as dualstack;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
 pub use mse::EncryptionMode;
 pub use read_cache::{ReadCache, ReadCacheConfig, ReadCacheStats, ReadMode};
-pub use read_only_check::{CheckedPieces, ReadOnlyCheck, TorrentLayout};
+pub use read_only_check::{CheckedPieces, PieceRead, ReadOnlyCheck, TorrentLayout};
 pub use storage::kept::{KEPT_FOLDER, KeptEnds};
 pub use peer_connection::PeerConnectionOptions;
+pub use peer_book::{MAX_REMEMBERED_PEERS, PeerBook, REMEMBERED_PEERS, SameWay, UsefulPeer};
 pub use peer_rules::PeerRulesConfig;
 pub use scrape::{MAX_SCRAPE, ScrapeReads, SwarmReport};
 pub use session::{
@@ -125,8 +132,8 @@ pub use torrent_state::live::peer::stats::snapshot::{
     PeerStats, PeerStatsFilter, PeerStatsFilterState, PeerStatsSnapshot,
 };
 pub use torrent_state::{
-    CheckFiles, CheckPhase, CheckStats, CheckedFile, FileStream, ManagedTorrent,
-    ManagedTorrentShared, ManagedTorrentState, RestOfCheck, TorrentMetadata, TorrentStateLive,
+    AskedPiece, CheckFiles, CheckPhase, CheckStats, CheckedFile, FileStream, FoundPiece, HandMade,
+    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PieceToRead, RestOfCheck, TorrentMetadata, TorrentStateLive,
     TorrentStats, TorrentStatsState, TrackerStatus, UploadCheckFailure,
 };
 pub use type_aliases::FileInfos;

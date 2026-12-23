@@ -20,7 +20,9 @@
 //! while a view drawn over the window cannot be opened so. Menus need nothing: `the_menus_fit`
 //! presses whatever opens one.
 //!
-//! **A new language** goes into `Lang::ALL` (`i18n.rs`).
+//! **The languages** are English and Russian; `BT_FIT_LANG=hu` in the environment (or `all`) looks at
+//! those of `languages/` too (`i18n::checked`). CI does that in a job of its own. A translation that
+//! does not fit is told like any other text, with its English words.
 //!
 //! **A failure** tells the scene (`tools\gpui-shots.ps1 -Extra @{ x = '<scene>' }` takes its
 //! picture), the language, the size of the window and of its text, the text with its place, and
@@ -50,9 +52,10 @@ use crate::{
     layout::Panel,
     model::{DetailsTab, PaneTab},
     theme,
-    views::{mini, popout},
+    views::{add_window, mini, popout},
 };
 
+mod figures;
 mod letters;
 mod menus;
 mod proofs;
@@ -60,6 +63,7 @@ mod rules;
 mod scene;
 mod scenes;
 mod sources;
+mod spoken;
 
 use letters::Letters;
 use rules::{Fault, Words};
@@ -97,6 +101,8 @@ enum Pane {
     Mini,
     /// `--open stats-window`, `--open details-window`.
     Out(Panel),
+    /// `--open gate-window` and the like: the add dialog in a window of its own.
+    Add,
 }
 
 impl Pane {
@@ -105,6 +111,7 @@ impl Pane {
             "mini" => Pane::Mini,
             "stats-window" => Pane::Out(Panel::Stats),
             "details-window" => Pane::Out(Panel::Details),
+            "gate-window" | "several-window" | "links-window" => Pane::Add,
             _ => Pane::Main,
         }
     }
@@ -116,11 +123,13 @@ impl Pane {
             Pane::Main => theme::size::window_min(text),
             Pane::Mini => mini::SIZE,
             Pane::Out(p) => popout::min_size(p),
+            Pane::Add => add_window::min_size(),
         };
         let big = match self {
             Pane::Main => theme::size::window_default(),
             Pane::Mini => mini::SIZE,
             Pane::Out(p) => popout::default_size(p),
+            Pane::Add => (add_window::min_size().0, add_window::MOST),
         };
         let size = |(w, h), text| Size { w, h, text };
         let mut out = vec![size(min(1.25), 125), size(big, 125), size(big, 100), size(min(1.), 100)];
@@ -193,7 +202,9 @@ impl Glass {
         let backend = DemoBackend::without_clock(DemoOptions {
             scenario: args.scenario,
             reach_none: args.reach_none,
+            awards: args.awards,
             theme: ThemePref::Dark,
+            update: args.update,
         });
         let prefs = Prefs {
             lang,
@@ -204,8 +215,9 @@ impl Glass {
         let model = w.model.clone();
         w.cx.update(|window, cx| {
             let main = window.window_handle();
-            mini::init(cx, main, model.clone(), true);
-            popout::init(cx, main, model, true);
+            mini::init(cx, Some(main), model.clone(), true);
+            popout::init(cx, model.clone(), true);
+            add_window::init(cx, model, true);
         });
         Glass {
             w,
@@ -230,6 +242,7 @@ impl Glass {
         if self.own.take().is_some() {
             self.w.cx.update(|_, cx| match Pane::of(&was) {
                 Pane::Out(p) => popout::close(cx, p),
+                Pane::Add => add_window::cancel(cx),
                 _ => mini::toggle(cx),
             });
             self.w.settle();
@@ -255,13 +268,15 @@ impl Glass {
             "a dialog of «{}» stays open after `AppModel::close_all_dialogs`: the lock would leave it on screen",
             was.0,
         );
+        let main: Vec<AnyWindowHandle> = self.w.cx.windows();
         self.w.update_model(|m, cx| m.apply_start(start, cx));
         self.w.frames(1);
         let pane = Pane::of(scene);
         if pane != Pane::Main {
-            let main: Vec<AnyWindowHandle> = self.w.cx.windows();
             self.w.cx.update(|_, cx| match pane {
                 Pane::Out(p) => popout::open(cx, p).detach(),
+                // It opens by itself: the model says that the dialog has a window of its own.
+                Pane::Add => {}
                 _ => mini::open(cx, mode).detach(),
             });
             self.w.settle();
@@ -294,7 +309,7 @@ impl Glass {
                     let is = |t: &&scene::Shown| {
                         t.cut.is_none()
                             && (t.text.as_ref() == words
-                                || said.said.get(t.text.as_ref()).is_some_and(|s| s.en == words))
+                                || said.said.get(t.text.as_ref()).is_some_and(|s| s.en == words || s.also.iter().any(|a| a == words)))
                     };
                     // A menu lies over what has the same words.
                     let found = f.texts.iter().filter(is).max_by_key(|t| t.order).map(|t| t.rows[0].at.middle());
@@ -370,7 +385,7 @@ impl Glass {
 
     /// The words said so far: they are put in order only when there are new ones.
     fn words(&mut self) -> Rc<Words> {
-        if self.words.said.len() != said::count() {
+        if said::count_of(&self.words.said) != said::count() {
             self.words = Rc::new(Words::new(said::so_far()));
         }
         self.words.clone()
@@ -584,20 +599,20 @@ fn on_all_cores<J: Sync>(jobs: &[J], job: impl Fn(&J, &Arc<Letters>) + Sync) {
     });
 }
 
-/// The scenes by the windows they share, in every language: those that differ only in what is
+/// The scenes by the windows they share, in each of `langs`: those that differ only in what is
 /// opened go into one, `at_once` of them.
-fn shared(scenes: &[Scene], at_once: usize) -> Vec<(Lang, Vec<usize>)> {
+fn shared(scenes: &[Scene], at_once: usize, langs: &[Lang]) -> Vec<(Lang, Vec<usize>)> {
     let mut bases: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (n, s) in scenes.iter().enumerate() {
         bases.entry(s.base()).or_default().push(n);
     }
     let some = bases.values().flat_map(|all| all.chunks(at_once));
-    some.flat_map(|some| Lang::ALL.map(|l| (l, some.to_vec()))).collect()
+    some.flat_map(|some| langs.iter().map(|l| (*l, some.to_vec())).collect::<Vec<_>>()).collect()
 }
 
 /// Every scene in every language and size.
 fn walk(scenes: &[Scene]) -> Vec<String> {
-    let jobs = shared(scenes, 12);
+    let jobs = shared(scenes, 12, &crate::i18n::checked());
     let found = Mutex::new(Found::new());
     let labels = Mutex::new(Vec::new());
     on_all_cores(&jobs, |(lang, some), letters| {
@@ -687,7 +702,7 @@ fn every_text_fits() {
 
 /// What each frame of a scene shows, for one who looks into a failure.
 fn tell(scene: &Scene) {
-    for lang in Lang::ALL {
+    for lang in crate::i18n::checked() {
         let mut g = Glass::new(scene, lang, Arc::new(Letters::new()));
         g.show(scene);
         for size in Pane::of(scene).sizes() {

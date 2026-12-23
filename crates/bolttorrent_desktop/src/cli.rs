@@ -5,7 +5,10 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use crate::{
-    api::{ChartSpan, Kind, ThemePref, demo::Scenario},
+    api::{
+        ChartSpan, Kind, ThemePref,
+        demo::{DemoAwards, Scenario},
+    },
     appearance::Appearance,
     i18n::Lang,
     model::{SettingsSection, StartOptions, ViewMode},
@@ -22,6 +25,19 @@ pub fn help() -> String {
         )
         .replace("without focus or taskbar button", "without focus")
         .replace("start minimized, or in the tray when enabled", "start without the window")
+    } else if cfg!(target_os = "linux") {
+        // Nobody but the desktop itself takes pictures of a window there: tools/linux/desktop.sh.
+        let pictures = |line: &&str| !line.trim_start().starts_with("--shot");
+        let text: String = HELP.split_inclusive('\n').filter(pictures).collect();
+        text.replace("%APPDATA%\\bolttorrent\\config.toml", "~/.local/share/bolttorrent/config.toml")
+            .replace(
+                "keep the window off screen, without focus or taskbar button",
+                "run without showing the window; no desktop is needed",
+            )
+            .replace(
+                "photograph the window frame after frame into <dir>, then exit",
+                "play --act and exit after --film-span; no pictures on Linux",
+            )
     } else {
         HELP.to_owned()
     }
@@ -55,6 +71,10 @@ pub struct Args {
     pub scenario: Scenario,
     /// `--reach none`: nobody has reached Air.
     pub reach_none: bool,
+    /// `--update <state>`: how the demo stands with a new version.
+    pub update: Option<&'static str>,
+    /// `--awards none|one|secrets|all`: how far the demo's awards have come.
+    pub awards: Option<DemoAwards>,
     /// Photograph the window into this PNG and exit.
     pub shot: Option<PathBuf>,
     pub shot_delay_ms: u64,
@@ -72,6 +92,8 @@ pub struct Args {
 pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
 
   bolttorrent [file.torrent | magnet-link]...
+  --server [options]         no window: the engine and the Web UI only, until Ctrl+C or
+                             --do quit (bolttorrent --server --help lists its options)
   --demo                     open the window on made-up data (the engine is not touched)
   --offscreen                keep the window off screen, without focus or taskbar button
   --minimized                start minimized, or in the tray when enabled
@@ -84,9 +106,9 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
   --film <dir>               photograph the window frame after frame into <dir>, then exit
   --film-span <from>-<to>    when the frames are taken, in ms (default 0-3000)
   --act '<ms> <act>; ...'    what happens meanwhile: open <what>, close, air, intake,
-                             stats, update, toast <kind>, move|down|up|click|menu <x>,<y>,
+                             stats, update, applications, toast <kind>, move|pull|down|up|click|menu <x>,<y>,
                              key <k>,
-                             drag <path> <x>,<y>, dragto|drop <x>,<y>, dragout (files)
+                             drag <path|path> <x>,<y>, dragto|drop <x>,<y>, dragout (files)
   --slow <x>                 the window's animations take x times longer
   --size <W>x<H>             window size in logical pixels (default 1200x820)
   --theme system|dark|light  the theme for this run
@@ -104,10 +126,12 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
   What to show at start (the demo address options of the React window):
   --mode air|intake          the tab
   --open <what>              details | gate | settings | logs | rss | search | create |
-                             addpeers | remove | palette | mini | stats | look |
-                             stats-window | details-window | links | edit | events |
-                             achievements | sessionstats | plugins | fixes | health |
-                             updates | remote | exportsettings | importsettings
+                             addpeers | remove | palette | keys | mini | stats | look |
+                             stats-window | details-window | links | edit | limits | speeds |
+                             speed | events | achievements | sessionstats | plugins | fixes | health | space |
+                             month | updates | remote | exportsettings | importsettings |
+                             several | share | news | whatsnew | gate-window |
+                             several-window | links-window
   --pick <text>              the torrent whose name contains this text
   --tab <1-7>                the details tab: overview, files, peers, trackers, options, journal,
                              http sources
@@ -117,8 +141,10 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
   --brush <a>-<b>            pick the graph from a to b minutes ago
   --q <text>                 the search window's query
   --indexers none            the search window starts without indexers
-  --rss rules|test           the RSS window opens on its rules (test: and tests the first)
-  --src none|<file.torrent>  the add dialog starts without a file, or on this one
+  --rss rules|test|more      the RSS window opens on its rules, on the first of them, or on
+                             Download new episodes, for the first of them
+  --rss found|unanswered     the same page for a search result (its source answers or not)
+  --src none|<file.torrent>|<link>   the add dialog starts without a file, or on this one
   --folder-name <text>       the add dialog's folder name, typed in (for pictures)
   --folder <path>            the folder the add dialog starts with (for pictures)
   --rename <path>=<name>[|…] names given in the add dialog's file list; =?<name> leaves it in
@@ -133,10 +159,21 @@ pub const HELP: &str = "bolttorrent: BoltTorrent's window on GPUI + GPUI Kit
              troubles        something to mend of every kind (the list «Что починить»)
              unwell          nobody gets into Air, downloads in trouble («Здоровье Эфира»)
              plain           no VPN and no Air: what most people see
+             unreached       plain with what Settings can help with: a busy port, nobody gets in
              few             four seeds whose long names differ only at the end
+             full            hardly any room on a disk («Free up space»)
+             queue           two downloads at a time and five waiting for their turn
              found           a download pointed at a folder with a part of its files
              stops           one torrent stopped by each cause (issue #39)
+             slow            one download held back by each cause («Почему медленно?»)
+             chosen          chosen files of a download checked, each with another result
   --reach none               nobody has reached Air yet
+  --update <state>           how it stands with a new version of BoltTorrent: idle, fresh, checking,
+                             found, downloading, ready, installing, updated; plain (ready, no pictures
+                             come); offline, failed, refused; portable, package, image,
+                             image-stuck, no-right
+  --awards none|one|secrets|all   the demo's awards: none earned, the first one, all but the
+                             secrets, every one
   --help                     show this help
 ";
 
@@ -207,7 +244,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
             }
             "--lang" => {
                 out.lang =
-                    Some(Lang::parse(&value("en or ru")?).ok_or_else(|| bad(&key, "en or ru"))?)
+                    Some(Lang::parse(&value("en, ru or a file of languages/")?)
+                        .ok_or_else(|| bad(&key, "en, ru or a file of languages/"))?)
             }
             "--look" => {
                 out.look = Some(
@@ -231,7 +269,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 out.scenario = Scenario::parse(&value("a scenario")?).ok_or_else(|| {
                     bad(
                         &key,
-                        "normal, lost, empty, starting, firstday, young, noadapter, troubles, unwell, plain, few, miles, loading, checks, found, waking or trackers",
+                        "normal, lost, empty, starting, firstday, young, noadapter, troubles, unwell, plain, unreached, few, queue, miles, full, loading, checks, found, waking, chosen or trackers",
                     )
                 })?
             }
@@ -243,6 +281,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     _ => return Err(bad(&key, "none or some")),
                 };
             }
+            "--update" => {
+                use crate::api::demo::UPDATE_STATES;
+                let v = value("a state")?;
+                let known = UPDATE_STATES.iter().find(|s| **s == v);
+                out.update = Some(*known.ok_or_else(|| bad(&key, &UPDATE_STATES.join(", ")))?);
+            }
+            "--awards" => {
+                let what = "none, one, secrets or all";
+                out.awards = Some(DemoAwards::parse(&value(what)?).ok_or_else(|| bad(&key, what))?);
+            }
             "--mode" => {
                 out.start.mode = Some(
                     Kind::parse(&value("air or intake")?)
@@ -250,7 +298,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 )
             }
             "--open" => {
-                const OPEN: [&str; 33] = [
+                const OPEN: [&str; 46] = [
+                    // What a newer version brings (`--update`), and what this one did.
+                    "news",
+                    "whatsnew",
+                    // «Поделиться ссылкой» with a folder chosen (`--folder`).
+                    "share",
+                    // The add dialog with several torrents at once.
+                    "several",
+                    // The picture of «Итоги месяца», for the last month that is over.
+                    "month",
+                    // «Освободить место».
+                    "space",
                     // The question of "Use existing folder…" (issue #14), as for the torrent
                     // picked and a folder under D:\Video.
                     "usefolder",
@@ -278,13 +337,24 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     "importsettings",
                     "remove",
                     "palette",
+                    // The shortcuts that work now (F1).
+                    "keys",
                     "mini",
                     "stats",
                     "look",
                     "stats-window",
                     "details-window",
+                    // The add dialog in a window of its own (issue #58).
+                    "gate-window",
+                    "several-window",
+                    "links-window",
                     "links",
                     "edit",
+                    // The same dialog with its limits unfolded.
+                    "limits",
+                    // The speeds of the menus, and one that is typed once (issue #60).
+                    "speeds",
+                    "speed",
                     "events",
                     "achievements",
                     "sessionstats",
@@ -352,9 +422,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     .map_err(|_| bad(&key, "a number"))?
             }
             "--rss" => {
-                let v = value("rules or test")?;
-                if !["rules", "test"].contains(&v.as_str()) {
-                    return Err(bad(&key, "rules or test"));
+                let v = value("rules, test, more, found or unanswered")?;
+                if !["rules", "test", "more", "found", "unanswered"].contains(&v.as_str()) {
+                    return Err(bad(&key, "rules, test, more, found or unanswered"));
                 }
                 out.start.rss = Some(v);
             }
@@ -365,11 +435,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                 out.start.indexers_none = true;
             }
             "--toast" => {
-                const TOASTS: [&str; 6] =
-                    ["countdown", "error", "info", "achievement", "rank", "all"];
-                let v = value("countdown, error, info, achievement, rank, or all")?;
+                const TOASTS: [&str; 7] =
+                    ["countdown", "error", "info", "achievement", "rank", "parts", "all"];
+                let v = value("countdown, error, info, achievement, rank, parts, or all")?;
                 if !TOASTS.contains(&v.as_str()) {
-                    return Err(bad(&key, "countdown, error, info, achievement, rank, or all"));
+                    return Err(bad(&key, "countdown, error, info, achievement, rank, parts, or all"));
                 }
                 out.start.toast = Some(v);
             }
@@ -536,6 +606,8 @@ mod tests {
             Some("achievement")
         );
         assert!(p(&["--toast", "loud"]).is_err());
+        assert_eq!(p(&["--awards", "secrets"]).unwrap().awards, Some(DemoAwards::Secrets));
+        assert!(p(&["--awards", "most"]).is_err());
         assert_eq!(
             p(&["--rss", "rules"]).unwrap().start.rss.as_deref(),
             Some("rules")

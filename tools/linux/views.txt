@@ -1,0 +1,57 @@
+# The main screens of the window for tools/linux/desktop.sh, a picture a line: both looks, English and Russian.
+tablo-en-main             --look tablo --lang en
+tablo-en-gate             --look tablo --lang en --open gate --src none
+tablo-en-add              --look tablo --lang en --open gate
+tablo-en-general          --look tablo --lang en --open settings --section general
+tablo-en-looks            --look tablo --lang en --open settings --section appearance
+tablo-en-downloads        --look tablo --lang en --open settings --section downloads
+tablo-en-network          --look tablo --lang en --open settings --section network
+tablo-en-stats            --look tablo --lang en --open stats
+tablo-en-search           --look tablo --lang en --open search
+tablo-en-rss              --look tablo --lang en --open rss
+tablo-en-create           --look tablo --lang en --open create
+tablo-en-palette          --look tablo --lang en --open palette
+tablo-en-remove           --look tablo --lang en --open remove
+tablo-en-events           --look tablo --lang en --open events
+tablo-ru-main             --look tablo --lang ru
+tablo-ru-gate             --look tablo --lang ru --open gate --src none
+tablo-ru-add              --look tablo --lang ru --open gate
+tablo-ru-general          --look tablo --lang ru --open settings --section general
+tablo-ru-looks            --look tablo --lang ru --open settings --section appearance
+tablo-ru-downloads        --look tablo --lang ru --open settings --section downloads
+tablo-ru-network          --look tablo --lang ru --open settings --section network
+tablo-ru-stats            --look tablo --lang ru --open stats
+tablo-ru-search           --look tablo --lang ru --open search
+tablo-ru-rss              --look tablo --lang ru --open rss
+tablo-ru-create           --look tablo --lang ru --open create
+tablo-ru-palette          --look tablo --lang ru --open palette
+tablo-ru-remove           --look tablo --lang ru --open remove
+tablo-ru-events           --look tablo --lang ru --open events
+classic-en-main           --look classic --lang en
+classic-en-gate           --look classic --lang en --open gate --src none
+classic-en-add            --look classic --lang en --open gate
+classic-en-general        --look classic --lang en --open settings --section general
+classic-en-looks          --look classic --lang en --open settings --section appearance
+classic-en-downloads      --look classic --lang en --open settings --section downloads
+classic-en-network        --look classic --lang en --open settings --section network
+classic-en-stats          --look classic --lang en --open stats
+classic-en-search         --look classic --lang en --open search
+classic-en-rss            --look classic --lang en --open rss
+classic-en-create         --look classic --lang en --open create
+classic-en-palette        --look classic --lang en --open palette
+classic-en-remove         --look classic --lang en --open remove
+classic-en-events         --look classic --lang en --open events
+classic-ru-main           --look classic --lang ru
+classic-ru-gate           --look classic --lang ru --open gate --src none
+classic-ru-add            --look classic --lang ru --open gate
+classic-ru-general        --look classic --lang ru --open settings --section general
+classic-ru-looks          --look classic --lang ru --open settings --section appearance
+classic-ru-downloads      --look classic --lang ru --open settings --section downloads
+classic-ru-network        --look classic --lang ru --open settings --section network
+classic-ru-stats          --look classic --lang ru --open stats
+classic-ru-search         --look classic --lang ru --open search
+classic-ru-rss            --look classic --lang ru --open rss
+classic-ru-create         --look classic --lang ru --open create
+classic-ru-palette        --look classic --lang ru --open palette
+classic-ru-remove         --look classic --lang ru --open remove
+classic-ru-events         --look classic --lang ru --open events

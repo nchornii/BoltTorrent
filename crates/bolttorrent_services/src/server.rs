@@ -10,17 +10,13 @@ use std::{
 
 use anyhow::Context;
 use bolttorrent_core::{AddRequest, Kind, Source};
-#[cfg(not(target_family = "wasm"))]
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
 
-#[cfg(not(target_family = "wasm"))]
-use crate::wire;
-#[cfg(not(target_family = "wasm"))]
-use crate::state::AppState;
+use crate::{state::AppState, wire};
 
 /// Who may use a listener: the player listener needs the random token in the path; the API
 /// listener serves rqbit's paths too.
@@ -56,7 +52,6 @@ pub fn token() -> String {
         .collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Starts the player listener on a random loopback port.
 pub async fn start_player(
     state: Arc<AppState>,
@@ -70,7 +65,6 @@ pub async fn start_player(
     ))
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Reserve a new port before committing the settings or stopping the old listener.
 pub async fn bind_api(port: u16) -> anyhow::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -78,7 +72,6 @@ pub async fn bind_api(port: u16) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("Port 127.0.0.1:{port} is in use"))
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub fn start_api(state: Arc<AppState>, listener: TcpListener, token: String) -> JoinHandle<()> {
     state
         .rt
@@ -86,7 +79,6 @@ pub fn start_api(state: Arc<AppState>, listener: TcpListener, token: String) -> 
         .spawn(serve(listener, state, Door::Api, token))
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn serve(listener: TcpListener, state: Arc<AppState>, door: Door, token: String) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
@@ -142,7 +134,6 @@ fn local_host(value: &str) -> bool {
         )
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn read_request(stream: &mut BufReader<TcpStream>) -> anyhow::Result<Request> {
     let mut line = String::new();
     stream.read_line(&mut line).await?;
@@ -191,7 +182,6 @@ async fn read_request(stream: &mut BufReader<TcpStream>) -> anyhow::Result<Reque
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn reply(
     stream: &mut BufReader<TcpStream>,
     status: &str,
@@ -233,7 +223,6 @@ fn or_refuse<T>(status: &'static str, r: anyhow::Result<T>) -> anyhow::Result<T>
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn json(stream: &mut BufReader<TcpStream>, v: &impl serde::Serialize) -> anyhow::Result<()> {
     reply(
         stream,
@@ -269,7 +258,6 @@ pub fn is_media(name: &str) -> bool {
     mime(name) != "application/octet-stream"
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// A playlist of a torrent's playable files, for VLC and similar players.
 pub fn playlist(
     state: &AppState,
@@ -304,7 +292,6 @@ impl Drop for Playing<'_> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn stream_file(
     stream: &mut BufReader<TcpStream>,
     state: &AppState,
@@ -366,7 +353,6 @@ async fn stream_file(
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn handle(
     stream: TcpStream,
     state: &Arc<AppState>,
@@ -387,7 +373,6 @@ async fn handle(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn answer(
     stream: &mut BufReader<TcpStream>,
     req: Request,
@@ -461,7 +446,7 @@ async fn answer(
         }
         ("GET", ["torrents"]) => {
             let snapshot = wire::snapshot(
-                &state.engine.snapshot(),
+                &state.engine.torrents_snapshot(),
                 state.quiet_upload_bps,
                 state.engine.network(),
                 |t| state.content_hint(t),
@@ -469,7 +454,7 @@ async fn answer(
             json(stream, &snapshot).await
         }
         ("GET", ["torrents", "playlist"]) => {
-            let snap = state.engine.snapshot();
+            let snap = state.engine.torrents_snapshot();
             let mut out = String::from("#EXTM3U\n");
             let port = state.settings.lock().api_port;
             for t in &snap.torrents {
@@ -480,7 +465,7 @@ async fn answer(
             reply(stream, "200 OK", "audio/x-mpegurl", out.as_bytes()).await
         }
         ("GET", ["torrents", hash]) => {
-            let snap = state.engine.snapshot();
+            let snap = state.engine.torrents_snapshot();
             let t = snap.torrents.iter().find(|t| t.info_hash == *hash);
             let t = or_refuse(NOT_FOUND, t.context("Torrent not found"))?;
             json(stream, &wire::torrent(t, state.content_hint(t))).await
@@ -498,7 +483,7 @@ async fn answer(
         ("GET", ["stats"]) => json(stream, &wire::stats(&state.engine.session_stats())).await,
         ("GET", ["metrics"]) => {
             let s = state.engine.session_stats();
-            let snap = state.engine.snapshot();
+            let snap = state.engine.torrents_snapshot();
             let mut m = String::new();
             m.push_str(&format!("bolttorrent_uploaded_bytes {}\nbolttorrent_downloaded_bytes {}\n", s.uploaded_bytes, s.downloaded_bytes));
             m.push_str(&format!("bolttorrent_upload_speed_bps {}\nbolttorrent_download_speed_bps {}\n", snap.total_up_speed_bps, snap.total_down_speed_bps));
@@ -522,7 +507,7 @@ async fn answer(
                 Source::File(PathBuf::from(text))
             };
             let folder = PathBuf::from(state.settings.lock().download_dir.clone());
-            let settings = state.engine.snapshot().settings.clone();
+            let settings = state.engine.torrents_snapshot().settings.clone();
             // an empty body, a file that is not there, a torrent that is in the list already
             let status = match &source {
                 Source::File(path) if !path.is_file() => BAD_REQUEST,

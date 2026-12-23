@@ -6,10 +6,11 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use super::{Key, SettingsView, category_rules::rules_line, defaults, fmt_num, help::Term, same_path, tr, ui};
+use super::{Key, SettingsView, category_rules::rules_line, defaults, fields::same_path, fmt_num, help::Term, ui};
+use crate::theme::Words as _;
 use crate::{
     api::{AppSettings, Category, EngineSettings, Filed},
-    i18n::{L, plural},
+    i18n::{L, Lf, plural},
     model::Lane,
     theme::Palette,
     views::dialogs::leaf,
@@ -31,7 +32,7 @@ impl SettingsView {
         let list_hint = if s.blocklist.is_none() {
             L(
                 "A link or a file of IP ranges (.p2p, .dat, .txt). BoltTorrent doesn't connect to addresses in it. Empty: off.",
-                "Ссылка или файл с\u{a0}диапазонами IP (.p2p, .dat, .txt). С\u{a0}адресами из него BoltTorrent не соединяется. Пусто\u{a0}— выключено.",
+                "Ссылка или файл с диапазонами IP (.p2p, .dat, .txt). С адресами из него BoltTorrent не соединяется. Пусто: выключено.",
             )
             .to_owned()
         } else if n > 0 {
@@ -40,15 +41,10 @@ impl SettingsView {
                 ["range", "ranges"],
                 ["диапазон", "диапазона", "диапазонов"],
             );
-            tr(
-                format!(
-                    "{} {word} loaded. BoltTorrent doesn't connect to peers in them.",
-                    fmt_num(n)
-                ),
-                format!(
-                    "Загружено: {} {word}. BoltTorrent не соединяется с\u{a0}пирами из них",
-                    fmt_num(n)
-                ),
+            Lf!(
+                "{n} {word} loaded. BoltTorrent doesn't connect to peers in them.",
+                "Загружено: {n} {word}. BoltTorrent не соединяется с\u{a0}пирами из них",
+                n = fmt_num(n),
             )
         } else {
             list_warn = Some(L(
@@ -75,7 +71,7 @@ impl SettingsView {
         self.titles.insert(Key::Blocklist, list_title.into());
         let list_focus = list_state.read(cx).focus_handle(cx);
         let list_error = self.fields.get(&Key::Blocklist).and_then(|f| f.error.clone());
-        let file_btn = ui::button("set-list-file", Some("file"), L("File…", "Файл…"), p)
+        let file_btn = ui::button("set-list-file", Some("file"), L("Choose file…", "Выбрать файл…"), p)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.pick_path(false, cx, |this, f, cx| {
                     this.save_engine(
@@ -99,9 +95,7 @@ impl SettingsView {
             .control(
                 div()
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .row(6.)
                     .child(ui::text_box(
                         &list_state,
                         list_focus.clone(),
@@ -152,7 +146,7 @@ impl SettingsView {
                             ui::x_btn(
                                 SharedString::from(format!("set-unban-{i}")),
                                 "x",
-                                tr(format!("Unban {ip}"), format!("Разблокировать {ip}")),
+                                Lf!("Unban {ip}", "Разблокировать {ip}"),
                                 p,
                             )
                             .on_click(
@@ -182,7 +176,7 @@ impl SettingsView {
                 air,
                 L(
                     "Peers and HTTP trackers go through it; with socks5h:// name lookups do too. While it is set, DHT, LSD, UPnP, uTP and UDP trackers are off. Empty: off.",
-                    "Пиры и HTTP-трекеры идут через прокси; с\u{a0}socks5h:// через него идут и запросы имён. Пока прокси задан, выключены DHT, LSD, UPnP, uTP и UDP-трекеры. Пусто\u{a0}— выключено.",
+                    "Пиры и HTTP-трекеры идут через прокси; с socks5h:// через него идут и запросы имён. Пока прокси задан, выключены DHT, LSD, UPnP, uTP и UDP-трекеры. Пусто: выключено.",
                 ),
                 L(
                     "Seeding through the VPN never uses it.",
@@ -227,8 +221,7 @@ impl SettingsView {
 
         // By how often people need them: the proxy first.
         div()
-            .flex()
-            .flex_col()
+            .col()
             .child(intake.build(p))
             .child(lists.build(p))
             .child(banned.build(p))
@@ -266,29 +259,16 @@ impl SettingsView {
         ))
         .keywords(words)
         .help(Term::Watch)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| a.watch_enabled = !a.watch_enabled)
-        }))
-        .changed(
-            on != defaults::WATCH_ENABLED,
-            cx.listener(|this, _, _, cx| {
-                this.edit_app(cx, |a| a.watch_enabled = defaults::WATCH_ENABLED)
-            }),
-        );
+        .flips(on, defaults::WATCH_ENABLED, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.watch_enabled)));
         let count = dirs.len() as u64;
         let list = ui::Row::new("set-watch-list", L("Folders", "Папки"))
             .hint(if dirs.is_empty() {
                 L("No folders yet.", "Папок пока нет").to_owned()
             } else {
-                tr(
-                    format!(
-                        "{count} {}. Each can have options of its own: where to download, a category, the layout, paused.",
-                        plural(count, ["folder", "folders"], ["", "", ""])
-                    ),
-                    format!(
-                        "{count} {}. У\u{a0}каждой могут быть свои настройки: куда качать, категория, раскладка, пауза",
-                        plural(count, ["", ""], ["папка", "папки", "папок"])
-                    ),
+                Lf!(
+                    "{count} {folders}. Each can have options of its own: where to download, a category, the layout, paused.",
+                    "{count} {folders}. У\u{a0}каждой могут быть свои настройки: куда качать, категория, раскладка, пауза",
+                    folders = plural(count, ["folder", "folders"], ["папка", "папки", "папок"]),
                 )
             })
             .keywords(words)
@@ -316,10 +296,7 @@ impl SettingsView {
             .row(switch)
             .rows([list]);
         for (i, d) in dirs.iter().enumerate() {
-            let label = tr(
-                format!("Stop watching {d}"),
-                format!("Перестать следить за {d}"),
-            );
+            let label = Lf!("Stop watching {d}", "Перестать следить за {d}");
             // The folder, then its own options under it (`watch_opts.rs`).
             let options = self.watch_options(i, d, s, p, window, cx);
             let folder = ui::Row::new(SharedString::from(format!("set-watch-{i}")), d.clone())
@@ -396,11 +373,11 @@ impl SettingsView {
                     SharedString::from(format!("set-cat-opts-{i}")),
                     if open { "chevron-up" } else { "settings-2" },
                     if open {
-                        tr(format!("Close the options of {name}"), format!("Закрыть параметры «{name}»"))
+                        Lf!("Close the options of {name}", "Закрыть параметры «{name}»")
                     } else {
-                        tr(
-                            format!("Options of {name}: limits, folder for unfinished files, names it takes"),
-                            format!("Параметры «{name}»: пределы, папка для недокачанного, какие торренты забирает"),
+                        Lf!(
+                            "Options of {name}: limits, folder for unfinished files, names it takes",
+                            "Параметры «{name}»: пределы, папка для недокачанного, какие торренты забирает",
                         )
                     },
                     p,
@@ -415,9 +392,9 @@ impl SettingsView {
                     ui::x_btn(
                         SharedString::from(format!("set-cat-up-{i}")),
                         "arrow-up",
-                        tr(
-                            format!("Move {name} up: it wins when several categories take a new torrent"),
-                            format!("Поднять «{name}»: она важнее, если новый торрент подходит нескольким категориям"),
+                        Lf!(
+                            "Move {name} up: it wins when several categories take a new torrent",
+                            "Поднять «{name}»: она важнее, если новый торрент подходит нескольким категориям",
                         ),
                         p,
                     )
@@ -428,10 +405,7 @@ impl SettingsView {
                 ui::x_btn(
                     SharedString::from(format!("set-cat-ren-{i}")),
                     "pencil",
-                    tr(
-                        format!("Rename {name}"),
-                        format!("Переименовать «{name}»"),
-                    ),
+                    Lf!("Rename {name}", "Переименовать «{name}»"),
                     p,
                 )
                 .on_click({
@@ -445,10 +419,7 @@ impl SettingsView {
                 ui::x_btn(
                     SharedString::from(format!("set-cat-dir-{i}")),
                     "folder",
-                    tr(
-                        format!("Choose a folder for {name}"),
-                        format!("Выбрать папку для «{name}»"),
-                    ),
+                    Lf!("Choose a folder for {name}", "Выбрать папку для «{name}»"),
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -466,10 +437,7 @@ impl SettingsView {
                     ui::x_btn(
                         SharedString::from(format!("set-cat-nodir-{i}")),
                         "x",
-                        tr(
-                            format!("Save {name} to the download folder"),
-                            format!("Сохранять «{name}» в папку загрузок"),
-                        ),
+                        Lf!("Save {name} to the download folder", "Сохранять «{name}» в папку загрузок"),
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -485,10 +453,7 @@ impl SettingsView {
                 ui::x_btn(
                     SharedString::from(format!("set-cat-del-{i}")),
                     "trash",
-                    tr(
-                        format!("Remove category {name}"),
-                        format!("Удалить категорию «{name}»"),
-                    ),
+                    Lf!("Remove category {name}", "Удалить категорию «{name}»"),
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -523,7 +488,7 @@ impl SettingsView {
         );
         let folder_label = match &self.cat_folder {
             Some(f) => leaf(f).to_owned(),
-            None => L("Folder…", "Папка…").to_owned(),
+            None => L("Choose folder…", "Выбрать папку…").to_owned(),
         };
         let folder_tip = self.cat_folder.clone().unwrap_or_else(|| {
             L(
@@ -676,10 +641,7 @@ impl SettingsView {
             .iter()
             .any(|c| c.name != from && c.name.to_lowercase() == to.to_lowercase())
         {
-            Some(tr(
-                format!("There is already a category “{to}”."),
-                format!("Категория «{to}» уже есть."),
-            ))
+            Some(Lf!("There is already a category “{to}”.", "Категория «{to}» уже есть."))
         } else {
             None
         };
@@ -740,10 +702,7 @@ impl SettingsView {
             .iter()
             .any(|c| c.name.to_lowercase() == n.to_lowercase())
         {
-            self.cat_error = Some(tr(
-                format!("There is already a category “{n}”."),
-                format!("Категория «{n}» уже есть."),
-            ));
+            self.cat_error = Some(Lf!("There is already a category “{n}”.", "Категория «{n}» уже есть."));
             cx.notify();
             return;
         }

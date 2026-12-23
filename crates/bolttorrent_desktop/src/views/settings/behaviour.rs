@@ -9,15 +9,15 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    Context, Focusable as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Context, Focusable as _, ParentElement as _, StatefulInteractiveElement as _, Window, div,
 };
 use bolttorrent_services::log_file::{AgeUnit, LogFileSettings};
 
-use super::{Key, Num, SettingsView, carry, defaults, fmt_num, tr, ui};
+use super::{Key, Num, SettingsView, carry, defaults, fmt_num, ui};
+use crate::theme::Words as _;
 use crate::{
     api::{AppSettings, EngineBehaviour, EngineSettings},
-    i18n::{L, Lang, lang, plural},
+    i18n::{L, Lf, plural},
     model::ToastTone,
     theme::Palette,
     views::dialogs::{OnPick, select},
@@ -62,19 +62,12 @@ pub(super) fn spec(key: Key) -> (u32, u32, String) {
         (
             min,
             max,
-            tr(
-                format!(
-                    "Enter a whole number from {} to {}, or leave it empty {}.",
-                    fmt_num(min.into()),
-                    fmt_num(max.into()),
-                    empty.0
-                ),
-                format!(
-                    "Целое число от {} до {}, или пусто\u{a0}— {}",
-                    fmt_num(min.into()),
-                    fmt_num(max.into()),
-                    empty.1
-                ),
+            Lf!(
+                "Enter a whole number from {min} to {max}, or leave it empty {empty}.",
+                "Целое число от {min} до {max}. Пусто: {empty}",
+                min = fmt_num(min.into()),
+                max = fmt_num(max.into()),
+                empty = L(empty.0, empty.1),
             ),
         )
     };
@@ -203,15 +196,13 @@ impl SettingsView {
         self.reset(Key::LockPw, String::new(), window, cx);
         self.edit_app(cx, move |a| a.behaviour.lock_hash = Some(hash));
         self.model.update(cx, |m, cx| {
-            m.toast(
+            m.say(
                 L(
                     "Password set. Ctrl+Alt+L locks the window.",
                     "Пароль задан. Ctrl+Alt+L блокирует окно.",
                 )
                 .to_owned(),
                 ToastTone::Ok,
-                None,
-                None,
                 cx,
             )
         });
@@ -255,7 +246,7 @@ impl SettingsView {
                 "Ctrl+Alt+L закрывает окно, пока не введён пароль. Задайте пароль и нажмите Enter. Хранится только его хеш.",
             )
         };
-        let mut control = div().flex().items_center().gap(px(6.)).child(ui::text_box(
+        let mut control = div().row(6.).child(ui::text_box(
             &state,
             focus.clone(),
             focused,
@@ -302,17 +293,7 @@ impl SettingsView {
             cx,
         )
         .hint(file.display().to_string())
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| {
-                a.behaviour.log_file.enabled = !a.behaviour.log_file.enabled
-            })
-        }))
-        .changed(
-            on != d.enabled,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_app(cx, move |a| a.behaviour.log_file.enabled = d.enabled)
-            }),
-        );
+        .flips(on, d.enabled, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.behaviour.log_file.enabled)));
 
         // ---- where it goes: its own folder or the data folder's «logs» ---------------------
         let dir_s = dir.display().to_string();
@@ -371,17 +352,7 @@ impl SettingsView {
             "Полный файл остаётся рядом как резервная копия",
         ))
         .sub(on)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| {
-                a.behaviour.log_file.backup = !a.behaviour.log_file.backup
-            })
-        }))
-        .changed(
-            lf.backup != d.backup,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_app(cx, move |a| a.behaviour.log_file.backup = d.backup)
-            }),
-        );
+        .flips(lf.backup, d.backup, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.behaviour.log_file.backup)));
         let size = self.num_row(
             Num::new(
                 Key::LogBackupKib,
@@ -411,17 +382,7 @@ impl SettingsView {
             "Копии старше указанного срока удаляются, когда начинается новая",
         ))
         .sub(on)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| {
-                a.behaviour.log_file.delete_old = !a.behaviour.log_file.delete_old
-            })
-        }))
-        .changed(
-            lf.delete_old != d.delete_old,
-            cx.listener(move |this, _, _, cx| {
-                this.edit_app(cx, move |a| a.behaviour.log_file.delete_old = d.delete_old)
-            }),
-        );
+        .flips(lf.delete_old, d.delete_old, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.behaviour.log_file.delete_old)));
         let age = self.age_row(&lf, &d, on && lf.delete_old, p, window, cx);
         vec![enabled, folder, backup, size, delete, age]
     }
@@ -492,17 +453,12 @@ impl SettingsView {
         );
         let (keep, age_unit) = (d.keep, d.unit);
         ui::Row::new("set-log-keep", title)
-            .hint(match lang() {
-                Lang::En => "Counted from the backup's last change.",
-                Lang::Ru => "Считается от последнего изменения копии.",
-            })
+            .hint(L("Counted from the backup's last change.", "Считается от последнего изменения копии."))
             .error(error)
             .focus_on_label(focus)
             .control(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .row(6.)
                     .child(boxed)
                     .child(unit),
             )

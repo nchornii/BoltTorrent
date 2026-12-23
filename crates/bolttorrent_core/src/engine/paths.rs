@@ -1,5 +1,10 @@
 //! File ownership, aliases, and checks shared by add, rename, move and removal.
-use super::*;
+use std::path::Component;
+
+use super::{
+    moves::waiting::MoveBusy,
+    *,
+};
 use std::collections::BTreeSet;
 
 /// Every file the entries of Air or Intake use, with the torrent's name.
@@ -26,6 +31,58 @@ impl Owned {
         })
     }
 }
+
+/// A file another torrent of the list has. Said to who looks for a folder; removing says it in
+/// words of its own (`Shared::removal_of`).
+#[derive(Debug)]
+pub(super) struct Taken {
+    path: PathBuf,
+    pub(super) by: String,
+    air: bool,
+}
+
+/// A download whose files another torrent of the list has too (`Engine::files_in_use`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub info_hash: String,
+    /// The other torrent's name, and whether Air seeds it.
+    pub by: String,
+    pub air: bool,
+}
+
+impl Engine {
+    /// Which of these downloads would be refused if they were removed with their files, because
+    /// another torrent has some of them: the rule of `removal_of`, asked beforehand.
+    pub fn files_in_use(&self, hashes: Vec<String>) -> Answer<Vec<InUse>> {
+        let sh = self.shared.clone();
+        let look = move |info_hash: String| {
+            let (seed, meta) = (sh.seed(&info_hash).ok()?, sh.metainfo(&info_hash).ok()?);
+            let refused = sh.check_seed_paths(&seed, &meta).err()?;
+            let Taken { by, air, .. } = refused.downcast().ok()?;
+            Some(InUse { info_hash, by, air })
+        };
+        self.on_rt(async move {
+            // Paths are compared by where they lead: that asks the drives.
+            Ok(tokio::task::spawn_blocking(move || hashes.into_iter().filter_map(look).collect()).await?)
+        })
+    }
+}
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (path, by) = (self.path.display(), &self.by);
+        if self.air {
+            write!(
+                f,
+                "{path} is being seeded in Air ({by}). The download would overwrite it. Choose a different folder"
+            )
+        } else {
+            write!(f, "{path} belongs to the download \"{by}\". Choose a different folder")
+        }
+    }
+}
+
+impl std::error::Error for Taken {}
 
 impl Shared {
     /// Whose files are where. A download being moved uses its files in both folders, and one
@@ -230,6 +287,36 @@ impl Shared {
         Ok(None)
     }
 
+    /// Which of `places`, files of a download by their index and the path each has or would have,
+    /// are no other torrent's (`used_elsewhere`). What cannot be told is not free.
+    pub(super) fn free_among(
+        &self,
+        seed: &Seed,
+        meta: &Metainfo,
+        places: impl Iterator<Item = (usize, Vec<String>)>,
+    ) -> BTreeSet<usize> {
+        let is_free = |folder: &Path, places: &[&(usize, Vec<String>)]| {
+            let mut part = only_files(meta, &places.iter().map(|(index, _)| *index).collect());
+            for file in &mut part.files {
+                if let Some((_, path)) = places.iter().find(|(index, _)| *index == file.index) {
+                    file.path.clone_from(path);
+                }
+            }
+            matches!(self.used_elsewhere(folder, &part), Ok(None))
+        };
+        let mut by_folder: HashMap<&Path, Vec<(usize, Vec<String>)>> = HashMap::new();
+        for place in places {
+            by_folder.entry(seed.file_folder(place.0)).or_default().push(place);
+        }
+        // One look at the list for all of them, and one for each when that finds something.
+        let mut free = BTreeSet::new();
+        for (folder, places) in &by_folder {
+            let all_free = is_free(folder, &places.iter().collect::<Vec<_>>());
+            free.extend(places.iter().filter(|p| all_free || is_free(folder, &[p])).map(|(i, _)| *i));
+        }
+        free
+    }
+
     pub(super) fn air_files(&self) -> Arc<Owned> {
         let remembered = self.air_files.lock().clone();
         remembered.unwrap_or_else(|| Arc::new(self.files_for_kind(Kind::Air)))
@@ -250,10 +337,8 @@ impl Shared {
             // Its unfinished name too: the download writes there while the file is unfinished.
             for path in crate::disk::names_of(&folder.join(&rel), &meta.endings) {
                 if let Some(name) = air.owner(&path_key(&path)?) {
-                    anyhow::bail!(
-                        "{} is being seeded in Air ({name}). The download would overwrite it. Choose a different folder",
-                        path.display()
-                    );
+                    let by = name.to_owned();
+                    return Err(Taken { path, by, air: true }.into());
                 }
             }
         }
@@ -279,29 +364,60 @@ impl Shared {
         Ok(())
     }
 
-    /// Old lists can contain multiple downloads writing the same file. Block both
-    /// owners before either one starts. Scan the list only once per session restore.
-    pub(super) fn saved_download_conflicts(&self, seeds: &[Seed]) -> HashMap<String, PathBuf> {
-        let mut owners = HashMap::new();
-        let mut conflicts = HashMap::new();
-        for seed in seeds.iter().filter(|s| s.kind == Kind::Intake) {
-            let (Ok(root), Ok(meta)) = (path_key(&seed.folder), self.metainfo(&seed.info_hash))
+    /// Old lists can contain multiple downloads writing the same file. Block both owners before
+    /// either one starts.
+    ///
+    /// Told by the names in the list alone: the disk is not asked (issue #62). It was, for the real
+    /// place of each download's folder, one after another with `op_lock` held, and with thousands of
+    /// downloads on a busy hard disk the whole program stood for minutes. A folder behind a link is
+    /// found out when its download is looked at (`apart_behind_links`).
+    pub(super) fn names_in_list(&self, seeds: &[Seed]) -> ListedNames {
+        let names_of = |seed: &Seed, each: &mut dyn FnMut(PathBuf)| {
+            // attach reports a missing torrent or an invalid folder separately.
+            let (Ok(root), Ok(meta)) = (listed_key(&seed.folder), self.metainfo(&seed.info_hash))
             else {
-                // attach reports a missing torrent or inaccessible folder separately.
-                continue;
+                return;
             };
-            let apart = seed.split.as_ref().and_then(|split| {
-                let root = path_key(&split.folder).ok()?;
-                Some(split_names(&root, &meta, &split.files).collect::<Vec<_>>())
-            });
-            for path in download_names(&root, &meta).chain(apart.into_iter().flatten()) {
-                if let Some(other) = owners.insert(path.clone(), &seed.info_hash) {
-                    conflicts.insert(other.clone(), path.clone());
-                    conflicts.insert(seed.info_hash.clone(), path);
-                }
+            download_names(&root, &meta).for_each(&mut *each);
+            if let Some(split) = &seed.split
+                && let Ok(root) = listed_key(&split.folder)
+            {
+                split_names(&root, &meta, &split.files).for_each(each);
             }
+        };
+        let mut out = ListedNames::default();
+        let mut twice = HashSet::new();
+        for (i, seed) in seeds.iter().enumerate().filter(|(_, s)| s.kind == Kind::Intake) {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            names_of(seed, &mut |path| {
+                let print = name_print(&path);
+                if out.owners.insert(print, i).is_some() {
+                    twice.insert(print);
+                }
+            });
         }
-        conflicts
+        out.hashes = seeds.iter().map(|s| s.info_hash.clone()).collect();
+        if twice.is_empty() {
+            return out;
+        }
+        let mut owners: HashMap<PathBuf, &str> = HashMap::new();
+        for seed in seeds.iter().filter(|s| s.kind == Kind::Intake) {
+            names_of(seed, &mut |path| {
+                if !twice.contains(&name_print(&path)) {
+                    return;
+                }
+                if let Some(other) = owners.insert(path.clone(), &seed.info_hash) {
+                    out.conflicts.insert(other.to_owned(), path.clone());
+                    out.conflicts.insert(seed.info_hash.clone(), path);
+                }
+            });
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn saved_download_conflicts(&self, seeds: &[Seed]) -> HashMap<String, PathBuf> {
+        self.names_in_list(seeds).conflicts
     }
 
     /// The files of a removed download may still be on their way out ("remove with files").
@@ -372,10 +488,7 @@ impl Shared {
                     if let Some(path) =
                         split_names(&other_root, &info, &split.files).find(|p| wanted.contains(p))
                     {
-                        bail!(
-                            "{} belongs to the download \"{name}\". Choose a different folder",
-                            path.display()
-                        );
+                        return Err(Taken { path, by: name, air: false }.into());
                     }
                 }
             }
@@ -396,10 +509,7 @@ impl Shared {
                         ))
                         .into());
                     }
-                    bail!(
-                        "{} belongs to the download \"{name}\". Choose a different folder",
-                        path.display()
-                    );
+                    return Err(Taken { path, by: name, air: false }.into());
                 }
             }
         }
@@ -408,43 +518,14 @@ impl Shared {
 }
 
 /// Refuses a finished download whose files were deleted or moved by hand, or whose drive is not
-/// there. Attached without this, it would count as a new download into empty files.
+/// there.
 pub(super) fn ensure_files_in_place(seed: &Seed, meta: &Metainfo) -> anyhow::Result<()> {
-    let wanted: Vec<_> = meta
-        .files
-        .iter()
-        .filter(|f| {
-            f.length > 0
-                && seed
-                    .only_files
-                    .as_ref()
-                    .is_none_or(|chosen| chosen.contains(&f.index))
-        })
-        .collect();
-    let missing = wanted
-        .iter()
-        .filter(|f| {
-            let path = seed
-                .file_folder(f.index)
-                .join(f.path.iter().collect::<PathBuf>());
-            !crate::disk::names_of(&path, &seed.endings())
-                .iter()
-                .any(|p| p.try_exists().unwrap_or(false))
-        })
-        .count();
-    // No ": " in these messages: the window translates them link by link at ": ".
-    let todo = "Put them back and check again. A check without them downloads them once more";
-    let folder = seed.folder.display();
-    ensure!(
-        missing < wanted.len() || wanted.is_empty(),
-        "The files are not in {folder}. {todo}"
-    );
-    ensure!(
-        missing == 0,
-        "{missing} of {} files are not in {folder}. {todo}",
-        wanted.len()
-    );
-    Ok(())
+    super::again::ensure_there(seed, meta, |f| {
+        let path = seed.file_folder(f.index).join(f.path.iter().collect::<PathBuf>());
+        crate::disk::names_of(&path, &seed.endings())
+            .iter()
+            .any(|p| p.try_exists().unwrap_or(false))
+    })
 }
 
 /// There is nothing at the path. One that goes through a file is told apart on a Mac; on Windows
@@ -466,6 +547,12 @@ pub(super) fn normalize_path_case(part: &std::ffi::OsStr) -> PathBuf {
 }
 
 pub(super) fn path_key(path: &Path) -> anyhow::Result<PathBuf> {
+    // The list is a text file: with such a folder in it nothing of it could be saved any more.
+    ensure!(
+        path.to_str().is_some(),
+        "The name of the folder {} is not in UTF-8. Rename it or choose another one",
+        path.display()
+    );
     let full =
         std::path::absolute(path).with_context(|| format!("Invalid path: {}", path.display()))?;
     for ancestor in full.ancestors().take_while(|path| path.is_absolute()) {
@@ -491,11 +578,67 @@ pub(super) fn path_key(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(normalize_path_case(full.as_os_str()))
 }
 
+/// `path_key` of a path no link lies on, by its letters alone: nothing is asked of the disk.
+pub(super) fn listed_key(path: &Path) -> anyhow::Result<PathBuf> {
+    let full =
+        std::path::absolute(path).with_context(|| format!("Invalid path: {}", path.display()))?;
+    #[cfg(windows)]
+    {
+        // `canonicalize` gives every path this beginning.
+        let text = full.to_string_lossy();
+        if !text.starts_with(r"\\?\") {
+            let real = match text.strip_prefix(r"\\") {
+                Some(share) => format!(r"\\?\UNC\{share}"),
+                None => format!(r"\\?\{text}"),
+            };
+            return Ok(normalize_path_case(real.as_ref()));
+        }
+    }
+    Ok(normalize_path_case(full.as_os_str()))
+}
+
+/// Eight bytes for a name: a list of thousands of downloads has hundreds of thousands of them.
+pub(super) fn name_print(name: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut print = std::hash::DefaultHasher::new();
+    name.as_os_str().hash(&mut print);
+    print.finish()
+}
+
+/// The names the downloads of the list write to, as the list has them (`Shared::names_in_list`).
+#[derive(Default)]
+pub(super) struct ListedNames {
+    /// The downloads that share a name with another one, and one such name.
+    pub(super) conflicts: HashMap<String, PathBuf>,
+    /// Whose each name is, by its print: a place in `hashes`.
+    owners: HashMap<u64, u32>,
+    hashes: Vec<String>,
+}
+
+impl ListedNames {
+    pub(super) fn owner(&self, print: u64) -> Option<&str> {
+        self.hashes.get(*self.owners.get(&print)? as usize).map(String::as_str)
+    }
+}
+
 /// root has already been canonicalized. All components below it are checked for links.
 fn download_names(root: &Path, meta: &Metainfo) -> impl Iterator<Item = PathBuf> {
     meta.paths()
         .flat_map(move |(rel, _)| crate::disk::names_of(&root.join(rel), &meta.endings))
         .map(|p| normalize_path_case(p.as_os_str()))
+}
+
+/// Every name a download writes to, the files it keeps apart in their folder, as `path_key` spells
+/// them; the names Air reads.
+pub(super) fn names_of_seed(seed: &Seed, meta: &Metainfo) -> anyhow::Result<Vec<PathBuf>> {
+    if seed.kind == Kind::Air {
+        return meta.paths().map(|(rel, _)| path_key(&seed.folder.join(rel))).collect();
+    }
+    let mut names: Vec<PathBuf> = download_names(&path_key(&seed.folder)?, meta).collect();
+    if let Some(split) = &seed.split {
+        names.extend(split_names(&path_key(&split.folder)?, meta, &split.files));
+    }
+    Ok(names)
 }
 
 /// The torrent with only these files: what is checked in the folder they are kept in.

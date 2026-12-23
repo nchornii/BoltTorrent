@@ -35,7 +35,10 @@ use record::{Entry, Record};
 
 mod back;
 mod record;
-pub(super) use record::{is_whole as is_kept_whole, side_of as kept_file};
+pub(super) use back::{is_same_file, rebuild};
+pub(super) use record::{
+    UNFINISHED, has_unread, is_whole as is_kept_whole, saved_pieces, side_of as kept_file, write_side,
+};
 
 /// The event of files deleted while their torrent stays begins with this; their number follows.
 pub(super) const FILES_DELETED: &str = "Files deleted from the disk";
@@ -46,6 +49,32 @@ const NOTHING: &str = "Nothing was deleted";
 /// The download runs with what it lacks, and some of its files wait for their check (issue #32).
 const NOT_ALL_CHECKED: &str =
     "Some of its files are not checked yet. Try again when their check is over";
+
+/// What "Delete from disk" would do with chosen files of a download, told before it is done.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileDeletion {
+    /// The files, by index, sorted, each once. Files deleted before are left out.
+    pub files: Vec<usize>,
+    /// Their sizes in the torrent, together.
+    pub bytes: u64,
+    /// How many of them are on the disk now, whole or in part.
+    pub on_disk: u32,
+    /// The room they take on the drive now (a sparse file less than its size), less what is kept.
+    pub freed_bytes: u64,
+    /// Kept in small hidden files: parts of pieces that files that stay need.
+    pub kept_bytes: u64,
+    /// They go to the Recycle Bin (the Trash on a Mac), not for good.
+    pub to_bin: bool,
+}
+
+/// What `delete_files` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletedFiles {
+    /// Files gone from the disk and not downloaded any more.
+    pub deleted: u32,
+    /// Files still on the disk, with the reason.
+    pub kept: Vec<String>,
+}
 
 /// A download whose deletion of files is not over (`Shared::drops`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +345,9 @@ impl Plan {
             .map(|f| (f.index, f.kept))
             .chain(self.seed.deleted_files.iter().map(|(i, k)| (*i, *k)))
             .collect();
+        // Those of files left out are in a folder of their own (issue #55).
+        let apart: BTreeMap<usize, KeptEnds> =
+            parts::kept_apart(&self.seed).filter(|(i, _)| !kept.contains_key(i)).collect();
         let check = ReadOnlyCheck::new(
             self.torrent.clone(),
             self.seed.name_rules(),
@@ -323,12 +355,16 @@ impl Plan {
                 if kept.contains_key(&index) {
                     return Some(side(index));
                 }
+                if apart.contains_key(&index) {
+                    return self.seed.part_of(index).map(|(path, _)| path);
+                }
                 let file = self.meta.files.iter().find(|f| f.index == index)?;
                 let path = self.seed.file_folder(index).join(file.path.iter().collect::<PathBuf>());
                 crate::disk::names_of(&path, &self.meta.endings).into_iter().find(|p| p.is_file())
             },
         )?
-        .kept(kept.clone());
+        .kept(kept.clone())
+        .kept(apart.clone());
         let pieces: Vec<u32> = pieces.into_iter().collect();
         let whole = check.check_pieces(&pieces)?;
         ensure!(
@@ -498,6 +534,7 @@ impl Shared {
         let (plan, have) = {
             let _guard = self.op_lock.lock().await;
             let plan = self.plan_drop(hash, files)?;
+            self.end_file_check(hash, FilesCheckEnd::Interrupted).await;
             let (session, handle, have) = self.pieces_now(hash).await?;
             let have = self.take_out(&session, &handle).await?.unwrap_or(have);
             // Nothing else may touch its files, and their names stay taken.
@@ -538,7 +575,7 @@ impl Shared {
     /// Takes the download out of its session, all its files closed, and returns the pieces it
     /// had at the end when its session knew them. Its saved pieces stay. Call with `op_lock`
     /// held.
-    async fn take_out(
+    pub(super) async fn take_out(
         &self,
         session: &Arc<Session>,
         handle: &Arc<ManagedTorrent>,
@@ -563,7 +600,7 @@ impl Shared {
             Ok(have) => have,
             Err(e) => {
                 // Still in its session: it goes on there.
-                if let Err(e) = self.finish_action(Kind::Intake, Some(session)).await {
+                if let Err(e) = self.finish_action(Kind::Intake).await {
                     tracing::warn!("{e:#}");
                 }
                 return Err(e.context("Could not stop the torrent to change its files. Try again"));
@@ -585,7 +622,7 @@ impl Shared {
         {
             self.attach(session, &seed, Vec::new(), false).await;
         }
-        if let Err(e) = self.finish_action(Kind::Intake, session.as_ref()).await {
+        if let Err(e) = self.finish_action(Kind::Intake).await {
             tracing::warn!("{e:#}");
         }
     }
@@ -663,7 +700,7 @@ impl Shared {
     }
 
     /// The torrent's files as the record of it has them now.
-    fn refresh_metainfo(&self, seed: &Seed) {
+    pub(super) fn refresh_metainfo(&self, seed: &Seed) {
         match read_seed_metainfo(seed) {
             Ok((_, meta)) => {
                 self.metadata.lock().insert(seed.info_hash.clone(), Arc::new(meta));
@@ -739,6 +776,7 @@ impl Shared {
     /// stay on the disk (deleting them takes that along), and so does what a deletion that was
     /// cut off made.
     pub(super) fn forget_deleted_files(&self, seed: &Seed, files_go: bool) {
+        self.forget_parts(seed);
         let left = self.drops.lock().remove(&seed.info_hash).is_some();
         if left && let Ok(Some(record)) = record::read(&self.data_dir, &seed.info_hash) {
             record.forget(&self.data_dir);
@@ -749,7 +787,7 @@ impl Shared {
         }
     }
 
-    fn on_blocking(&self, work: impl FnOnce() + Send + 'static) {
+    pub(super) fn on_blocking(&self, work: impl FnOnce() + Send + 'static) {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(work)),
             Err(_) => work(),
@@ -757,34 +795,33 @@ impl Shared {
     }
 }
 
+/// What is kept of the deleted files of a torrent goes from its folder.
+pub(super) fn sweep_kept_ends(folder: &Path, hash: &str) {
+    sweep_ends_but(folder, hash, &HashSet::new());
+}
+
+/// The same, but for what is kept of the files `still` deleted.
+pub(super) fn sweep_ends_but(folder: &Path, hash: &str, still: &HashSet<usize>) {
+    record::sweep_sides(folder, hash, |index| still.contains(&index));
+}
+
 impl Engine {
     /// "Delete from disk" of files of a download, as it would be done now. Changes nothing, and
     /// refuses what `delete_files` refuses.
-    pub fn file_deletion(
-        &self,
-        hash: &str,
-        files: Vec<usize>,
-    ) -> impl Future<Output = anyhow::Result<FileDeletion>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn file_deletion(&self, hash: &str, files: Vec<usize>) -> Answer<FileDeletion> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.file_deletion(&hash, files).await })
+        self.run(|sh| async move { sh.file_deletion(&hash, files).await })
     }
 
     /// Deletes files of a download from the disk, for good or into the Recycle Bin as the
     /// settings say for a torrent removed with its files; they are not downloaded any more, and
     /// the rest is seeded on. `attended`: somebody is there to answer a question of Windows.
-    pub fn delete_files(
-        &self,
-        hash: &str,
-        files: Vec<usize>,
-        attended: bool,
-    ) -> impl Future<Output = anyhow::Result<DeletedFiles>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn delete_files(&self, hash: &str, files: Vec<usize>, attended: bool) -> Answer<DeletedFiles> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.delete_files(&hash, files, attended).await })
+        self.run(|sh| async move { sh.delete_files(&hash, files, attended).await })
     }
 }
 
 #[cfg(test)]
 #[path = "drop_files_tests.rs"]
-mod tests;
+pub(super) mod tests;

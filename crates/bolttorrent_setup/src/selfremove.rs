@@ -25,6 +25,7 @@ use std::{
 };
 
 use crate::{
+    i18n::Lf,
     error::SetupError,
     plan::Action,
     run::ours,
@@ -163,23 +164,16 @@ pub fn finalize(
             .set(&key, RUN_ONCE_VALUE, &delnode_command(install_dir))
             .is_ok()
         {
-            notes.push(format!(
-                "{} {}",
-                crate::i18n::L(
-                    "A few files are still in use; Windows removes them at the next sign-in:",
-                    "Несколько файлов ещё заняты; Windows удалит их при следующем входе:",
-                ),
-                install_dir.display()
+            notes.push(Lf!(
+                "A few files are still in use; Windows removes them at the next sign-in: {folder}",
+                "Несколько файлов ещё заняты; Windows удалит их при следующем входе: {folder}",
+                folder = install_dir.display(),
             ));
             return notes;
         }
     }
     for p in left {
-        notes.push(format!(
-            "{} {}",
-            crate::i18n::L("Not removed:", "Не удалено:"),
-            p.display()
-        ));
+        notes.push(Lf!("Not removed: {file}", "Не удалено: {file}", file = p.display()));
     }
     notes
 }

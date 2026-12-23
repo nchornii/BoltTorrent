@@ -9,7 +9,7 @@
 //! A press, or Enter / Space while it has the focus, opens the card; a second press, Esc or a
 //! press beside the card closes it.
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -82,17 +82,14 @@ impl RenderOnce for Explain {
         let (toggle, esc, esc_key, outside) =
             (state.clone(), state.clone(), state.clone(), state.clone());
         div()
-            .id(btn.clone())
-            .debug_selector(|| btn.to_string())
+            .named(btn.clone())
             .relative()
             .flex_shrink_0()
             .size(px(20.))
             // Taller than a line of facts: it takes no room of its own in the line's height.
             .my(px(-3.))
             .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .text_color(if open { p.text } else { p.text_3 })
             .when(open, |d| d.bg(p.raise_2))
             .cursor_pointer()

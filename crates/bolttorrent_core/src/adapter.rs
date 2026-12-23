@@ -2,6 +2,8 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::known_vpn::KnownVpn;
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AdapterRow {
     pub name: String,
@@ -17,7 +19,6 @@ pub struct AdapterRow {
 }
 
 /// Whether an adapter's name or its driver's description looks like a VPN or a tunnel.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn looks_like_vpn(name: &str, description: &str) -> bool {
     let text = format!("{name}\n{description}").to_ascii_lowercase();
     [
@@ -46,7 +47,8 @@ fn looks_like_vpn(name: &str, description: &str) -> bool {
 #[derive(Clone)]
 pub(crate) struct IntakeBinding {
     pub adapter: AdapterInfo,
-    pub dns: Vec<SocketAddr>,
+    /// The adapter's DNS servers. None: the system is still being asked for them.
+    pub dns: Option<Vec<SocketAddr>>,
     /// Every address on the adapter, not only the two in `adapter`.
     pub addresses: Vec<std::net::IpAddr>,
 }
@@ -60,7 +62,15 @@ impl IntakeBinding {
         let v6 = was.ipv6 == is.ipv6
             || was.ipv6.is_some_and(|ip| now.addresses.contains(&ip.into()));
         v6 && (&was.name, was.index, was.ipv4) == (&is.name, is.index, is.ipv4)
-            && self.dns == now.dns
+            && (now.dns.is_none() || self.dns == now.dns)
+    }
+
+    /// Whom to ask for names: the adapter's own servers, else public ones, through the adapter too.
+    pub fn dns_servers(&self) -> Vec<SocketAddr> {
+        match &self.dns {
+            Some(servers) if !servers.is_empty() => servers.clone(),
+            _ => vec![([1, 1, 1, 1], 53).into(), ([8, 8, 8, 8], 53).into()],
+        }
     }
 }
 
@@ -68,7 +78,6 @@ pub(crate) fn same_adapter(air: &str, intake: &str) -> bool {
     if air.trim().eq_ignore_ascii_case(intake.trim()) {
         return true;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     if let Ok(adapters) = librqbit::dualstack::list_adapters() {
         return adapters
             .iter()
@@ -77,8 +86,7 @@ pub(crate) fn same_adapter(air: &str, intake: &str) -> bool {
     false
 }
 
-pub(crate) fn adapters(air: &str) -> anyhow::Result<Vec<AdapterRow>> {
-    #[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn adapters(air: &str, intake: Option<&str>) -> anyhow::Result<Vec<AdapterRow>> {
     {
         use librqbit::dualstack::{ipv4_default_route, list_adapters};
         let adapters = list_adapters()?;
@@ -88,6 +96,13 @@ pub(crate) fn adapters(air: &str) -> anyhow::Result<Vec<AdapterRow>> {
             // A Mac has about thirty interfaces, most of them its own business (AirDrop, the
             // coprocessor, tunnels of iCloud): only one with an address can be of use.
             .filter(|a| cfg!(windows) || a.up && !a.ipv4.is_empty())
+            // On Linux Docker makes a bridge for each of its networks.
+            .filter(|a| {
+                !a.internal
+                    || default_route == Some(a.index)
+                    || a.is_called(air)
+                    || intake.is_some_and(|name| a.is_called(name))
+            })
             .map(|a| {
                 AdapterRow {
                     vpn: looks_like_vpn(&a.name, &a.description),
@@ -100,11 +115,6 @@ pub(crate) fn adapters(air: &str) -> anyhow::Result<Vec<AdapterRow>> {
                 }
             })
             .collect())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = air;
-        anyhow::bail!("Listing network adapters is not available on this system")
     }
 }
 
@@ -139,7 +149,6 @@ pub fn adapter_addresses(name: &str) -> Option<AdapterAddresses> {
     if name.trim().is_empty() {
         return None;
     }
-    #[cfg(any(windows, target_os = "macos"))]
     {
         let a = librqbit::dualstack::list_adapters()
             .ok()?
@@ -154,12 +163,9 @@ pub fn adapter_addresses(name: &str) -> Option<AdapterAddresses> {
             addresses: a.all_addresses,
         })
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    None
 }
 
 pub(crate) fn intake_binding(name: &str) -> anyhow::Result<IntakeBinding> {
-    #[cfg(any(windows, target_os = "macos"))]
     {
         let adapter = librqbit::dualstack::list_adapters()?
             .into_iter()
@@ -169,10 +175,9 @@ pub(crate) fn intake_binding(name: &str) -> anyhow::Result<IntakeBinding> {
         let ipv4 = adapter.ipv4.first().copied();
         anyhow::ensure!(ipv4.is_some(), "Adapter {name:?} has no IPv4 address");
         let ipv6 = adapter.ipv6.first().copied();
-        let mut dns = adapter.dns_servers;
-        dns.retain(|server| !server.ip().is_unspecified() && (server.is_ipv4() || ipv6.is_some()));
-        if dns.is_empty() {
-            dns = vec![([1, 1, 1, 1], 53).into(), ([8, 8, 8, 8], 53).into()];
+        let mut dns = adapter.dns();
+        if let Some(dns) = &mut dns {
+            dns.retain(|server| !server.ip().is_unspecified() && (server.is_ipv4() || ipv6.is_some()));
         }
         Ok(IntakeBinding {
             adapter: AdapterInfo {
@@ -185,8 +190,30 @@ pub(crate) fn intake_binding(name: &str) -> anyhow::Result<IntakeBinding> {
             addresses: adapter.all_addresses,
         })
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    anyhow::bail!("Binding to adapter {name:?} is not available on this system")
+}
+
+/// Whether an answer the system sends by itself from the adapter's address, a refusal to somebody
+/// who knocks at a closed port, would leave through another adapter. Sockets are tied to theirs,
+/// such an answer is not (`dualstack::HeldPort`).
+#[cfg(target_os = "linux")]
+pub(crate) fn answers_past(air: &AdapterInfo, ipv6: bool) -> bool {
+    let v6 = air.ipv6.filter(|_| ipv6).map(std::net::IpAddr::V6);
+    air.ipv4.map(std::net::IpAddr::V4).into_iter().chain(v6).any(|ip| {
+        matches!(librqbit::dualstack::route_from(ip), Ok(Some(way)) if way != air.index)
+    })
+}
+
+/// Waits, at most `limit`, until the system has said the DNS servers of the adapter `name`: false
+/// when it has not. Before `op_lock` is taken: with it held nobody waits for the system.
+pub(crate) async fn dns_known(name: &str, limit: std::time::Duration) -> bool {
+    let end = tokio::time::Instant::now() + limit;
+    while intake_binding(name).is_ok_and(|b| b.dns.is_none()) {
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,28 +252,73 @@ pub trait AdapterProbe: Send + Sync + 'static {
 
     /// From now on look at the adapter called `name`: the user chose another one for Air.
     fn look_at(&self, name: &str);
+
+    /// What tells the VPN behind `adapter` from another one that gets its name. None: the system is
+    /// still being asked, for two seconds at the most.
+    fn vpn(&self, adapter: &AdapterInfo) -> Option<KnownVpn> {
+        Some(KnownVpn::of(adapter))
+    }
 }
+
+/// Why Air waits while `interface` of config.toml is empty and none was chosen in the window.
+pub(crate) const NO_ADAPTER: &str = "No adapter is chosen for Air";
 
 /// The real thing: asks the system.
 pub struct SystemProbe {
     name: parking_lot::RwLock<String>,
+    /// `tunnels_only`.
+    #[cfg(target_os = "linux")]
+    tunnel: bool,
 }
 
 impl SystemProbe {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: parking_lot::RwLock::new(name.into()),
+            #[cfg(target_os = "linux")]
+            tunnel: false,
         }
+    }
+
+    /// One that finds no adapter but a tunnel, whatever name it is asked for: in a container the
+    /// others are its own network, which leads out without any VPN.
+    #[cfg(target_os = "linux")]
+    pub fn tunnels_only(name: impl Into<String>) -> Self {
+        Self { tunnel: true, ..Self::new(name) }
+    }
+
+    /// Asked for the same adapter that is about to be used, by its number: a name can change hands.
+    #[cfg(target_os = "linux")]
+    fn is_good(&self, adapter: AdapterInfo) -> Result<AdapterInfo, String> {
+        let tunnel = || {
+            let all = librqbit::dualstack::list_adapters().map_err(|e| e.to_string())?;
+            Ok::<_, String>(all.iter().any(|a| a.index == adapter.index && a.is_tunnel()))
+        };
+        if self.tunnel && !tunnel()? {
+            return Err(format!(
+                "Adapter \"{}\" is no VPN tunnel. In a container it is the container's own network, and \
+                 Air would go out without a VPN",
+                adapter.name
+            ));
+        }
+        Ok(adapter)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_good(&self, adapter: AdapterInfo) -> Result<AdapterInfo, String> {
+        Ok(adapter)
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 impl AdapterProbe for SystemProbe {
     fn probe(&self) -> Result<AdapterInfo, String> {
         use librqbit::dualstack::{BindDevice, Error};
         let name = self.name.read().clone();
+        if name.trim().is_empty() {
+            return Err(NO_ADAPTER.to_owned());
+        }
         match BindDevice::new_from_name(&name) {
-            Ok(bd) => Ok(AdapterInfo {
+            Ok(bd) => self.is_good(AdapterInfo {
                 name: bd.name().to_owned(),
                 index: bd.index().get(),
                 ipv4: bd.ipv4(),
@@ -264,22 +336,35 @@ impl AdapterProbe for SystemProbe {
     fn look_at(&self, name: &str) {
         *self.name.write() = name.to_owned();
     }
-}
 
-#[cfg(not(any(windows, target_os = "macos")))]
-impl AdapterProbe for SystemProbe {
-    fn probe(&self) -> Result<AdapterInfo, String> {
-        Err("Binding to a network adapter is not available on this system".to_owned())
-    }
-
-    fn look_at(&self, name: &str) {
-        *self.name.write() = name.to_owned();
+    #[cfg(target_os = "linux")]
+    fn vpn(&self, adapter: &AdapterInfo) -> Option<KnownVpn> {
+        let mut vpn = KnownVpn::of(adapter);
+        let all = librqbit::dualstack::list_adapters().unwrap_or_default();
+        if let Some(now) = all.iter().find(|a| a.index == adapter.index) {
+            vpn.wireguard = ["WireGuard", "AmneziaWG"].iter().any(|w| now.description.starts_with(w));
+            vpn.connection = now.connection()?;
+        }
+        Some(vpn)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A container's `eth0` can have any name, Air's too: only the kernel's word counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_a_container_only_a_tunnel_will_do() {
+        assert!(SystemProbe::new("lo").probe().is_ok());
+        let e = SystemProbe::tunnels_only("lo").probe().unwrap_err();
+        assert!(e.contains("no VPN tunnel"), "{e}");
+        let probe = SystemProbe::tunnels_only("wg9");
+        assert!(probe.probe().unwrap_err().contains("not found"));
+        probe.look_at("lo");
+        assert!(probe.probe().is_err(), "chosen later, the same");
+    }
     use std::net::{IpAddr, SocketAddrV6};
 
     #[test]
@@ -303,7 +388,7 @@ mod tests {
 
         let binding = |ipv6: Option<Ipv6Addr>, all: &[Option<Ipv6Addr>]| IntakeBinding {
             adapter: adapter(ipv6),
-            dns: vec![([1, 1, 1, 1], 53).into()],
+            dns: Some(vec![([1, 1, 1, 1], 53).into()]),
             addresses: all.iter().flatten().map(|&ip| IpAddr::V6(ip)).collect(),
         };
         let was = binding(v6(1), &[v6(1)]);
@@ -311,8 +396,13 @@ mod tests {
         assert!(!was.still_holds(&binding(v6(2), &[v6(2)])), "the old one is gone");
         assert!(!binding(None, &[]).still_holds(&was), "IPv6 came: use it");
         let mut other_dns = was.clone();
-        other_dns.dns.clear();
+        other_dns.dns = Some(Vec::new());
         assert!(!was.still_holds(&other_dns));
+        // Nothing said about them yet is no change of them; a start without them is made good.
+        other_dns.dns = None;
+        assert!(was.still_holds(&other_dns));
+        assert!(!other_dns.still_holds(&was));
+        assert_eq!(other_dns.dns_servers().len(), 2);
     }
 
     #[test]
@@ -326,6 +416,10 @@ mod tests {
             ("ProtonVPN", "ProtonVPN Tunnel"),
             ("Tailscale", "Tailscale Tunnel"),
             ("Work", "WAN Miniport (IKEv2)"),
+            // Linux: a name says little, the kind of the adapter does.
+            ("proton0", "WireGuard tunnel"),
+            ("office", "Tunnel (TUN)"),
+            ("ipsec0", "Tunnel (xfrm)"),
         ] {
             assert!(looks_like_vpn(name, description), "{name} / {description}");
         }
@@ -334,6 +428,11 @@ mod tests {
             ("Wi-Fi", "Intel(R) Wi-Fi 6E AX210 160MHz"),
             ("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"),
             ("Bluetooth", "Bluetooth Device (Personal Area Network)"),
+            ("enp3s0", "Ethernet (r8169)"),
+            ("wlp2s0", "Wi-Fi (iwlwifi)"),
+            ("br0", "Network bridge"),
+            // Also what a home line of the provider's can be.
+            ("ppp0", "PPP connection"),
         ] {
             assert!(!looks_like_vpn(name, description), "{name} / {description}");
         }

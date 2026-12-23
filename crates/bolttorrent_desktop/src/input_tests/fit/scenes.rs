@@ -26,7 +26,13 @@ const OPENS: [&str; 9] = ["open", "section", "tab", "pick", "mode", "rss", "q", 
 /// What no command line opens, only a press in a scene (`Glass::press_all`): a question over the
 /// files of a torrent, a dialog of the remote page. The presses go one after another: a name of
 /// `debug_selector`, or `=` and the English words (or the name) on screen; `^` is the right button.
-const PRESSED: [&str; 22] = [
+const PRESSED: [&str; 43] = [
+    "mode=intake&scenario=chosen&press=^=MIT 18.06 Linear Algebra+=More+=Mark as complete…",
+    "mode=intake&scenario=chosen&open=details&pick=1080p&tab=2&press=^ft-line-1+file-menu-cut",
+    "open=stats&press=stats-by-1",
+    "open=stats&press=stats-by-2",
+    "open=month&press=month-named",
+    "open=events&scenario=troubles&press=es-bad+ev-times-6",
     "open=remote&press=rq-add",
     "open=remote&press=rq-limits",
     "open=remote&press=rq-server",
@@ -47,6 +53,21 @@ const PRESSED: [&str; 22] = [
     "mode=intake&open=details&pick=arch&tab=6&press=log-full",
     "mode=air&open=details&tab=6&press=log-full",
     "mode=intake&scenario=stops&press=^=Tears of Steel 4K+=Resume seeding…",
+    "mode=intake&open=search&q=ubuntu&press=^sx-r-0",
+    "mode=intake&open=search&q=ubuntu&press==Filters",
+    "mode=intake&open=rss&press=^rss-f-0",
+    "mode=intake&open=rss&press=^rss-it-0",
+    "mode=intake&open=rss&press=rss-f-3",
+    "mode=intake&open=rss&press=rss-add-open",
+    "mode=intake&open=rss&press=^rss-f-0+rss-m-del",
+    "mode=intake&open=rss&rss=rules&press=^rr-item-0",
+    "mode=intake&open=rss&rss=rules&press=rr-add",
+    "mode=intake&open=rss&rss=rules&press=rr-item-1",
+    "mode=intake&open=rss&rss=test&press==Some of them",
+    "mode=intake&open=search&q=lighthouse&press=^sx-r-0+sx-m-follow",
+    "mode=intake&open=plugins&press=src-add",
+    "mode=intake&open=plugins&press=src-add+src-m-link",
+    "mode=intake&open=plugins&press=src-m-0",
     "open=settings&section=connections&press==Rarest downloads first",
     "open=settings&section=advanced&press==Read ahead",
 ];

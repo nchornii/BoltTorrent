@@ -21,6 +21,8 @@ use librqbit::{CheckedPieces, KeptEnds, NameRules, ReadOnlyCheck};
 use super::{batch::Which, *};
 use crate::{
     adding::Root,
+    disk::{Lies, lies},
+    qb_names::QbNames,
     status::{FolderLook, FoundFiles},
 };
 
@@ -50,6 +52,8 @@ struct Spot {
     length: u64,
     /// Where it is, under the name it has there (a download's unfinished one has its ending).
     path: Option<PathBuf>,
+    /// That name without the ending, when it is not the one it was looked for by first.
+    other: Option<Vec<String>>,
     /// Its size is the torrent's.
     sized: bool,
 }
@@ -59,11 +63,28 @@ struct Read<'a> {
     checked: &'a CheckedPieces,
     spots: &'a [Spot],
     infos: &'a [librqbit::file_info::FileInfo],
+    /// The names its files have there where they are not the torrent's own (`Seed::renames`).
+    renames: &'a BTreeMap<usize, Vec<String>>,
 }
 
-/// The torrent as its files are looked for in a folder pointed at by hand: its .torrent read by
-/// today's rules (`NAMES_NOW`, what the record gets), with the names given in the window.
-fn candidate_meta(seed: &Seed) -> anyhow::Result<(Bytes, Metainfo)> {
+/// The torrent as its files are looked for in a folder pointed at by hand.
+struct Candidate {
+    bytes: Bytes,
+    /// Its .torrent read by today's rules (`NAMES_NOW`, what the record gets), with the names
+    /// given in the window.
+    meta: Metainfo,
+    /// The other names a file may have there, by index: the torrent's own in place of a given one
+    /// (an old record gave it under names read otherwise), and qBittorrent's (issue #44).
+    others: HashMap<usize, Vec<Vec<String>>>,
+    /// The torrent's own names, by index.
+    own: HashMap<usize, Vec<String>>,
+    /// The folder qBittorrent keeps it in.
+    qb_root: String,
+    /// It is not finished: what lies under its first name may be what the download has begun.
+    begun: bool,
+}
+
+fn candidate(seed: &Seed) -> anyhow::Result<Candidate> {
     let bytes = std::fs::read(&seed.torrent_file)
         .with_context(|| format!("File not found: {}", seed.torrent_file.display()))?;
     let mut meta = Metainfo::parse_with(&bytes, NameRules::Utf8)?;
@@ -71,7 +92,21 @@ fn candidate_meta(seed: &Seed) -> anyhow::Result<(Bytes, Metainfo)> {
         meta.info_hash == seed.info_hash,
         "Saved .torrent file does not match the record"
     );
+    let own: HashMap<usize, Vec<String>> =
+        meta.files.iter().map(|f| (f.index, f.path.clone())).collect();
     crate::disk::apply_renames(&mut meta, &seed.renames);
+    let mut others: HashMap<usize, Vec<Vec<String>>> = HashMap::new();
+    for file in meta.files.iter().filter(|f| own[&f.index] != f.path) {
+        others.entry(file.index).or_default().push(own[&file.index].clone());
+    }
+    // Air seeds files under the torrent's own names only.
+    let qb_names = match seed.kind {
+        Kind::Intake => QbNames::of(&bytes).unwrap_or_default(),
+        Kind::Air => QbNames::default(),
+    };
+    for (index, path) in qb_names.others(meta.files.iter().map(|f| (f.index, f.path.as_slice()))) {
+        others.entry(index).or_default().push(path.to_vec());
+    }
     meta.endings = seed.endings();
     // Another client's unfinished files may be there: qBittorrent's are known by its ending,
     // whatever ending is chosen here.
@@ -82,32 +117,44 @@ fn candidate_meta(seed: &Seed) -> anyhow::Result<(Bytes, Metainfo)> {
     {
         meta.endings.before.push(qb.to_owned());
     }
-    Ok((bytes.into(), meta))
+    let begun = seed.finished_unix.is_none();
+    Ok(Candidate { bytes: bytes.into(), meta, others, own, qb_root: qb_names.root, begun })
 }
 
-/// Each file of `meta` in `folder`: under its name, or for a download (`marked`) the one with an
-/// ending of unfinished files too (`disk::Endings`).
-fn spots_in(meta: &Metainfo, folder: &Path, marked: bool) -> Vec<Spot> {
+/// Each file of the torrent in `folder`: under its name or one of its other names, or for a
+/// download (`marked`) under one of those with an ending of unfinished files (`disk::Endings`).
+/// Of several that are there, the one that lies best; of two alike the first, or the one under
+/// another name when the first may be what the download itself has begun.
+fn spots_in(candidate: &Candidate, folder: &Path, marked: bool) -> Vec<Spot> {
+    let meta = &candidate.meta;
+    let none = Vec::new();
     meta.files
         .iter()
         .map(|f| {
-            let full = folder.join(f.path.iter().collect::<PathBuf>());
-            let names = if marked {
-                crate::disk::names_of(&full, &meta.endings)
-            } else {
-                vec![full]
-            };
-            let there = names.into_iter().find_map(|p| {
-                std::fs::metadata(&p)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| (p, m.len()))
-            });
+            let mut best: Option<(Lies, PathBuf, Option<&Vec<String>>)> = None;
+            let others = candidate.others.get(&f.index).unwrap_or(&none);
+            let tries = std::iter::once((&f.path, None)).chain(others.iter().map(|p| (p, Some(p))));
+            for (path, other) in tries {
+                let full = folder.join(path.iter().collect::<PathBuf>());
+                let names = if marked {
+                    crate::disk::names_of(&full, &meta.endings)
+                } else {
+                    vec![full]
+                };
+                for name in names.into_iter().filter(|p| p.is_file()) {
+                    let lies = lies(&name, f.length);
+                    let alike = candidate.begun && other.is_some() && lies == Lies::Whole;
+                    if best.as_ref().is_none_or(|(b, _, _)| lies > *b || alike && lies == *b) {
+                        best = Some((lies, name, other));
+                    }
+                }
+            }
             Spot {
                 index: f.index,
                 length: f.length,
-                sized: there.as_ref().is_some_and(|(_, len)| *len == f.length),
-                path: there.map(|(p, _)| p),
+                sized: best.as_ref().is_some_and(|(l, _, _)| *l > Lies::Not),
+                other: best.as_ref().and_then(|(_, _, other)| other.cloned()),
+                path: best.map(|(_, p, _)| p),
             }
         })
         .collect()
@@ -116,7 +163,8 @@ fn spots_in(meta: &Metainfo, folder: &Path, marked: bool) -> Vec<Spot> {
 /// Where in `chosen` the files of `meta` are: in it, or in the torrent's own folder inside it;
 /// the one with more of them by size, then at all, the chosen one when even. A chosen file
 /// stands for its folder. Reads the disk.
-fn look(meta: &Metainfo, chosen: &Path, marked: bool) -> (PathBuf, Vec<Spot>) {
+fn look(candidate: &Candidate, chosen: &Path, marked: bool) -> (PathBuf, Vec<Spot>) {
+    let meta = &candidate.meta;
     let mut candidates = Vec::new();
     if chosen.is_file() {
         candidates.extend(chosen.parent().map(Path::to_owned));
@@ -124,11 +172,15 @@ fn look(meta: &Metainfo, chosen: &Path, marked: bool) -> (PathBuf, Vec<Spot>) {
         candidates.push(chosen.to_owned());
         if meta.multi_file && !meta.name.is_empty() {
             candidates.push(chosen.join(&meta.name));
+            let qb = &candidate.qb_root;
+            if *qb != meta.name && crate::preflight::validate_component(qb).is_ok() {
+                candidates.push(chosen.join(qb));
+            }
         }
     }
     let mut best: Option<(PathBuf, Vec<Spot>, (usize, usize))> = None;
     for folder in candidates {
-        let spots = spots_in(meta, &folder, marked);
+        let spots = spots_in(candidate, &folder, marked);
         let score = (
             spots.iter().filter(|s| s.sized).count(),
             spots.iter().filter(|s| s.path.is_some()).count(),
@@ -265,14 +317,9 @@ fn found_files(
 impl Engine {
     /// A first look at `folder` for the torrent before "Use existing folder…": which of its files
     /// are there by their path and size. Reads no file's content.
-    pub fn look_at_folder(
-        &self,
-        hash: &str,
-        folder: PathBuf,
-    ) -> impl Future<Output = anyhow::Result<FolderLook>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn look_at_folder(&self, hash: &str, folder: PathBuf) -> Answer<FolderLook> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.look_at_folder(&hash, folder).await })
+        self.run(|sh| async move { sh.look_at_folder(&hash, folder).await })
     }
 
     /// "Use existing folder…": the torrent goes on from `folder` (the folder of its files, or the
@@ -281,41 +328,33 @@ impl Engine {
     /// them; the list names the new folder only after that. All found: it goes on from there. A
     /// part found (downloads only): it stays paused until `download_rest`. Nothing found, or
     /// anything failing: refused, and it stays where it was.
-    pub fn use_folder(
-        &self,
-        hash: &str,
-        folder: PathBuf,
-    ) -> impl Future<Output = anyhow::Result<FoundFiles>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn use_folder(&self, hash: &str, folder: PathBuf) -> Answer<FoundFiles> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.use_folder(&hash, folder).await })
+        self.run(|sh| async move { sh.use_folder(&hash, folder).await })
     }
 
     /// "Download the rest here": a download that found only a part of its files in the folder it
     /// was pointed at downloads the rest there.
-    pub fn download_rest(
-        &self,
-        hash: &str,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn download_rest(&self, hash: &str) -> Answer<()> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.download_rest(&hash).await })
+        self.run(|sh| async move { sh.download_rest(&hash).await })
     }
+}
+
+/// The folder pointed at by hand, from its drive on.
+fn full_path(chosen: &Path) -> anyhow::Result<PathBuf> {
+    ensure!(!chosen.as_os_str().is_empty(), "Choose the folder that holds the files");
+    std::path::absolute(chosen)
+        .with_context(|| format!("{} is not a valid folder path", chosen.display()))
 }
 
 impl Shared {
     async fn look_at_folder(&self, hash: &str, chosen: PathBuf) -> anyhow::Result<FolderLook> {
-        ensure!(
-            !chosen.as_os_str().is_empty(),
-            "Choose the folder that holds the files"
-        );
-        let chosen = std::path::absolute(&chosen)
-            .with_context(|| format!("{} is not a valid folder path", chosen.display()))?;
+        let chosen = full_path(&chosen)?;
         let seed = self.seed(hash)?;
         let intake = seed.kind == Kind::Intake;
         tokio::task::spawn_blocking(move || {
-            let (_, meta) = candidate_meta(&seed)?;
-            let (folder, spots) = look(&meta, &chosen, intake);
+            let (folder, spots) = look(&candidate(&seed)?, &chosen, intake);
             Ok(folder_look(&folder, &spots, seed.only_files.as_deref()))
         })
         .await
@@ -345,6 +384,7 @@ impl Shared {
                 let saved = self.data_dir.join(folder).join(format!("{id:?}.bitv"));
                 // Of one whose files were not all checked (issue #32).
                 let part = std::fs::remove_file(saved.with_extension("part"));
+                let _ = std::fs::remove_file(saved.with_extension("border"));
                 match std::fs::remove_file(saved) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => part,
                     r => r,
@@ -369,12 +409,7 @@ impl Shared {
         hash: &str,
         chosen: PathBuf,
     ) -> anyhow::Result<FoundFiles> {
-        ensure!(
-            !chosen.as_os_str().is_empty(),
-            "Choose the folder that holds the files"
-        );
-        let chosen = std::path::absolute(&chosen)
-            .with_context(|| format!("{} is not a valid folder path", chosen.display()))?;
+        let chosen = full_path(&chosen)?;
         // What a move of single files left goes first, as before a move (`files.rs`).
         self.settle_leftover(hash, true).await?;
         let seed = self.seed(hash)?;
@@ -382,8 +417,23 @@ impl Shared {
         // Looking at the folder and opening its files may take a while: outside the lock.
         let s = seed.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            let (bytes, mut meta) = candidate_meta(&s)?;
-            let (folder, mut spots) = look(&meta, &chosen, intake);
+            let candidate = candidate(&s)?;
+            let (folder, mut spots) = look(&candidate, &chosen, intake);
+            let Candidate { bytes, mut meta, own, .. } = candidate;
+            // From here on each file has the name it was found by.
+            for spot in &mut spots {
+                if let Some(path) = spot.other.take()
+                    && let Some(file) = meta.files.iter_mut().find(|f| f.index == spot.index)
+                {
+                    file.path = path;
+                }
+            }
+            let renames: BTreeMap<usize, Vec<String>> = meta
+                .files
+                .iter()
+                .filter(|f| own[&f.index] != f.path)
+                .map(|f| (f.index, f.path.clone()))
+                .collect();
             let first = folder_look(&folder, &spots, s.only_files.as_deref());
             if intake {
                 ensure!(
@@ -403,19 +453,24 @@ impl Shared {
                 );
             }
             let kept = still_deleted(&s, &mut meta, &folder, &mut spots);
-            let by_index: HashMap<usize, PathBuf> = spots
+            let mut by_index: HashMap<usize, PathBuf> = spots
                 .iter()
                 .filter_map(|s| Some((s.index, s.path.clone()?)))
                 .collect();
+            // Files left out, their parts in a folder of their own (issue #55).
+            for (index, _) in parts::kept_apart(&s) {
+                by_index.extend(s.part_of(index).map(|(path, _)| (index, path)));
+            }
             let check = ReadOnlyCheck::new(bytes, NameRules::Utf8, |index, _| {
                 by_index.get(&index).cloned()
             })?
-            .kept(kept);
-            Ok::<_, anyhow::Error>((meta, folder, spots, check))
+            .kept(kept)
+            .kept(parts::kept_apart(&s));
+            Ok::<_, anyhow::Error>((meta, folder, spots, check, renames))
         })
         .await
         .map_err(|e| anyhow!("Internal error: {e}"))??;
-        let (meta, folder, spots, check) = prepared;
+        let (meta, folder, spots, check, renames) = prepared;
         let meta = Arc::new(meta);
         let job = Arc::new(Verifying {
             check,
@@ -431,8 +486,7 @@ impl Shared {
 
         // Out of its session; the folder is held for it while it is read.
         {
-            let _guard = self.op_lock.lock().await;
-            ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
+            let _guard = self.lock_open().await?;
             let now = self.seed(hash)?;
             ensure!(
                 now.folder == seed.folder
@@ -443,12 +497,16 @@ impl Shared {
             // Also while its files are checked in another folder already.
             self.ensure_not_moving(hash)?;
             self.ensure_drop_over(hash)?;
+            // The folder it has already, with other names than the list reads there: that is what
+            // it is pointed at (issue #43).
             ensure!(
-                path_key(&folder)? != path_key(&now.folder)?,
+                path_key(&folder)? != path_key(&now.folder)? || self.named_otherwise(hash, &meta),
                 "Its files are read from {} already. \"Check files\" checks them again",
                 folder.display()
             );
             self.check_place(&now, &folder, &meta)?;
+            self.end_file_check(hash, FilesCheckEnd::Interrupted).await;
+            self.file_checks.forget(hash);
             if let Some(session) = self.session(now.kind) {
                 self.collect(now.kind, &session);
                 if let Some(handle) = torrent_handle(Some(&session), hash) {
@@ -496,6 +554,7 @@ impl Shared {
                     checked: &checked,
                     spots: &spots,
                     infos,
+                    renames: &renames,
                 };
                 self.commit_folder(hash, &seed, &folder, &meta, &read).await
             }
@@ -513,7 +572,7 @@ impl Shared {
         {
             self.attach(session, &now, Vec::new(), false).await;
         }
-        if let Err(e) = self.finish_action(seed.kind, session.as_ref()).await {
+        if let Err(e) = self.finish_action(seed.kind).await {
             tracing::warn!("{e:#}");
         }
         tracing::info!(
@@ -578,17 +637,29 @@ impl Shared {
         });
         let meta = &Arc::new(named);
         let part = (!complete).then(|| found.clone());
+        // The folder it had, read by other names: it stays what it was to the download.
+        let moved = path_key(folder)? != path_key(&seed.folder)?;
+        let named_before = std::fs::read(&seed.torrent_file)
+            .ok()
+            .and_then(|bytes| Metainfo::parse_with(&bytes, seed.name_rules()).ok())
+            .is_some_and(|before| before.name == seed.name);
         let saved = self.edit_seed(hash, |s| {
-            s.folder = folder.to_owned();
-            s.root = Some(if meta.multi_file { Root::Found } else { Root::None });
+            if moved {
+                s.folder = folder.to_owned();
+                s.root = Some(if meta.multi_file { Root::Found } else { Root::None });
+            }
+            if named_before {
+                s.name.clone_from(&meta.name);
+            }
             s.names = crate::store::NAMES_NOW;
+            s.renames.clone_from(read.renames);
             s.split = None;
             s.deleted_files = meta.deleted.iter().map(|(i, d)| (*i, d.kept)).collect();
             s.suffixes_before.clone_from(&meta.endings.before);
             s.final_folder = None;
             s.move_due = false;
             s.done_due = false;
-            if intake {
+            if intake && moved {
                 s.folder_by_hand = true;
                 s.auto_tmm = false;
             }
@@ -640,10 +711,18 @@ impl Shared {
             self.check_soon(hash);
             self.attach(session, &saved, Vec::new(), false).await;
         }
-        if let Err(e) = self.finish_action(saved.kind, session.as_ref()).await {
+        if let Err(e) = self.finish_action(saved.kind).await {
             tracing::warn!("{e:#}");
         }
         Ok(found)
+    }
+
+    /// Whether the files of `meta` have other names than the list reads now.
+    fn named_otherwise(&self, hash: &str, meta: &Metainfo) -> bool {
+        self.metainfo(hash).is_ok_and(|now| {
+            let mut now = now.files.iter().map(|f| now.own_path(f));
+            !meta.files.iter().all(|f| now.next() == Some(meta.own_path(f)))
+        })
     }
 
     /// Stops the checks of folders pointed at by hand of these torrents (a pause asked for them):
@@ -654,6 +733,7 @@ impl Shared {
             if let Some(job) = verifying.get(hash) {
                 job.check.stop();
             }
+            self.file_checks.stop(hash);
         }
     }
 

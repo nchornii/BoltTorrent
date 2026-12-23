@@ -60,6 +60,10 @@ pub struct Request {
     /// How long an open BoltTorrent is left to close by itself before it is asked to (an update
     /// from the app; zero: it is asked at once).
     pub leave_wait: Duration,
+    /// Unpack the files while the open BoltTorrent still runs, and only then have it closed: an
+    /// update from the app. It is away for a second instead of three, and when there is no room
+    /// or the setup is damaged it need not close at all.
+    pub unpack_first: bool,
     /// How long to wait for another setup that is at work.
     pub turn_wait: Duration,
     /// Another folder for a first install.
@@ -80,6 +84,7 @@ impl Request {
             force_close: false,
             close_wait: CLOSE_WAIT,
             leave_wait: Duration::ZERO,
+            unpack_first: false,
             turn_wait: Duration::ZERO,
             dir: None,
             cancel: None,
@@ -253,16 +258,15 @@ pub fn make(
                 magnet: false,
             });
             let mut steps = Vec::new();
-            if installed.is_some() || !fresh {
+            let close = installed.is_some() || !fresh;
+            if close && !req.unpack_first {
                 steps.push(Step::CloseApp);
             }
-            steps.extend([
-                Step::CheckSpace,
-                Step::StageFiles,
-                Step::PlaceFiles,
-                Step::WriteRecord,
-                Step::StartMenu,
-            ]);
+            steps.extend([Step::CheckSpace, Step::StageFiles]);
+            if close && req.unpack_first {
+                steps.push(Step::CloseApp);
+            }
+            steps.extend([Step::PlaceFiles, Step::WriteRecord, Step::StartMenu]);
             if options.desktop_shortcut {
                 steps.push(Step::Desktop(true));
             } else if before.desktop_shortcut {

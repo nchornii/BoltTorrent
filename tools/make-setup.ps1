@@ -11,7 +11,8 @@
 # 2.1.0+<commit>[-dirty].
 # Never asks anything; a failure ends it with exit code 1.
 #
-# How it goes: bolttorrent-setup.exe is built like any program, then bolttorrent-pack appends the
+# How it goes: bolttorrent-setup.exe is built like any program, with a profile of its own (setup in Cargo.toml:
+# half the size it has with release), then bolttorrent-pack appends the
 # payload (zstd, a SHA-256 checksum in a footer) to a copy of it, so there is no build-order
 # cycle. The result is opened once with --verify (it reads only its own file).
 param(
@@ -49,17 +50,17 @@ try {
 
     if (-not $NoBuild) {
         # with BOLTTORRENT_RELEASE_DIR the app is built already: only the setup is left
-        $pkgs = @("-p", "bolttorrent-setup")
-        if (-not $env:BOLTTORRENT_RELEASE_DIR) { $pkgs += @("-p", "bolttorrent-desktop", "-p", "bolttorrent") }
+        $builds = @(, @("--profile", "setup", "-p", "bolttorrent-setup"))
+        if (-not $env:BOLTTORRENT_RELEASE_DIR) { $builds += , @("--release", "-p", "bolttorrent-desktop", "-p", "bolttorrent") }
         $locked = @(if ($env:GITHUB_ACTIONS) { "--locked" })   # @() around it: a lone string would be splatted by its letters
         Push-Location $root
         try {
-            Invoke-Step "cargo build --release $($pkgs -join ' ')" { cargo build --release @locked @pkgs }
+            foreach ($asked in $builds) { Invoke-Step "cargo build $($asked -join ' ')" { cargo build @locked @asked } }
         } finally { Pop-Location }
     }
 
-    $setup = Join-Path $built "bolttorrent-setup.exe"
-    $pack = Join-Path $built "bolttorrent-pack.exe"
+    $setup = Join-Path $env:CARGO_TARGET_DIR "setup\bolttorrent-setup.exe"
+    $pack = Join-Path $env:CARGO_TARGET_DIR "setup\bolttorrent-pack.exe"
     $files = @("bolttorrent.exe", "bolttorrent-classic.exe") | ForEach-Object { Join-Path $ReleaseDir $_ }
     foreach ($f in @($setup, $pack) + $files) { if (-not (Test-Path $f)) { throw "not built: $f" } }
     foreach ($d in $docs) {

@@ -5,11 +5,9 @@ use chrono::{Datelike as _, Timelike as _};
 
 use crate::{
     api::{ChartSpan, UploadDays},
-    format::{bytes, local},
-    i18n::{Lang, lang},
+    format::local,
+    i18n::{L, Lf},
 };
-
-use super::l2;
 
 /// The bars of the long charts: 28 quarters of a day, or 30 days.
 pub(super) fn long_bars(d: &UploadDays, span: ChartSpan) -> Vec<u64> {
@@ -45,46 +43,30 @@ pub(super) fn long_label(bar: u64, span: ChartSpan) -> String {
     format!("{wd} {:02}:00–{:02}:00", at.hour(), at.hour() + 6)
 }
 
-/// What the bars of a long chart come to, and where the most went. The days before the engine
+/// What the bars of a long chart come to (`total`, in words), and where the most went. The days before the engine
 /// counted them (or before the torrent was there) are not passed off as quiet.
 pub(super) fn long_caption(
     d: &UploadDays,
     span: ChartSpan,
     added: u64,
     now: u64,
-    total: u64,
+    total: &str,
     most: Option<String>,
 ) -> String {
     let secs = if span == ChartSpan::Week { 7 } else { 30 } * 86_400;
     let since = d.since_unix.unwrap_or(now).max(added);
     let whole = since + secs <= now + 86_400;
     let over = if whole {
-        match (lang(), span) {
-            (Lang::En, ChartSpan::Week) => "in the last week".to_owned(),
-            (Lang::En, _) => "in the last month".to_owned(),
-            (Lang::Ru, ChartSpan::Week) => "за неделю".to_owned(),
-            (Lang::Ru, _) => "за месяц".to_owned(),
+        match span {
+            ChartSpan::Week => L("in the last week", "за неделю").to_owned(),
+            _ => L("in the last month", "за месяц").to_owned(),
         }
     } else {
-        let date = local(since).date_naive();
-        let day = format!("{}\u{a0}{}", date.day(), crate::format::month_short(date));
-        l2(format!("since {day}"), format!("с\u{a0}{day}"))
+        let day = crate::format::day_month_whole(local(since).date_naive());
+        Lf!("since {day}", "с\u{a0}{day}")
     };
-    let most = most.filter(|_| total > 0).map(|at| match lang() {
-        Lang::En => format!(", most on {at}"),
-        Lang::Ru => format!(", больше всего — {at}"),
-    });
-    let said = if total == 0 {
-        match lang() {
-            Lang::En => format!("nothing went out {over}"),
-            Lang::Ru => format!("{over} ничего не ушло"),
-        }
-    } else {
-        match lang() {
-            Lang::En => format!("{} {over}", bytes(total)),
-            Lang::Ru => format!("{over} {}", bytes(total)),
-        }
-    };
+    let most = most.map(|at| Lf!(", most on {at}", ", больше всего — {at}"));
+    let said = Lf!("{total} {over}", "{over} {total}");
     let mut first = said.chars();
     let said = match first.next() {
         Some(c) => c.to_uppercase().chain(first).collect::<String>(),
@@ -96,7 +78,7 @@ pub(super) fn long_caption(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{TEST_LOCK, set_lang};
+    use crate::i18n::{Lang, TEST_LOCK, set_lang};
 
     /// 18 Dec 2026 is day 20805 since 1970, a Friday.
     const FRIDAY: u64 = 20_805;
@@ -132,11 +114,11 @@ mod tests {
         let now = FRIDAY * 86_400;
         let said = |since, added, total, span| {
             let d = UploadDays { quarters: vec![], end: 0, since_unix: Some(since) };
-            long_caption(&d, span, added, now, total, Some("пт".into()))
+            long_caption(&d, span, added, now, &crate::format::bytes(total), Some("пт".into()))
         };
         let week = ChartSpan::Week;
         assert_eq!(said(0, 0, 1 << 30, week), "За неделю 1,0\u{a0}ГБ, больше всего — пт");
-        assert_eq!(said(0, 0, 0, ChartSpan::Month), "За месяц ничего не ушло");
+        assert!(said(0, 0, 1 << 30, ChartSpan::Month).starts_with("За месяц 1,0"));
         // Counted for three days, or added three days ago.
         for (since, added) in [(now - 3 * 86_400, 0), (0, now - 3 * 86_400)] {
             let text = said(since, added, 1 << 30, week);

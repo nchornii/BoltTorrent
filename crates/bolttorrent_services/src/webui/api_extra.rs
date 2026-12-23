@@ -639,7 +639,7 @@ async fn search(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
                         return;
                     }
                 };
-                let s = st.engine.snapshot().settings.clone();
+                let s = st.engine.torrents_snapshot().settings.clone();
                 let r = st
                     .engine
                     .add_request(AddRequest {

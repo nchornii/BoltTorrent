@@ -225,6 +225,7 @@ pub fn list_adapters() -> crate::Result<Vec<AdapterSummary>> {
         out.push(AdapterSummary {
             name,
             description: system_name.clone(),
+            internal: false,
             guid: system_name,
             ipv4_metric: 0,
             dns_servers: service.dns,

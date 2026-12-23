@@ -7,12 +7,10 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FOLDER_SEP, Feed, Matcher, NO_FEEDS, RssOptions, Rule, clean_folder, feed_address,
+    FOLDER_SEP, Feed, Matcher, NO_FEEDS, Rss, RssOptions, Rule, clean_folder, feed_address,
     trim_memory,
 };
-#[cfg(not(target_family = "wasm"))]
-use super::Rss;
-use crate::{files, rss_match};
+use crate::{files, rss_match, search::without_key};
 
 /// A feed as a copy keeps it: what the user chose, not what was read from it.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -37,7 +35,7 @@ pub struct RssCarry {
 }
 
 /// What bringing a copy's RSS in does or did.
-#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RssCarried {
     pub feeds_new: usize,
     /// Feeds whose address is not an http(s) one: left out.
@@ -91,7 +89,6 @@ fn as_here(
     (r, at, off)
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Rss {
     pub fn carry_out(&self) -> RssCarry {
         let d = self.data.lock();
@@ -118,13 +115,13 @@ impl Rss {
     pub fn carry_look(&self, c: &RssCarry) -> RssCarried {
         let d = self.data.lock();
         let mut out = RssCarried::default();
-        let mut urls: HashSet<&str> = d.feeds.iter().map(|f| f.url.as_str()).collect();
+        let mut urls: HashSet<String> = d.feeds.iter().map(|f| without_key(&f.url)).collect();
         let mut ids: HashMap<String, String> = HashMap::new();
         for f in &c.feeds {
             match feed_address(&f.url) {
-                Ok(url) if urls.insert(url) => out.feeds_new += 1,
+                Ok(url) if urls.insert(without_key(url)) => out.feeds_new += 1,
                 Ok(url) => {
-                    let here = d.feeds.iter().find(|x| x.url == url);
+                    let here = d.feeds.iter().find(|x| without_key(&x.url) == without_key(url));
                     ids.extend(here.map(|x| (f.id.clone(), x.id.clone())));
                 }
                 Err(_) => out.feeds_bad += 1,
@@ -176,7 +173,7 @@ impl Rss {
                     out.feeds_bad += 1;
                     continue;
                 };
-                if let Some(here) = d.feeds.iter().find(|x| x.url == url) {
+                if let Some(here) = d.feeds.iter().find(|x| without_key(&x.url) == without_key(url)) {
                     ids.insert(f.id.clone(), here.id.clone());
                     continue;
                 }

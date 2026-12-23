@@ -33,7 +33,7 @@ use tracing::{Instrument, debug, trace, trace_span};
 
 use crate::{
     read_buf::ReadBuf,
-    spawn_utils::BlockingSpawner,
+    spawn_utils::{BlockingSpawner, DiskJob},
     stream_connect::StreamConnector,
     type_aliases::{BoxAsyncReadVectored, BoxAsyncWrite},
 };
@@ -66,6 +66,17 @@ pub trait PeerConnectionHandler {
     /// disk thread, if the read cache holds it. False: [`Self::read_chunk`] reads it.
     fn read_chunk_cached(&self, _chunk: &ChunkInfo, _buf: &mut [u8]) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// BoltTorrent (issue #66): when the piece has to be read whole and hashed before anything of it
+    /// goes out, does that and fills `buf`. The connection goes on receiving meanwhile. The job
+    /// comes back when the block is still to be read ([`Self::read_chunk`]).
+    async fn read_chunk_hashed(
+        &self,
+        _chunk: &ChunkInfo,
+        _buf: &mut [u8],
+        job: DiskJob,
+    ) -> anyhow::Result<Option<DiskJob>> {
+        Ok(Some(job))
     }
     fn update_my_extended_handshake(
         &self,
@@ -670,19 +681,24 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         // this whole section is an optimization
                         let preamble_len = serialize_piece_preamble(&chunk, &mut *write_buf);
                         let full_len = preamble_len + chunk.size as usize;
+                        let block = &mut write_buf[preamble_len..full_len];
                         if !skip_reading_for_e2e_tests
                             && !self
                                 .handler
-                                .read_chunk_cached(&chunk, &mut write_buf[preamble_len..full_len])
+                                .read_chunk_cached(&chunk, block)
                                 .map_err(Error::ReadChunk)?
                         {
-                            self.spawner
-                                .block_in_place_with_semaphore_sized(u64::from(chunk.size), || {
-                                    self.handler
-                                        .read_chunk(&chunk, &mut write_buf[preamble_len..full_len])
-                                })
+                            let job = self.spawner.job(u64::from(chunk.size));
+                            let to_read = self
+                                .handler
+                                .read_chunk_hashed(&chunk, block, job)
                                 .await
                                 .map_err(Error::ReadChunk)?;
+                            if let Some(job) = to_read {
+                                job.read(|| self.handler.read_chunk(&chunk, block))
+                                    .await
+                                    .map_err(Error::ReadChunk)?;
+                            }
                         }
 
                         uploaded_add = Some(chunk.size);

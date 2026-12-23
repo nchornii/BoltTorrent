@@ -10,24 +10,23 @@ pub mod art;
 pub mod copy;
 mod lottie;
 
-use crate::theme::KeyStop as _;
+use crate::views::after::After as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::{
     collections::HashMap,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, AsyncApp, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     api::{Award, AwardGroup, AwardState, Tier},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, Toast, ToastAction, ToastTone},
     motion,
     prefs::Look,
@@ -38,7 +37,7 @@ use crate::{
     },
 };
 
-use art::{Place, Shown, badge, playing};
+use art::{Place, Play, Shown, badge, playing};
 
 // ---- the model's part -------------------------------------------------------------------------
 
@@ -91,12 +90,7 @@ impl AppModel {
     /// Asks the engine for the list once (at start); later lists come as events.
     pub fn load_achievements(&mut self, cx: &mut Context<Self>) {
         let call = self.backend().achievements();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if let Ok(list) = call.await {
-                let _ = this.update(cx, |m, cx| m.set_achievements(list, cx));
-            }
-        })
-        .detach();
+        cx.after_ok(call, move |m, list, cx| m.set_achievements(list, cx));
     }
 
     /// Opens or closes the gallery, at `focus` or where it chooses.
@@ -147,24 +141,18 @@ impl AppModel {
         match g {
             Greeting::Each(awards) => {
                 for a in awards {
-                    let open = ToastAction {
-                        label: L("Open", "Открыть").to_owned(),
-                        run: Rc::new(move |m: &mut AppModel, cx: &mut Context<AppModel>| {
-                            m.open_achievements(true, Some(a), cx)
-                        }),
-                    };
+                    let open = ToastAction::new(L("Open", "Открыть"), move |m, cx| {
+                        m.open_achievements(true, Some(a), cx)
+                    });
                     let text = L("New award", "Новая награда");
                     let id = self.toast(text, ToastTone::Ok, Some(9), Some(open), cx);
                     self.badge_toast(id, vec![a]);
                 }
             }
             Greeting::Summary { awards, past } => {
-                let all = ToastAction {
-                    label: L("See all", "Смотреть все").to_owned(),
-                    run: Rc::new(|m: &mut AppModel, cx: &mut Context<AppModel>| {
-                        m.open_achievements(true, None, cx)
-                    }),
-                };
+                let all = ToastAction::new(L("See all", "Смотреть все"), |m, cx| {
+                    m.open_achievements(true, None, cx)
+                });
                 let text = copy::summary(awards.len(), past);
                 let id = self.toast(text, ToastTone::Ok, Some(12), Some(all), cx);
                 self.badge_toast(id, awards);
@@ -182,12 +170,7 @@ impl AppModel {
     /// list is asked for first: at start it may not be here yet.
     pub fn demo_achievement_toasts(&mut self, cx: &mut Context<Self>) {
         let call = self.backend().achievements();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if let Ok(list) = call.await {
-                let _ = this.update(cx, |m, cx| m.demo_greet(&list, cx));
-            }
-        })
-        .detach();
+        cx.after_ok(call, move |m, list, cx| m.demo_greet(&list, cx));
     }
 
     fn demo_greet(&mut self, list: &[AwardState], cx: &mut Context<Self>) {
@@ -244,12 +227,11 @@ pub fn tier_color(t: Tier, p: &Palette) -> Hsla {
 
 /// What a badge says under its name: the date, or a bar and the numbers.
 pub fn status_line(s: &AwardState, w: f32, p: &Palette) -> Div {
-    let mut d = div().flex().flex_col().items_center().gap(px(4.)).w_full();
+    let mut d = div().col().items_center().gap(px(4.)).w_full();
     if let Some(at) = s.earned_unix {
         d = d.child(
             div()
-                .text_size(theme::fs(11.))
-                .line_height(theme::fs(14.))
+                .text(11., 14.)
                 .text_color(p.text_2)
                 .whitespace_nowrap()
                 .child(copy::earned_on(at)),
@@ -260,12 +242,9 @@ pub fn status_line(s: &AwardState, w: f32, p: &Palette) -> Div {
             .child(
                 div()
                     .max_w_full()
-                    .text_size(theme::fs(11.))
-                    .line_height(theme::fs(14.))
+                    .text(11., 14.)
                     .text_color(p.text_2)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
+                    .truncate()
                     .child(text),
             );
     } else {
@@ -274,8 +253,7 @@ pub fn status_line(s: &AwardState, w: f32, p: &Palette) -> Div {
         d = d.child(
             div()
                 .max_w_full()
-                .text_size(theme::fs(11.))
-                .line_height(theme::fs(14.))
+                .text(11., 14.)
                 .text_color(if hint.is_some() { p.text_2 } else { p.text_3 })
                 .line_clamp(2)
                 .text_ellipsis()
@@ -289,12 +267,13 @@ pub fn status_line(s: &AwardState, w: f32, p: &Palette) -> Div {
 
 /// The inside of an achievement toast: its trophies, what happened and what it was, and the
 /// toast's button under the words. In a narrow toast the trophies stand over the words. The
-/// trophy of a single unlock plays once as the toast comes.
+/// trophy of a single unlock comes as the toast does, lives for a loop and rests.
 pub fn toast_line(t: &Toast, narrow: bool, p: &Palette, action: Option<AnyElement>) -> Div {
     let single = t.awards.len() == 1;
     let mut stack = div().relative().flex_shrink_0();
     if single {
-        let tick = art::tick(t.born + motion::d(motion::TOAST_IN), Instant::now());
+        let play = Play::enter(t.born + motion::d(motion::TOAST_IN)).loops(1);
+        let tick = play.tick(Instant::now());
         let (a, place) = (t.awards[0], Place::Toast(t.id));
         stack = stack
             .my(px(-2.))
@@ -326,10 +305,8 @@ pub fn toast_line(t: &Toast, narrow: bool, p: &Palette, action: Option<AnyElemen
     let text = if single {
         let (name, rule) = copy::text(t.awards[0]);
         div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
+            .rest()
+            .col()
             .gap(px(1.))
             .child(
                 div()
@@ -347,8 +324,7 @@ pub fn toast_line(t: &Toast, narrow: bool, p: &Palette, action: Option<AnyElemen
             )
             .child(
                 div()
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(16.))
+                    .text(12., 16.)
                     .text_color(p.text_2)
                     .child(rule),
             )
@@ -356,18 +332,13 @@ pub fn toast_line(t: &Toast, narrow: bool, p: &Palette, action: Option<AnyElemen
     } else {
         let names: Vec<&str> = t.awards.iter().take(3).map(|a| copy::text(*a).0).collect();
         let more = t.awards.len().saturating_sub(3);
-        let mut list = names.join(", ");
+        let mut list = names.join(crate::i18n::comma());
         if more > 0 {
-            list = match lang() {
-                Lang::En => format!("{list} and {more} more"),
-                Lang::Ru => format!("{list} и ещё {more}"),
-            };
+            list = Lf!("{list} and {more} more", "{list} и ещё {more}");
         }
         div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
+            .rest()
+            .col()
             .gap(px(2.))
             .child(
                 div()
@@ -378,14 +349,13 @@ pub fn toast_line(t: &Toast, narrow: bool, p: &Palette, action: Option<AnyElemen
             )
             .child(
                 div()
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(16.))
+                    .text(12., 16.)
                     .text_color(p.text_2)
                     .child(list),
             )
             .children(action.map(|a| div().mt(px(6.)).flex().child(a)))
     };
-    let line = div().flex_1().min_w_0().flex();
+    let line = div().rest().flex();
     if narrow {
         let text = text.flex_none().w_full();
         line.flex_col().gap(px(6.)).child(stack).child(text)
@@ -466,10 +436,12 @@ pub struct AchievementsView {
     picked: Option<Award>,
     /// When the reader last picked another award: its words fade in from then.
     picked_at: Option<Instant>,
-    /// The trophies that play and since when; each comes to rest after one loop.
-    plays: HashMap<Place, Instant>,
-    /// The one under the pointer: it goes on playing.
+    /// The trophies that play. The big one lives for as long as the reader has the window before
+    /// them, one on a card while the pointer rests on it; then they finish their loop.
+    plays: HashMap<Place, Play>,
     hovered: Option<Place>,
+    /// The window in front or not: seen from here while the gallery is open.
+    _front: Option<Subscription>,
     filter: Filter,
     scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
@@ -488,6 +460,7 @@ impl AchievementsView {
             picked_at: None,
             plays: HashMap::new(),
             hovered: None,
+            _front: None,
             filter: Filter::All,
             scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -500,15 +473,11 @@ impl AchievementsView {
         if !std::mem::take(&mut self.drawn) {
             return;
         }
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor().timer(KEEP).await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.drawn {
-                    art::put_away(cx);
-                }
-            });
-        })
-        .detach();
+        cx.after_time(KEEP, move |this, cx| {
+            if !this.drawn {
+                art::put_away(art::Room::Gallery, cx);
+            }
+        }).detach();
     }
 
     fn close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -521,14 +490,14 @@ impl AchievementsView {
         if self.picked != Some(a) {
             self.picked = Some(a);
             self.picked_at = Some(Instant::now());
-            self.plays.insert(Place::Panel, Instant::now());
+            self.plays.insert(Place::Panel, Play::enter(Instant::now()));
             self.detail_scroll
                 .set_offset(gpui_kit::point(px(0.), px(0.)));
             cx.notify();
         }
     }
 
-    /// The pointer came over a trophy or left it. Left, it plays its loop to the end.
+    /// The pointer came over a trophy or left it.
     fn hover(&mut self, place: Place, over: bool, cx: &mut Context<Self>) {
         if !over {
             if self.hovered == Some(place) {
@@ -537,30 +506,25 @@ impl AchievementsView {
             return;
         }
         self.hovered = Some(place);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor().timer(REST).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.hovered == Some(place) {
-                    this.plays.entry(place).or_insert_with(Instant::now);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        cx.after_time(REST, move |this, cx| {
+            if this.hovered == Some(place) {
+                this.plays
+                    .entry(place)
+                    .or_insert_with(|| Play::calm(Instant::now()));
+                cx.notify();
+            }
+        }).detach();
     }
 
-    /// Takes the finished loops away; the one under the pointer starts again.
-    fn tick_plays(&mut self, now: Instant) {
-        let (length, hovered) = (art::length(), self.hovered);
-        self.plays.retain(|place, since| {
-            let played = now.saturating_duration_since(*since);
-            if played < length {
-                return true;
-            }
-            // In step with the loop before it, unless nothing was drawn for long.
-            *since = if played < length * 2 { *since + length } else { now };
-            hovered == Some(*place)
+    /// Takes the ones that came to rest away. `front`: the window is the one the reader is in.
+    fn tick_plays(&mut self, front: bool, now: Instant) {
+        let hovered = self.hovered;
+        self.plays.retain(|place, play| {
+            play.go_on(hovered == Some(*place) || (front && *place == Place::Panel), now)
         });
+        if front {
+            self.plays.entry(Place::Panel).or_insert_with(|| Play::calm(now));
+        }
     }
 
     /// How far the panel of the picked award has faded in: a short fade after a pick, none
@@ -602,8 +566,7 @@ fn seg(id: &'static str, label: String, on: bool, p: &Palette) -> gpui_kit::Stat
         .px(px(10.))
         .py(px(3.))
         .rounded(theme::r(if p.look == Look::Classic { 4. } else { 6. }))
-        .text_size(theme::fs(12.))
-        .line_height(theme::fs(18.))
+        .text(12., 18.)
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
@@ -643,10 +606,11 @@ impl Render for AchievementsView {
             self.picked = asked;
             self.picked_at = None;
             self.hovered = None;
-            // The trophy it opens at plays once, when the dialog has come in.
+            // The trophy it opens at comes when the dialog has.
             self.plays.clear();
-            self.plays
-                .insert(Place::Panel, Instant::now() + motion::d(motion::DIALOG_IN));
+            let comes = Instant::now() + motion::d(motion::DIALOG_IN);
+            self.plays.insert(Place::Panel, Play::enter(comes));
+            self._front = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
             self.filter = Filter::All;
             self.detail_scroll
                 .set_offset(gpui_kit::point(px(0.), px(0.)));
@@ -667,7 +631,7 @@ impl Render for AchievementsView {
         }
         // One moment for the whole frame: no loop ends between here and the painting.
         let now = Instant::now();
-        self.tick_plays(now);
+        self.tick_plays(window.is_window_active(), now);
         let classic = p.look == Look::Classic;
         let radius = if classic { 6. } else { 12. };
         let card_bg = flat(p.raise, p.surface);
@@ -737,9 +701,7 @@ impl Render for AchievementsView {
             };
             medals = medals.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .row(6.)
                     .whitespace_nowrap()
                     .text_size(theme::fs(12.))
                     .text_color(p.text_2)
@@ -748,9 +710,7 @@ impl Render for AchievementsView {
             );
         }
         let bar = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
+            .row(12.)
             .pb(px(10.))
             .font_features(theme::tnum())
             .child(segs)
@@ -758,8 +718,8 @@ impl Render for AchievementsView {
             .child(medals);
 
         // The sections and their cards; the cards share the width of the grid evenly.
-        let vh = f32::from(window.viewport_size().height);
-        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(crate::chrome::room(window).height);
+        let vw = f32::from(crate::chrome::room(window).width);
         let room = Room::of(vw, vh);
         let card_w = room.card;
         let mut grid = div()
@@ -770,8 +730,7 @@ impl Render for AchievementsView {
             .overflow_y_scroll()
             .pr(px(10.))
             .font_features(theme::tnum())
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(22.));
         // Picked: a filled ground, a step brighter than under the pointer.
         let on = flat(p.raise_3, p.surface);
@@ -798,14 +757,13 @@ impl Render for AchievementsView {
                 let picked = self.picked == Some(a);
                 let dim = !s.earned();
                 let place = Place::Card(a);
-                let tick = self.plays.get(&place).and_then(|since| art::tick(*since, now));
+                let tick = self.plays.get(&place).and_then(|play| play.tick(now));
                 cards = cards.child(
                     div()
                         .id(SharedString::from(format!("ach-{}", a.rule().key)))
                         .debug_selector(|| format!("ach-{}", a.rule().key))
                         .w(px(card_w))
-                        .flex()
-                        .flex_col()
+                        .col()
                         .items_center()
                         .px(px(10.))
                         .pt(px(12.))
@@ -831,12 +789,9 @@ impl Render for AchievementsView {
                                 .mb(px(4.))
                                 .h(theme::fs(34.))
                                 .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                                .middle()
                                 .text_center()
-                                .text_size(theme::fs(13.))
-                                .line_height(theme::fs(17.))
+                                .text(13., 17.)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if dim { p.text_2 } else { p.text })
                                 .child(div().w_full().child(copy::name(s))),
@@ -857,8 +812,7 @@ impl Render for AchievementsView {
             }
             grid = grid.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .gap(px(8.))
                     .child(
                         div()
@@ -873,10 +827,7 @@ impl Render for AchievementsView {
                                     .child(copy::group_name(g)),
                             )
                             .child(div().text_size(theme::fs(12.)).text_color(p.text_3).child(
-                                match lang() {
-                                    Lang::En => format!("{got} of {}", in_group.len()),
-                                    Lang::Ru => format!("{got} из {}", in_group.len()),
-                                },
+                                Lf!("{got} of {in_group}", "{got} из {in_group}", in_group = in_group.len()),
                             )),
                     )
                     .child(cards),
@@ -884,7 +835,7 @@ impl Render for AchievementsView {
         }
 
         let fade = self.detail_fade(window, cx);
-        let tick = self.plays.get(&Place::Panel).and_then(|since| art::tick(*since, now));
+        let tick = self.plays.get(&Place::Panel).and_then(|play| play.tick(now));
         let detail = self
             .picked
             .and_then(|a| list.iter().find(|s| s.award == a))
@@ -901,8 +852,7 @@ impl Render for AchievementsView {
             .px(px(24.))
             .pt(px(8.))
             .pb(px(8.))
-            .flex()
-            .flex_col()
+            .col()
             .child(bar)
             .child(
                 div()
@@ -914,11 +864,9 @@ impl Render for AchievementsView {
                     .child(
                         div()
                             .relative()
-                            .flex_1()
-                            .min_w_0()
+                            .rest()
                             .min_h_0()
-                            .flex()
-                            .flex_col()
+                            .col()
                             .child(grid)
                             .children(dialogs::scroll_thumb(&self.scroll, p.line_2)),
                     )
@@ -969,21 +917,13 @@ fn detail(
     let state_line = if let Some(at) = s.earned_unix {
         let when = copy::earned_on(at);
         let text = if s.past {
-            match lang() {
-                Lang::En => format!("Earned from history, {when}"),
-                Lang::Ru => format!("Получено по истории, {when}"),
-            }
+            Lf!("Earned from history, {when}", "Получено по истории, {when}")
         } else {
-            match lang() {
-                Lang::En => format!("Earned {when}"),
-                Lang::Ru => format!("Получено {when}"),
-            }
+            Lf!("Earned {when}", "Получено {when}")
         };
         // The words wrap under a bigger text instead of running out of the panel.
         div()
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .gap(px(8.))
             .text_size(theme::fs(12.5))
             .text_color(p.text)
@@ -991,8 +931,7 @@ fn detail(
             .child(div().min_w_0().child(text))
     } else if let Some(progress) = copy::progress(s) {
         div()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(6.))
             .w_full()
             .child(meters::meter(s.fraction(), 6., accent(p), p.piece_miss).w_full())
@@ -1036,8 +975,7 @@ fn detail(
                 div()
                     .id(SharedString::from(format!("ach-step-{}", a.rule().key)))
                     .debug_selector(|| format!("ach-step-{}", a.rule().key))
-                    .flex()
-                    .flex_col()
+                    .col()
                     .items_center()
                     .gap(px(2.))
                     .p(px(STEP_PAD))
@@ -1057,18 +995,14 @@ fn detail(
             );
         }
         div()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(8.))
             .child(
                 div()
                     .text_center()
                     .text_size(theme::fs(12.))
                     .text_color(p.text_3)
-                    .child(match lang() {
-                        Lang::En => format!("Step {got} of {}", family.len()),
-                        Lang::Ru => format!("Ступень {got} из {}", family.len()),
-                    }),
+                    .child(Lf!("Step {got} of {family}", "Ступень {got} из {family}", family = family.len())),
             )
             .child(row)
     });
@@ -1078,8 +1012,7 @@ fn detail(
         .w(px(room.panel))
         .flex_shrink_0()
         .min_h_0()
-        .flex()
-        .flex_col()
+        .col()
         .rounded(theme::r(if classic { 6. } else { 14. }))
         .bg(panel)
         .border_1()
@@ -1093,8 +1026,7 @@ fn detail(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
+                .col()
                 .items_center()
                 .gap(px(14.))
                 .p(px(PANEL_PAD))
@@ -1119,8 +1051,7 @@ fn detail(
                 .child(
                     div()
                         .opacity(fade)
-                        .flex()
-                        .flex_col()
+                        .col()
                         .items_center()
                         .gap(px(4.))
                         .text_center()
@@ -1137,16 +1068,14 @@ fn detail(
                         .child(
                             div()
                                 .font_family(theme::font_display())
-                                .text_size(theme::fs(22.))
-                                .line_height(theme::fs(28.))
+                                .text(22., 28.)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
                                 .child(copy::name(s)),
                         )
                         .child(
                             div()
-                                .text_size(theme::fs(13.5))
-                                .line_height(theme::fs(19.))
+                                .text(13.5, 19.)
                                 .text_color(p.text_2)
                                 .child(copy::rule_text(s)),
                         ),

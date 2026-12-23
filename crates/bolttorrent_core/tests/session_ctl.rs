@@ -1,8 +1,9 @@
 //! The pause of the whole session (qBittorrent 5.3) and "start paused", end to end on
 //! loopback: resuming starts exactly the torrents the pause stopped.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
+
+use std::time::Duration;
 
 use common::*;
 use bolttorrent_core::{
@@ -163,5 +164,33 @@ async fn a_paused_session_holds_torrents_added_while_paused() {
         row(&engine, &hash).state == SeedState::Downloading
     })
     .await;
+    engine.shutdown().await;
+}
+
+/// With the window in the tray nobody needs two snapshots a second: there is one, and the first for
+/// somebody who looks again comes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_a_second_while_nobody_looks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = start(&test_config(tmp.path())).await;
+    engine.set_watched(false);
+    let mut snapshots = engine.subscribe();
+    // The one that may be under way.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    snapshots.borrow_and_update();
+    let (mut n, end) = (0, tokio::time::sleep(Duration::from_secs(5)));
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            () = &mut end => break,
+            told = snapshots.changed() => {
+                told.unwrap();
+                n += 1;
+            }
+        }
+    }
+    assert!((1..=6).contains(&n), "{n} snapshots in five seconds");
+    engine.set_watched(true);
+    tokio::time::timeout(Duration::from_secs(5), snapshots.changed()).await.unwrap().unwrap();
     engine.shutdown().await;
 }

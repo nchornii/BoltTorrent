@@ -1,0 +1,78 @@
+/* Search and RSS feeds (views/search/, rss/) */
+.rf .dh { padding-bottom: 4px; }
+.rf.rf-find .db { height: 600px; }
+.rf.rf-news .db { height: 658px; padding-bottom: 0; }
+.rf.rf-one .db { height: 597px; }
+.rf-only { flex: none; display: grid; place-items: center; color: var(--text-2); }
+.rf .a-dbtn.tall { height: 36px; width: 147px; justify-content: center; font-size: 15.5px; }
+.rf .df { height: 62.4px; padding-block: 0; }
+.rf-find .df .a-dbtn { font-size: 15.5px; }
+.rf-ask { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.rf-ask .a-pick { font-size: 15.5px; }
+.rf-box { flex: 1; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px 0 10px; border: 1px solid var(--text-3); border-radius: 8px; background: var(--bg); }
+.rf-box > span { flex: 1; }
+.rf-box .i { color: var(--text-2); }
+.rf-tabs { display: flex; align-items: center; gap: 0; border-bottom: 1px solid var(--line); }
+.rf-tab { display: flex; align-items: center; gap: 8px; margin-bottom: -.8px; padding: 5.6px 4px 9px 9.6px; font-size: 14.5px; line-height: 19.2px; font-weight: 600; color: var(--text-3); white-space: nowrap; }
+.rf-tab.on { box-shadow: inset 0 -1.6px var(--k); color: var(--text); }
+.rf-tab small { font-size: 13px; font-weight: 500; color: var(--text-3); }
+.rf-tab .rf-only { margin-left: -1px; }
+.rf-sift { display: flex; align-items: center; gap: 8px; margin: 8px 0 6px; }
+.rf-sift .a-field { flex: none; }
+.rf-table > div, .rf-roll > div { display: grid; grid-template-columns: 378.4px 92px 79.2px 161.6px 1fr 44px; align-items: center; min-height: 34.4px; border-bottom: 1px solid var(--line); font-size: 14.5px; line-height: 19.2px; font-feature-settings: "tnum"; }
+.rf-table > div:not(.rf-roll) > *, .rf-roll > div > * { min-width: 0; padding: 7px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf-table > div:not(.rf-roll) > :first-child { padding-left: 12px; font-feature-settings: normal; }
+.rf-table > .hd { min-height: 31.2px; font-size: 13px; line-height: 17.6px; font-weight: 600; color: var(--text-3); }
+.rf-table > .hd .by { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--text); }
+.rf.rf-find .rf-table > div > :is(:nth-child(2), :nth-child(3)) { text-align: right; }
+.rf-table .dim { color: var(--text-2); }
+.rf-table .acts { display: flex; align-items: center; justify-content: flex-end; }
+.rf-table .acts .rf-only { margin-block: -4.4px; }
+.rf-news .rf-tabs { gap: 4px; }
+.rf-news .rf-tab { padding: 9.6px; }
+.rf-two { position: relative; display: flex; height: calc(100% - 39px); }
+.rf-side { flex: none; width: 245px; display: flex; flex-direction: column; padding: 8px 12.6px 0 0; border-right: 1px solid var(--line); }
+.rf-feed { flex: none; display: flex; align-items: center; gap: 8px; height: 32.8px; margin-bottom: .8px; padding-right: 10px; border-radius: 4px; font-size: 14.5px; white-space: nowrap; }
+.rf-feed b { flex: 1; }
+.rf-feed .i { width: 16px; color: var(--text-2); }
+.rf-feed small { font-size: 13.5px; font-weight: 500; color: var(--text-3); }
+.rf-feed.all { box-shadow: inset 1.6px 0 var(--k); background: var(--raise-3); }
+.rf-feed.bad b, .rf-feed.plus b { font-weight: 400; } .rf-feed.bad .i { color: var(--amber); } .rf-feed.plus { color: var(--text-2); }
+.rf-every { display: flex; align-items: center; gap: 8px; height: 45.6px; margin-top: auto; border-top: 1px solid var(--line); font-size: 13px; color: var(--text-3); }
+.rf-every .a-pick + .rf-only { margin-left: -6px; }
+.rf-main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding-left: 20px; }
+.rf-of { flex: none; display: flex; align-items: center; gap: 9.6px; height: 30px; margin-top: 10px; font-size: 13.5px; color: var(--text-3); white-space: nowrap; }
+.rf-of b { margin-left: 13.6px; font-size: 15px; color: var(--text); }
+.rf-of .a-dbtn { margin-right: 0; }
+.rf-table.items { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: 7px; }
+.rf-table.items > .hd, .rf-roll > div { flex: none; grid-template-columns: 300px 84.8px 1fr 122px; }
+.rf-roll > div { min-height: 52.8px; }
+.rf-table.items > .rf-roll { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: stretch; padding: 0; border: 0; overflow: hidden; }
+.rf-table.items > .hd > :nth-child(2), .rf-roll > div > :nth-child(2) { text-align: right; }
+.rf-roll > div > :nth-child(-n+3) { color: var(--text-2); }
+.rf-roll > div > .rf-title, .rf-table.items > .hd > :first-child { padding-left: 13.6px; }
+.rf-title b { display: block; overflow: hidden; text-overflow: ellipsis; }
+.rf-title:not(.new) b { font-weight: 400; color: var(--text-2); }
+.rf-title.new b { position: relative; margin-left: -13.6px; padding-left: 13.6px; color: var(--text); }
+.rf-title.new b::before { content: ""; position: absolute; left: 1.6px; top: 6px; width: 5.6px; height: 5.6px; border-radius: 50%; background: var(--k); }
+.rf-title small { display: block; margin-top: .8px; font-size: 13px; line-height: 17.6px; color: var(--text-3); }
+.rf-table .acts .got { display: flex; align-items: center; gap: 9px; margin-right: 8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+
+/* One rule: its words on the left, what fits it now on the right */
+.rf-back { display: flex; align-items: center; height: 40.8px; font-size: 15.5px; }
+.rf-back span { display: flex; align-items: center; gap: 8px; height: 16px; padding: 0 20px 0 1px; border-right: 1px solid var(--line-2); font-size: 13.5px; font-weight: 600; color: var(--text-2); }
+.rf-back b { margin-left: 9.6px; }
+.rf-one .rf-two { height: 541px; overflow: hidden; }
+.rf-one .rf-two > .a-thumb { left: 562px; right: auto; margin-top: -36px; }
+.rf-edit { flex: none; width: 588px; padding-right: 28px; border-right: 1px solid var(--line); }
+.rf-f { display: flex; flex-direction: column; align-items: flex-start; gap: 5.6px; margin-bottom: 9.8px; font-size: 13px; line-height: 19.2px; color: var(--text-2); }
+.rf-f .a-field { width: 100%; }
+.rf-f .a-pick { font-size: 14.5px; }
+.rf-f small { margin-top: -1.6px; font-size: 13px; line-height: 18.4px; color: var(--text-3); }
+.rf-f .a-seg > * { height: 25.6px; padding: 0 9.6px; font-size: 13px; }
+.rf-on { margin: 0 0 11.2px; font-size: 14.5px; }
+.rf-boxes { display: flex; flex-wrap: wrap; gap: 8px 17.6px; margin: 0 0 11.2px; padding-left: 1.6px; font-size: 14.5px; line-height: 19.2px; }
+.rf-fits { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 4px 0 1px 20.6px; font-size: 14px; }
+.rf-fits > div { display: flex; justify-content: space-between; margin-top: 6px; padding: 3px 1px 3px 0; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--text-2); }
+.rf-fits small { color: var(--text-3); }
+.rf-fits p { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; line-height: 19px; white-space: nowrap; color: var(--text-2); }

@@ -2,7 +2,7 @@
 //! engine without a network. That they hold from the first byte on is in `tests/pieces.rs`.
 
 use super::{
-    root_tests::{add, offline},
+    root_tests::add,
     *,
 };
 use crate::adding::{AddOptions, ContentLayout};

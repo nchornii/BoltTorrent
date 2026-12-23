@@ -1,6 +1,9 @@
 //! bolttorrent: BoltTorrent's window on GPUI + GPUI Kit.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// The kit's own words for what the macros of GPUI write (`#[derive(Action)]`).
+extern crate gpui_kit as gpui;
+
 mod api;
 mod app;
 mod appearance;
@@ -16,15 +19,20 @@ mod icons;
 mod health;
 mod keys;
 mod layout;
+mod linux_texts;
 mod mac_texts;
 mod mark;
 mod miles;
 mod model;
 mod model_chart;
+mod model_folders;
+mod model_gate;
+mod model_toasts;
+mod model_undo;
 mod model_update;
 mod motion;
+mod own_texts;
 mod prefs;
-#[cfg(not(target_family = "wasm"))]
 #[path = "../../recover_list.rs"]
 mod recover_list;
 mod present;
@@ -34,47 +42,48 @@ mod smooth;
 mod stops;
 mod sys;
 mod tabs;
+mod text_match;
 mod theme;
 mod tray;
 mod trouble;
 mod views;
-#[cfg(target_family = "wasm")]
-mod web;
+mod why;
 
 #[cfg(test)]
 mod input_tests;
 
 use std::{ffi::OsString, path::Path, sync::Arc, time::Duration};
 
-#[cfg(not(target_family = "wasm"))]
+use anyhow::Context as _;
 use bolttorrent_core::{Config, SystemProbe};
-#[cfg(not(target_family = "wasm"))]
-use bolttorrent_services::{Logging, Services};
+use bolttorrent_services::{Logging, Services, update::Relaunch};
 
-#[cfg(not(target_family = "wasm"))]
 use api::{
     demo::{DemoBackend, DemoOptions},
-    live::{Ask, LiveBackend},
+    live::LiveBackend,
 };
-#[cfg(not(target_family = "wasm"))]
 use tray::WindowAction;
 
-#[cfg(target_family = "wasm")]
-mod page;
-#[cfg(any(test, target_family = "wasm"))]
-mod web_texts;
-mod pick;
-
-#[cfg(target_family = "wasm")]
 fn main() {
-    web::main();
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn main() {
+    // An update's last steps are done by the program itself, once BoltTorrent has quit.
+    #[cfg(target_os = "linux")]
+    if let Some(code) = bolttorrent_services::update::linux::helper(std::env::args_os()) {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "macos")]
-    sys::path_of_a_shell();
-    let args = match cli::parse(std::env::args_os()) {
+    {
+        if let Some(code) = bolttorrent_services::update::mac::helper(std::env::args_os()) {
+            std::process::exit(code);
+        }
+        sys::path_of_a_shell();
+    }
+    // `--server`: the engine and the Web UI without a window; GPUI is never started.
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a == "--server") {
+        sys::attach_console();
+        std::process::exit(bolttorrent_services::server_mode::main(argv));
+    }
+    let args = match cli::parse(argv) {
         Ok(a) => a,
         Err(e) => {
             sys::attach_console();
@@ -85,7 +94,18 @@ fn main() {
     if args.help {
         sys::attach_console();
         println!("{}", cli::help());
+        if let Some(note) = bolttorrent_services::update::FOR_CHECKS {
+            println!("\n{note}");
+        }
         return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if args.shot.is_some() {
+            eprintln!("--shot takes no pictures on Linux; tools/linux/desktop.sh does");
+            std::process::exit(2);
+        }
+        sys::start::prepare(args.offscreen);
     }
     if let Some(x) = args.slow {
         motion::set_slow(x);
@@ -101,24 +121,35 @@ fn main() {
     // The services' own texts (program warnings, notifications) follow the window's language in
     // the demo too, so its pictures show what the real window shows.
     bolttorrent_services::set_notification_localizer(i18n::L);
+    #[cfg(target_os = "linux")]
+    if args.demo
+        && let Err(e) = sys::start::need_a_desktop()
+    {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     let code = if args.demo {
         let (scenario, reach_none) = (args.scenario, args.reach_none);
+        let (update, awards) = (args.update, args.awards);
         let mut options = run_options(args, None);
         options.prefs.forget_use();
         let backend = DemoBackend::start(DemoOptions {
             scenario,
             reach_none,
+            awards,
             theme: options.prefs.theme,
+            update,
         });
         app::run(backend, options)
     } else {
         match run_live(args) {
             Ok(code) => code,
             Err(e) => {
+                let text = keys::shown(&format!("{e:#}"));
                 if silent {
-                    eprintln!("{e:#}");
+                    eprintln!("{text}");
                 } else {
-                    sys::fatal(&format!("{e:#}"));
+                    sys::fatal(&text);
                 }
                 1
             }
@@ -128,15 +159,7 @@ fn main() {
 }
 
 fn run_options(args: cli::Args, prefs_path: Option<std::path::PathBuf>) -> app::RunOptions {
-    let prefs = prefs::Prefs::load_from(prefs_path.as_deref());
-    run_options_with(args, prefs, prefs_path)
-}
-
-fn run_options_with(
-    args: cli::Args,
-    mut prefs: prefs::Prefs,
-    prefs_path: Option<std::path::PathBuf>,
-) -> app::RunOptions {
+    let mut prefs = prefs::Prefs::load_from(prefs_path.as_deref());
     // `--lang` and `--theme` are for this run: the saved choice changes only in Settings.
     if let Some(l) = args.lang {
         prefs.lang = l;
@@ -181,12 +204,10 @@ fn run_options_with(
             acts: args.acts,
         }),
         shot_delay: Duration::from_millis(args.shot_delay_ms),
-        #[cfg(not(target_family = "wasm"))]
         live: None,
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     let config_path = args
         .config
@@ -198,22 +219,26 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     if let Some(task) = args.task {
         items.push(task.launch_item());
     }
+    // An open BoltTorrent comes to the front by the leave of the one who started this one.
+    #[cfg(target_os = "linux")]
+    if let Some(token) = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()) {
+        items.push(format!("{LEAVE}{token}"));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("bolttorrent-rt")
         .enable_all()
         .build()?;
     // What is said before the window is there follows its language too.
+    i18n::find_own(&data_dir);
     i18n::set_lang(args.lang.unwrap_or_else(|| {
-        std::fs::read_to_string(data_dir.join("window.json"))
-            .map_or_else(|_| prefs::Prefs::default(), |t| prefs::Prefs::from_json(&t))
-            .lang
+        let saved = std::fs::read_to_string(data_dir.join("window.json"));
+        prefs::Prefs::from_json(&saved.unwrap_or_default()).lang
     }));
     #[cfg(target_os = "macos")]
     if !args.offscreen {
         sys::speak(i18n::lang());
     }
-    #[cfg(any(windows, target_os = "macos"))]
     let Some(server) = rt.block_on(sys::LaunchServer::claim_or_forward(
         &data_dir,
         &items,
@@ -230,36 +255,46 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     if args.task == Some(shell::Task::Quit) {
         return Ok(0);
     }
-    // Started into the tray (with Windows) with a downloaded version waiting: the installer puts
-    // it in first and starts BoltTorrent again.
-    if args.minimized
-        && !args.offscreen
-        && items.is_empty()
+    #[cfg(target_os = "linux")]
+    sys::start::need_a_desktop()?;
+    // A downloaded version waits: it goes in first and BoltTorrent is started again.
+    #[cfg(target_os = "macos")]
+    let unseen = bolttorrent_services::update::mac::at_login();
+    #[cfg(not(target_os = "macos"))]
+    let unseen = false;
+    let again = if args.minimized || (unseen && !args.shown) {
+        Relaunch::Hidden
+    } else if args.shown {
+        Relaunch::Shown
+    } else {
+        Relaunch::Plain
+    };
+    // From here on this is the open one, and GPUI takes its own leave out of the environment.
+    #[cfg(target_os = "linux")]
+    items.retain(|item| !item.starts_with(LEAVE));
+    if items.is_empty()
         && rt.block_on(bolttorrent_services::update::install_at_start(
             &data_dir,
             &config_path,
+            again,
+            args.offscreen,
         ))
     {
         return Ok(0);
     }
-    // The classic/Tauri windows use this lock for the same seed list. One that has just closed lets
-    // go of it a moment after it has given its place away.
-    let key = data_dir.to_string_lossy().into_owned();
-    let alone = (0..50).any(|i| {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        bolttorrent_services::sys::single_instance(&key)
-    });
-    anyhow::ensure!(
-        alone,
-        "{}: {}",
-        i18n::L(
-            "Another BoltTorrent window already uses this data folder",
-            "Эту папку данных уже использует другое окно BoltTorrent",
-        ),
-        data_dir.display()
-    );
+    // The classic/Tauri windows and the server take this lock for the same seed list. One that has
+    // just closed lets go of it a moment after it has given its place away.
+    let _folder = bolttorrent_services::sys::take_folder(&data_dir, Duration::from_secs(5))
+        .with_context(|| {
+            format!(
+                "{}: {}",
+                i18n::L(
+                    "Another BoltTorrent already uses this data folder",
+                    "Эту папку данных уже использует другой BoltTorrent",
+                ),
+                data_dir.display()
+            )
+        })?;
 
     let logging = Logging::install(&bolttorrent_services::saved_log_level(&data_dir));
     if !args.offscreen {
@@ -273,30 +308,19 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     let handle = rt.handle();
     let probe = Arc::new(SystemProbe::new(cfg.interface.clone()));
     let Some(engine) = recover_list::start(cfg, probe, handle.clone(), !args.offscreen,
-        args.lang.map(|l| l == i18n::Lang::Ru))? else { return Ok(0) };
+        Some(i18n::lang()))? else { return Ok(0) };
     let engine = Arc::new(engine);
     let offscreen = args.offscreen;
-    let services = Services::new(engine, handle.clone(), &config_path, logging, offscreen);
+    let mode = if offscreen {
+        bolttorrent_services::RunMode::Check
+    } else {
+        bolttorrent_services::RunMode::Window
+    };
+    let services = Services::new(engine, handle.clone(), &config_path, logging, mode);
     let (win_tx, win_rx) = async_channel::unbounded::<WindowAction>();
-    let backend = LiveBackend::new(
-        services.clone(),
-        handle.clone(),
-        {
-            let win_tx = win_tx.clone();
-            move |ask| {
-                let _ = win_tx.try_send(match ask {
-                    Ask::Show => WindowAction::Show,
-                    Ask::SettingsChanged => WindowAction::SettingsChanged,
-                    Ask::SettingsImported => WindowAction::SettingsImported,
-                    Ask::Exit => WindowAction::Exit,
-                });
-            }
-        },
-        views::settings::updates::fault_words,
-    );
+    let backend = LiveBackend::new(services.clone(), handle.clone(), win_tx.clone());
     let starts_minimized =
-        cfg!(any(windows, target_os = "macos"))
-            && !offscreen
+        !offscreen
             && !args.shown
             && (args.minimized || services.app_settings().start_minimized);
     let mut options = run_options(args, Some(data_dir.join("window.json")));
@@ -305,7 +329,6 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
         rt.block_on(services.start())?;
         // Queued commands are consumed once the window opens.
         route_launch(items, &services, &win_tx, false);
-        #[cfg(any(windows, target_os = "macos"))]
         let listener = server.listen(handle, {
             let services = services.clone();
             let win_tx = win_tx.clone();
@@ -328,6 +351,8 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
                     listener.abort();
                     let _ = rt.block_on(listener);
                     rt.block_on(services.shutdown());
+                    // macOS ends the program right after this.
+                    rt.block_on(services.install_update_on_exit());
                 }) as _),
             )
         };
@@ -343,7 +368,7 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
             at_exit,
         });
         let code = app::run(backend, options);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             listener.abort();
             let _ = rt.block_on(listener);
@@ -356,13 +381,25 @@ fn run_live(mut args: cli::Args) -> anyhow::Result<i32> {
     result
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// Before the token with which a Linux desktop lets a window come to the front.
+#[cfg(target_os = "linux")]
+const LEAVE: &str = "bolttorrent-leave:";
+
 fn route_launch(
     items: Vec<String>,
     services: &Services,
     window: &async_channel::Sender<WindowAction>,
     show: bool,
 ) {
+    #[cfg(target_os = "linux")]
+    let items = {
+        let (leave, items): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(|item| item.starts_with(LEAVE));
+        if let Some(token) = leave.first().and_then(|l| l.strip_prefix(LEAVE)) {
+            let _ = window.try_send(WindowAction::Leave(token.to_owned()));
+        }
+        items
+    };
     let mut files = Vec::new();
     let empty_launch = items.is_empty();
     for item in items {
@@ -372,7 +409,9 @@ fn route_launch(
             files.push(item);
         }
     }
-    if show && (empty_launch || !files.is_empty()) {
+    // For files and links the model brings up the window they are asked about in, which may be a
+    // small one of their own (`AppModel::opened_with`).
+    if show && empty_launch {
         let _ = window.try_send(WindowAction::Show);
     }
     services.open_items(files);

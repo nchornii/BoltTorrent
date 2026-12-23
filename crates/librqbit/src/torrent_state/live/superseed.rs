@@ -24,17 +24,12 @@ impl TorrentStateLive {
 
     /// For each piece, how many live peers have it or were offered it.
     fn superseed_availability(&self) -> Vec<u32> {
-        let total = self.lengths.total_pieces() as usize;
-        let mut counts = vec![0u32; total];
+        let mut counts = vec![0u32; self.lengths.total_pieces() as usize];
         for entry in self.peers.states.iter() {
             let Some(live) = entry.value().get_live() else {
                 continue;
             };
-            if let Some(bits) = live.bitfield.get(..total) {
-                for i in bits.iter_ones() {
-                    counts[i] += 1;
-                }
-            }
+            live.count_pieces(&mut counts);
             if let Some(piece) = live.superseed_offer {
                 counts[piece.get_usize()] += 1;
             }

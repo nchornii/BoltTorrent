@@ -10,9 +10,9 @@
 //! then on. One that does not, or cannot be read, is never sent: it loses its `have` bit, and the
 //! torrent reports it ([`UploadCheckFailure`]) so that the program checks all of it again.
 //!
-//! Several first requests of one piece wait for the one hash; no lock of the torrent is held
-//! while the piece is read. The gate belongs to the torrent's shared part; every check arms it
-//! anew ([`UploadGate::arm`]).
+//! Several first requests of one piece wait for the one hash, those of peers without a place in the
+//! disk's queue ([`UploadGate::turn`]); no lock of the torrent is held while the piece is read. The
+//! gate belongs to the torrent's shared part; every check arms it anew ([`UploadGate::arm`]).
 //!
 //! A hash holds for the bytes it read, so trust is withdrawn ([`UploadGate::withdraw`]) whenever
 //! the files may hold other bytes: a pause (the user may copy files in meanwhile), an error, and
@@ -24,12 +24,16 @@
 use std::{
     collections::HashSet,
     path::Path,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use anyhow::{Context, ensure};
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use parking_lot::{Condvar, Mutex};
+use tokio::sync::Notify;
 
 use crate::{
     file_ops::FileOps,
@@ -86,6 +90,8 @@ struct GateState {
     files_seen: u64,
     /// Pieces being hashed now; the others who want them wait.
     busy: HashSet<u32>,
+    /// Pieces whose [`Turn`] somebody has: it hashes the piece or waits for a place to do it.
+    turns: HashSet<u32>,
     /// Pieces that failed: refused until the next check arms the gate again.
     refused: HashSet<u32>,
     /// Changes with every `arm`: a hash begun before it counts for nothing after it.
@@ -97,6 +103,8 @@ struct GateState {
 pub(crate) struct UploadGate {
     state: Mutex<GateState>,
     settled: Condvar,
+    /// The same news for those who wait for a turn, and that a turn is over.
+    turn_over: Notify,
     /// How many pieces are still unverified: read without the lock on every upload.
     remaining: AtomicU32,
     /// Something was taken on trust in this run: changes of the files matter.
@@ -120,6 +128,19 @@ pub(crate) struct Ticket {
     generation: u64,
 }
 
+/// See [`UploadGate::turn`]. Over when it is dropped.
+pub(crate) struct Turn {
+    gate: Arc<UploadGate>,
+    piece: u32,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.gate.state.lock().turns.remove(&self.piece);
+        self.gate.turn_over.notify_waiters();
+    }
+}
+
 impl UploadGate {
     /// A check ended: `unverified` are the pieces it took on trust, or None when it read them
     /// all; `files_changed` is the storage's count of changes now. Whatever was being hashed for
@@ -134,7 +155,7 @@ impl UploadGate {
             .store(state.trusted.is_some(), Ordering::Release);
         self.restart(&mut state, unverified);
         drop(state);
-        self.settled.notify_all();
+        self.tell_all();
     }
 
     /// A new run of hashes: one still running for the old run settles as stale and leaves
@@ -159,7 +180,7 @@ impl UploadGate {
         let trusted = state.trusted.clone();
         self.restart(&mut state, trusted);
         drop(state);
-        self.settled.notify_all();
+        self.tell_all();
     }
 
     /// Before and after an upload reads a piece: `files_changed` is the storage's count of
@@ -177,7 +198,7 @@ impl UploadGate {
         let trusted = state.trusted.clone();
         self.restart(&mut state, trusted);
         drop(state);
-        self.settled.notify_all();
+        self.tell_all();
         false
     }
 
@@ -220,6 +241,33 @@ impl UploadGate {
             .unwrap_or(false)
     }
 
+    /// Whose turn it is to hash `piece`, among the peers that want something of it (issue #66): the
+    /// others wait here, before they ask for a place in the disk's queue, until it is hashed or the one
+    /// whose turn it was is gone. None: there is nothing to hash, it was done or it failed.
+    pub(crate) async fn turn(self: &Arc<Self>, piece: u32) -> Option<Turn> {
+        loop {
+            let over = self.turn_over.notified();
+            tokio::pin!(over);
+            // From here on no news are missed.
+            over.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if state.refused.contains(&piece) || !Self::unverified_in(&state, piece) {
+                    return None;
+                }
+                if !state.busy.contains(&piece) && state.turns.insert(piece) {
+                    return Some(Turn { gate: self.clone(), piece });
+                }
+            }
+            over.await;
+        }
+    }
+
+    fn tell_all(&self) {
+        self.settled.notify_all();
+        self.turn_over.notify_waiters();
+    }
+
     /// Asks to read `piece`. Blocks while another reader hashes it.
     pub(crate) fn claim(&self, piece: u32) -> Claim {
         if self.remaining() == 0 {
@@ -258,7 +306,7 @@ impl UploadGate {
             }
         }
         drop(state);
-        self.settled.notify_all();
+        self.tell_all();
         current
     }
 
@@ -424,13 +472,15 @@ pub(crate) fn files_of_piece(meta: &TorrentMetadata, piece: ValidPieceIndex) -> 
 }
 
 /// Whether a saved bitfield can be taken on trust for this run: the right length, no bits past
-/// the last piece, and every file that holds a claimed piece on disk with exactly its length.
-/// Asks the storage for lengths only; nothing is created, opened for writing or resized. The
-/// error says what does not fit.
+/// the last piece, and every file that holds a claimed piece on disk with exactly its length. One
+/// that is not among the `chosen` ones is there only for the pieces it shares with them, and may
+/// be as short as those let it (issue #54). Asks the storage for lengths only; nothing is created,
+/// opened for writing or resized. The error says what does not fit.
 pub(crate) fn trustworthy_bitfield(
     meta: &TorrentMetadata,
     files: &dyn TorrentStorage,
     have: &[u8],
+    chosen: Option<&[usize]>,
 ) -> anyhow::Result<()> {
     let lengths = meta.lengths();
     ensure!(
@@ -449,15 +499,20 @@ pub(crate) fn trustworthy_bitfield(
         if file.attrs.padding || file.len == 0 {
             continue;
         }
-        if !bits
-            .get(file.piece_range_usize())
-            .is_some_and(|claimed| claimed.any())
-        {
+        let mut range = file.piece_range_usize().rev();
+        let Some(last) = range.find(|p| bits.get(*p).is_some_and(|b| *b)) else {
             continue;
-        }
+        };
+        let needed = if chosen.is_none_or(|c| c.contains(&index)) {
+            file.len
+        } else {
+            let end = (last + 1) as u64
+                * u64::from(lengths.default_piece_length());
+            end.min(file.offset_in_torrent + file.len) - file.offset_in_torrent
+        };
         let name = &file.relative_filename;
         match files.length_on_disk(index)? {
-            Some(len) if len == file.len => {}
+            Some(len) if (needed..=file.len).contains(&len) => {}
             Some(len) => anyhow::bail!("{name:?} has {len} bytes, not {}", file.len),
             None => anyhow::bail!("{name:?} is missing"),
         }

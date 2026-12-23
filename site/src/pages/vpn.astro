@@ -1,0 +1,130 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import Window from '../app/Window.astro';
+import { AGAIN, BACK, GONE, LONG, LOOK, asked, kept, lanes, moments, networks, not, steps } from '../data/vpn';
+import { dice } from '../draw/iso';
+import '../styles/vpn.css';
+
+// The two graphs of the example: tenths of a second, 100 units wide and high.
+const roll = dice(11), wave = Array.from({ length: LONG * 10 + 1 }, () => roll());
+const rough = (i: number) => (wave[Math.max(0, i - 1)] + wave[i] * 2 + wave[Math.min(wave.length - 1, i + 1)]) / 4;
+const area = (v: (s: number, i: number) => number) => { const p = wave.map((_, i) => `${((i / (wave.length - 1)) * 100).toFixed(2)} ${(100 - v(i / 10, i) * 100).toFixed(1)}`); return { fill: `M0 100L${p.join('L')}L100 100Z`, line: `M${p.join('L')}` }; };
+const seeding = area((s, i) => (s < GONE ? 0.5 + rough(i) * 0.45 : s < AGAIN + 0.5 ? 0 : (0.5 + rough(i) * 0.45) * Math.min(1, (s - AGAIN - 0.4) / 1.1)));
+const downloads = area((_, i) => 0.36 + rough(wave.length - 1 - i) * 0.5);
+const pc = (s: number) => `${(s / LONG) * 100}%`;
+---
+<Sheet title="VPN seeding" description="An extra for people who publish torrents: BoltTorrent seeds them through the VPN adapter you pick, or not at all. Throw the switch and see what happens in that second.">
+  <div class="p-vpn">
+    <section class="kn" id="switch" aria-labelledby="h1">
+      <div class="kn-fig"></div>
+      <div class="kn-top">
+        <h1 id="h1"><span class="hl via">Through <br />the adapter</span> <br />or <span class="hl none lit">not at all.</span></h1>
+        <p class="lead">An extra for people who publish torrents. It is off, and out of sight, until you want it.</p>
+        <p>Downloading and ordinary seeding do not need it.</p>
+      </div>
+      <div class="kn-state" data-live>
+        <p class="kn-word huge" data-on="false"><span aria-hidden="true">Seeding</span><span aria-hidden="false">Stopped</span></p>
+        <p class="kn-line">The adapter is not there, so nothing is announced and nothing goes out.</p>
+        <dl class="kn-counts"><div><dt>Pieces out through the adapter</dt><dd class="kn-via">0</dd></div><div><dt>Out by any other way</dt><dd>0</dd></div><div><dt>Downloaded meanwhile</dt><dd class="kn-free">0</dd></div></dl>
+      </div>
+      <button type="button" class="btn solid kn-do no-print">Turn the VPN on</button>
+      <p class="vh kn-loud" aria-live="polite" data-live></p>
+    </section>
+
+    <section class="sec" id="second" aria-labelledby="h-se">
+      <div class="cols">
+        <h2 class="ink" id="h-se">What happens in that second.</h2>
+        <p class="ink se-lead">An example, eight seconds long: the adapter goes away and comes back. Drag the cursor, press a moment, or <button type="button" class="more se-play no-print">let it run</button>.</p>
+      </div>
+      <div class="se-chart" style={`--at:${LOOK / LONG}`} data-live>
+        {lanes.map((l) => (
+          <div class={`se-lane se-${l.id}`}>
+            <p class="se-name">{l.t}</p>
+            <div class="se-track" aria-hidden="true">
+              {l.id === 'adapter' && <><i class="se-bar" style={`left:0;width:${pc(GONE)}`}></i><i class="se-bar" style={`left:${pc(BACK)};right:0`}></i></>}
+              {l.id === 'seeding' && <><i class="se-gap" style={`left:${pc(LOOK)};width:${pc(AGAIN - LOOK)}`}></i><svg viewBox="0 0 100 100" preserveAspectRatio="none"><path class="fill" d={seeding.fill} /><path class="line" d={seeding.line} vector-effect="non-scaling-stroke" /></svg></>}
+              {l.id === 'announces' && [0.8, 1.9, 6.3, 7.3].map((s) => <i class="se-call" style={`left:${pc(s)}`}></i>)}
+              {l.id === 'downloads' && <svg viewBox="0 0 100 100" preserveAspectRatio="none"><path class="fill" d={downloads.fill} /><path class="line" d={downloads.line} vector-effect="non-scaling-stroke" /></svg>}
+            </div>
+            <p class="se-say">{l.say(LOOK)}</p>
+          </div>
+        ))}
+        <div class="se-lane se-looks">
+          <p class="se-name">It looks at the adapter</p>
+          <div class="se-track">
+            {Array.from({ length: LONG }, (_, s) => <i class:list={['se-look', (s === LOOK || s === AGAIN) && 'finds']} style={`left:${pc(s)}`}><span>{s}</span></i>)}
+          </div>
+          <p>once a second</p>
+        </div>
+        <div class="se-over no-print"><i class="se-cursor"></i><input type="range" min="0" max={LONG} step="0.1" value={LOOK} aria-label="Moment of the example, in seconds" /></div>
+      </div>
+      <ol class="cols se-moments">
+        {moments.map((m) => <li class:list={[m.at === LOOK && 'at']}><h3><button type="button" aria-pressed={m.at === LOOK ? 'true' : 'false'}>{m.t}</button></h3><p>{m.d}</p></li>)}
+      </ol>
+    </section>
+
+    <section class="ne" id="networks" aria-labelledby="h-ne">
+      <div class="cols">
+        <h2 class="ink" id="h-ne">Two networks in one window.</h2>
+        <p class="ink ne-lead">They stand in one list. Each has connections, a port and files of its own.</p>
+        <table>
+          <thead><tr>{networks.head.map((h, k) => (k ? <th scope="col"><svg class="d" data-net={k === 1 ? 'free' : 'vpn'} viewBox="0 0 290 208" aria-hidden="true"></svg>{h}</th> : <td></td>))}</tr></thead>
+          <tbody>{networks.rows.map((r) => <tr><th scope="row">{r[0]}</th><td data-t={networks.head[1]}>{r[1]}</td><td data-t={networks.head[2]}>{r[2]}</td></tr>)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="ke" id="kept" aria-labelledby="h-ke">
+      <div class="cols">
+        <h2 class="ink" id="h-ke">What it keeps to the adapter.</h2>
+        <dl class="facts">{kept.map((k) => <div><dt>{k.t}</dt><dd>{k.d}</dd></div>)}</dl>
+        <div class="ke-not">
+          <h3>And what it does not do.</h3>
+          <ul>{not.map((n) => <li><b>{n.t}</b> {n.d}</li>)}</ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="set" id="set-up" aria-labelledby="h-up">
+      <div class="cols">
+        <div class="up-text ink">
+          <h2 id="h-up">Three steps, once.</h2>
+          <ol>{steps.map((s) => <li><b>{s.t}</b> {s.d}</li>)}</ol>
+          <p>From then on the add dialog asks one thing more: is this torrent for downloading, or for seeding files of yours? Drop a .torrent on the left half of the window for the first, on the right half for the second.</p>
+          <p>For the second it wants the folder with the files, and tells you at once whether every file is there and has the right size.</p>
+        </div>
+        <div class="up-fig" data-on="true">
+          <fieldset class="pair no-print"><legend>The add dialog</legend><label><input type="radio" name="up" value="off" /><span>With the extra off</span></label><label><input type="radio" name="up" value="on" checked /><span>With the extra on</span></label></fieldset>
+          <div class="up-crop">
+            <div class="up-off"><Window view="gate" alt="The add dialog with the extra off. It asks for the folder and the files, and does not mention a VPN" lazy /></div>
+            <div class="up-on"><Window view="gatevpn" alt="The add dialog with the extra on. It asks first what to do: download, or seed your own files through the VPN" lazy /></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="qa" id="questions" aria-labelledby="h-qa">
+      <div class="cols">
+        <h2 class="ink" id="h-qa">Asked and answered.</h2>
+        <dl>{asked.map((a) => <div><dt>{a.q}</dt><dd set:html={a.a} /></div>)}</dl>
+        <p class="qa-end ink">To publish something you first need a .torrent of it, and BoltTorrent makes those too: <a class="more" href="/features/#seeding">Seeding and sharing</a>. What else the extra can do stands under <a class="more" href="/features/#vpn">Seeding through a VPN</a>.</p>
+      </div>
+    </section>
+  </div>
+</Sheet>
+<script>
+  import { knife } from '../scripts/vpn/knife';
+  import { two } from '../scripts/vpn/two';
+  import { second } from '../scripts/vpn/second';
+  import { showSeen } from '../app/part';
+  import { $, $$, wipe } from '../scripts/util';
+  knife($('#switch')); second($('#second')); two($('#networks'));
+  const fig = $('.up-fig');
+  for (const i of $$<HTMLInputElement>('[name=up]')) i.addEventListener('change', () => {
+    // the new dialog is laid over the old one, which stays until it is covered
+    const to = $(`.up-${i.value}`, fig), old = $(`.up-${i.value === 'on' ? 'off' : 'on'}`, fig);
+    fig.dataset.on = String(i.value === 'on'); to.classList.remove('under'); old.classList.add('under');
+    void wipe(to, { ms: 260, tight: true }).then(() => old.classList.remove('under'));
+  });
+  showSeen($('.up-on'), '.gt-ways > :nth-child(2)', '0px 0px -35% 0px');
+</script>

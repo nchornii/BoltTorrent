@@ -9,20 +9,22 @@ use std::rc::Rc;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    App, Context, Div, Entity, InteractiveElement as _, MouseButton, ParentElement as _,
+    AnyElement, App, Context, Div, Entity, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{Category, EngineSettings, Kind, LimitChoice, SeedLimits, ShareAction, Torrent},
-    i18n::{L, Lang, lang},
+    format::decimal,
+    i18n::{L, Lf},
     theme::Palette,
     views::explain::{Explain, Term},
 };
 
 use super::{
-    DetailsView, OnPick, Popup, l2,
+    DetailsView, OnPick, Popup,
     options::num,
     ui::{self, Variant, button},
 };
@@ -89,11 +91,7 @@ pub(super) fn same_ratio(a: &str, b: &str) -> bool {
 
 /// "2.0×" / "2,0×".
 pub fn ratio_text(r: f32) -> String {
-    let s = format!("{}×", ratio_digits(r));
-    match lang() {
-        Lang::En => s,
-        Lang::Ru => s.replace('.', ","),
-    }
+    decimal(format!("{}×", ratio_digits(r)))
 }
 
 /// A ratio as typed: "1.5" or "1,5", above zero.
@@ -104,8 +102,14 @@ pub fn ratio_num(s: &str) -> Result<f32, ()> {
     }
 }
 
+/// Minutes as people say them: «7 дн», not «10080 мин».
 fn mins_text(m: u32) -> String {
-    l2(format!("{m} min"), format!("{m} мин"))
+    crate::format::duration(u64::from(m) * 60)
+}
+
+/// A ratio limit in words: 0 is no seeding at all.
+fn limit_text(r: f32) -> String {
+    if r <= 0. { L("don't seed", "не раздавать").to_owned() } else { ratio_text(r) }
 }
 
 pub fn action_label(a: ShareAction) -> &'static str {
@@ -174,15 +178,16 @@ fn general_label_of(
         .then_some(t.category.as_ref())
         .flatten()
         .and_then(|n| categories.iter().find(|c| &c.name == n));
-    let mins = |m: Option<u32>| m.map_or_else(|| "∞".to_owned(), mins_text);
+    let none = || L("none", "нет").to_owned();
+    let mins = |m: Option<u32>| m.map_or_else(none, mins_text);
     let (of_category, global) = match which {
         Which::Ratio => (
             category.map(|c| match c.rules.share.ratio {
-                LimitChoice::Own(r) => LimitChoice::Own(ratio_text(r)),
+                LimitChoice::Own(r) => LimitChoice::Own(limit_text(r)),
                 LimitChoice::Unlimited => LimitChoice::Unlimited,
                 LimitChoice::Global => LimitChoice::Global,
             }),
-            globals.0.map_or_else(|| "∞".to_owned(), ratio_text),
+            globals.0.map_or_else(none, limit_text),
         ),
         Which::Time | Which::Idle => {
             let (of, global) = if which == Which::Time {
@@ -199,15 +204,17 @@ fn general_label_of(
         }
     };
     match (category, of_category) {
-        (Some(c), Some(LimitChoice::Own(v))) => l2(
-            format!("Category {}: {v}", c.name),
-            format!("Категория «{}»: {v}", c.name),
+        (Some(c), Some(LimitChoice::Own(v))) => Lf!(
+            "Category {name}: {v}",
+            "Категория «{name}»: {v}",
+            name = c.name,
         ),
-        (Some(c), Some(LimitChoice::Unlimited)) => l2(
-            format!("Category {}: ∞", c.name),
-            format!("Категория «{}»: ∞", c.name),
+        (Some(c), Some(LimitChoice::Unlimited)) => Lf!(
+            "Category {name}: none",
+            "Категория «{name}»: нет",
+            name = c.name,
         ),
-        _ => l2(format!("General: {global}"), format!("Общий: {global}")),
+        _ => Lf!("General: {global}", "Общий: {global}"),
     }
 }
 
@@ -313,7 +320,15 @@ impl DetailsView {
         if std::mem::take(&mut self.skip_blur) || !window.is_window_active() {
             return;
         }
-        let (Some(t), Some(input)) = (self.boxes_torrent(cx), self.own_input(which)) else {
+        if let Some(t) = self.boxes_torrent(cx) {
+            self.save_own_limit(&t, which, cx);
+        }
+    }
+
+    /// Applies the value typed in the box of an own limit, unless it takes the torrent off the
+    /// list at once.
+    pub(super) fn save_own_limit(&mut self, t: &Torrent, which: Which, cx: &mut Context<Self>) {
+        let Some(input) = self.own_input(which) else {
             return;
         };
         let text = input.read(cx).value().to_string();
@@ -324,10 +339,10 @@ impl DetailsView {
         let Ok(v) = own_typed(which, &text) else {
             return;
         };
-        if removes(t.share_action) && at_once(&t, which, v, self.match_all(cx)) {
+        if removes(t.share_action) && at_once(t, which, v, self.match_all(cx)) {
             return;
         }
-        self.apply_own_limit(&t, which, cx);
+        self.apply_own_limit(t, which, cx);
     }
 
     /// Applies an own share limit as its box has it (Enter, its Apply, or leaving the box), if
@@ -360,6 +375,19 @@ impl DetailsView {
         );
     }
 
+    /// 1×, 2×, 3× or ∞ of the overview and the panel.
+    pub(super) fn set_ratio(&mut self, t: &Torrent, to: Option<f32>, cx: &mut Context<Self>) {
+        let ratio = to.map_or(LimitChoice::Unlimited, LimitChoice::Own);
+        let h = t.info_hash.clone();
+        self.fire_limit(
+            L("Couldn't change the ratio limit", "Не удалось сменить предел раздачи"),
+            t,
+            SeedLimits { ratio, ..t.share },
+            move |b| b.set_ratio(&h, to),
+            cx,
+        );
+    }
+
     pub(super) fn render_share(
         &mut self,
         t: &Torrent,
@@ -381,38 +409,30 @@ impl DetailsView {
             return div();
         };
         let (ratio_s, time_s, idle_s) = (i.ratio.clone(), i.seed_time.clone(), i.idle.clone());
+        // With a single limit there is no first and no last of them.
+        let several = [
+            t.ratio_limit.is_some(),
+            t.seed_time_limit_mins.is_some(),
+            t.inactive_limit_mins.is_some(),
+        ];
+        let several = several.into_iter().filter(|on| *on).count() > 1;
         let note = if air {
-            L(
-                "Air (VPN seeding) seeds your releases until you say otherwise: the general limits never apply here, and nothing of Air's is removed.",
-                "Эфир (раздача через VPN) раздаёт ваши релизы, пока вы не решите иначе: общие пределы здесь не действуют, и ничего из Эфира не удаляется.",
-            )
-        } else if settings.share.match_all {
-            L(
-                "The action comes when every limit that is set is reached (Settings › Connections).",
-                "Действие наступит, когда будут достигнуты все заданные пределы (Настройки › Соединения).",
-            )
+            Some(L(
+                "Air seeds until you say otherwise: the general limits do not apply here, and nothing of it is removed.",
+                "Эфир раздаёт, пока вы не решите иначе: общие пределы здесь не действуют, и отсюда ничего не удаляется.",
+            ))
+        } else if several && settings.share.match_all {
+            Some(L(
+                "It happens once all of these limits are reached.",
+                "Сработает, когда будут достигнуты все эти пределы.",
+            ))
         } else {
-            L(
-                "The action comes at whichever limit is reached first.",
-                "Действие наступит на том пределе, что будет достигнут первым.",
-            )
+            several.then(|| L("Whichever limit comes first.", "Сработает тот предел, что наступит раньше."))
         };
         let global_ratio = general_label(t, Which::Ratio, &settings);
         let global_time = general_label(t, Which::Time, &settings);
         let global_idle = general_label(t, Which::Idle, &settings);
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .child(ui::h4(L("Share limits", "Пределы раздачи"), 18., p))
-            .child(
-                div()
-                    .mt(px(-2.))
-                    .mb(px(10.))
-                    .text_size(crate::theme::fs(12.))
-                    .line_height(crate::theme::fs(16.))
-                    .text_color(p.text_3)
-                    .child(note),
-            );
+        let mut items: Vec<AnyElement> = Vec::new();
         let rows = [
             (
                 Which::Ratio,
@@ -440,24 +460,46 @@ impl DetailsView {
             ),
         ];
         for (which, label, global, input, fallback) in rows {
-            body = body.child(self.limit_row(
+            let row = self.limit_row(
                 t, which, label, &global, &input, fallback, air, window, p, cx,
-            ));
+            );
+            items.push(row.into_any_element());
         }
-        if t.finished && t.idle_secs >= 60 {
-            let m = t.idle_secs / 60;
-            body = body.child(
-                div()
-                    .mb(px(10.))
-                    .text_size(crate::theme::fs(12.))
-                    .text_color(p.text_3)
-                    .child(l2(
-                        format!("Nothing uploaded for {m} min."),
-                        format!("Ничего не отдано уже {m} мин."),
-                    )),
+        items.push(self.action_row(t, air, &settings.share.action, window, p, cx).into_any_element());
+        if air || t.finished {
+            let (h, on) = (t.info_hash.clone(), t.super_seeding);
+            items.push(
+                super::options::switch_row(
+                    "to-super",
+                    on,
+                    L("Super seeding", "Суперсид"),
+                    L(
+                        "For a new release with few seeds: a rare piece to each peer.",
+                        "Для нового релиза, где мало раздающих: каждому пиру по редкому куску.",
+                    ),
+                    p,
+                    window,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let h = h.clone();
+                    this.fire(
+                        L("Couldn't switch super seeding", "Не удалось переключить суперсид"),
+                        move |b| b.set_super_seeding(&h, !on),
+                        cx,
+                    );
+                }))
+                .into_any_element(),
             );
         }
-        body.child(self.action_row(t, air, &settings.share.action, window, p, cx))
+        let title = if air || t.finished {
+            L("Seeding", "Раздача")
+        } else {
+            L("After the download", "После загрузки")
+        };
+        super::panel::sec(title, None, 20., p)
+            .child(super::panel::rows(items, p))
+            .children(note.map(|n| ui::note(n, p).mt_0()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,7 +544,7 @@ impl DetailsView {
         options.push((Choice::Own, L("Own", "Свой").to_owned()));
         let mut seg = ui::seg(p).flex_shrink_0();
         for (c, text) in options {
-            let h = t.info_hash.clone();
+            let of = t.clone();
             let input = input.clone();
             let on = c == current;
             let mut b = ui::seg_button(
@@ -511,6 +553,8 @@ impl DetailsView {
                 on,
                 p,
             )
+            // Three choices in the narrow column: large letters take some of the air between them.
+            .when(super::pane::text_scale() > 1., |b| b.px(px(6.)))
             .debug_selector(move || {
                 let c = match c {
                     Choice::Global => "general",
@@ -553,13 +597,15 @@ impl DetailsView {
                             return;
                         }
                     }
-                    let h = h.clone();
+                    let h = of.info_hash.clone();
                     let next = with(limits, which, c, fallback);
-                    this.fire(
+                    this.fire_limit(
                         L(
                             "Couldn't change the share limits",
                             "Не удалось сменить пределы раздачи",
                         ),
+                        &of,
+                        next,
                         move |b| b.set_share_limits(&h, next),
                         cx,
                     );
@@ -581,7 +627,20 @@ impl DetailsView {
             let focused = input.read(cx).focus_handle(cx).is_focused(window);
             let typed = own_typed(which, &text);
             let saved = own_saved(limits, which, fallback);
-            line = line.child(div().w(px(90.)).child(ui::input(input, focused, p)));
+            line = line.child(div().w(px(76.)).child(ui::input(input, focused, p)));
+            // Minutes by the thousand say little: what they come to stands beside them.
+            if let Ok(v) = typed
+                && which != Which::Ratio
+                && v >= 60.
+            {
+                line = line.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(crate::theme::fs(12.))
+                        .text_color(p.text_3)
+                        .child(format!("= {}", mins_text(v as u32))),
+                );
+            }
             match typed {
                 Ok(v) if opening || (v - saved).abs() > 1e-3 => {
                     soon = at_once(t, which, v, self.match_all(cx)).then_some(t.share_action);
@@ -608,17 +667,16 @@ impl DetailsView {
             }
         }
         div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .mb(px(10.))
+            .col()
+            .gap(px(5.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(p.line)
             .child(
                 div()
                     .debug_selector(move || format!("to-share-{id}-label"))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(crate::theme::fs(12.))
+                    .row(4.)
+                    .text_size(crate::theme::fs(12.5))
                     .text_color(p.text_2)
                     .child(label.to_owned())
                     .when(which == Which::Ratio, |d| {
@@ -688,31 +746,35 @@ impl DetailsView {
             .and_then(|n| self.model.read(cx).snap.as_deref()?.settings.categories.iter().find(|c| &c.name == n).cloned());
         let of_category = category.as_ref().and_then(|c| Some((c.name.clone(), c.rules.share.action?)));
         let text = |a: Option<ShareAction>| match (a, &of_category) {
-            (None, Some((name, a))) => l2(
-                format!("As in category {name}: {}", action_label(*a).to_lowercase()),
-                format!("Как в\u{a0}категории «{name}»: {}", action_label(*a).to_lowercase()),
+            (None, Some((name, a))) => Lf!(
+                "As in category {name}: {action_label}",
+                "Как в\u{a0}категории «{name}»: {action_label}",
+                action_label = action_label(*a).to_lowercase(),
             ),
-            (None, None) => l2(
-                format!("As in Settings: {}", action_label(*global).to_lowercase()),
-                format!("Как в настройках: {}", action_label(*global).to_lowercase()),
+            (None, None) => Lf!(
+                "As in Settings: {action_label}",
+                "Как в настройках: {action_label}",
+                action_label = action_label(*global).to_lowercase(),
             ),
             (Some(a), _) => action_label(a).to_owned(),
         };
         let choices: Vec<(String, bool)> =
             options.iter().map(|&a| (text(a), a == current)).collect();
-        let h = t.info_hash.clone();
+        let of = t.clone();
         let options = Rc::new(options);
         let pick: OnPick = Rc::new(move |this: &mut Self, i: usize, cx: &mut Context<Self>| {
             let Some(&action) = options.get(i) else {
                 return;
             };
-            let h = h.clone();
+            let h = of.info_hash.clone();
             let next = SeedLimits { action, ..limits };
-            this.fire(
+            this.fire_limit(
                 L(
                     "Couldn't change what happens at the limits",
                     "Не удалось сменить действие на пределе",
                 ),
+                &of,
+                next,
                 move |b| b.set_share_limits(&h, next),
                 cx,
             );
@@ -732,15 +794,16 @@ impl DetailsView {
             cx,
         );
         div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .mb(px(6.))
+            .col()
+            .gap(px(5.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(p.line)
             .child(
                 div()
-                    .text_size(crate::theme::fs(12.))
+                    .text_size(crate::theme::fs(12.5))
                     .text_color(p.text_2)
-                    .child(L("At the limits", "На пределе")),
+                    .child(L("At the limit", "На пределе")),
             )
             .child(select)
     }
@@ -748,6 +811,7 @@ impl DetailsView {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]
@@ -790,8 +854,8 @@ mod tests {
         assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "General: 2.0×");
         t.category = Some("serials".into());
         assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "Category serials: 3.0×");
-        assert_eq!(general_label_of(&t, Which::Time, &cats, g), "General: 60 min");
-        assert_eq!(general_label_of(&t, Which::Idle, &cats, g), "Category serials: ∞");
+        assert_eq!(general_label_of(&t, Which::Time, &cats, g), "General: 1\u{a0}h");
+        assert_eq!(general_label_of(&t, Which::Idle, &cats, g), "Category serials: none");
         t.kind = Kind::Air;
         assert_eq!(general_label_of(&t, Which::Ratio, &cats, g), "General: 2.0×");
     }

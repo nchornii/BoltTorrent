@@ -15,12 +15,46 @@ use librqbit::{
     dht::Dht,
 };
 
-use super::{Engine, JournalLine, LogEvent, Shared, torrent_handle};
+use super::{Engine, Shared};
 use crate::{
     status::{DhtPart, Event, EventKind, sanitize},
     store::{Kind, Seed},
     telemetry::Telemetry,
 };
+
+/// What an entry tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    /// The session's: a tracker, the DHT, a peer, a piece.
+    Session(JournalEvent),
+    /// The engine's, as in `Event`: its kind and its text.
+    Engine(EventKind, String),
+}
+
+/// One entry of the journal as the window and the Web UI read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalLine {
+    /// Grows with every entry; a reader asks for those after the last one it has.
+    pub id: u64,
+    pub at_ms: u64,
+    pub level: JournalLevel,
+    pub topic: JournalTopic,
+    /// None: it concerns every torrent of its tab, or came before a torrent was known.
+    pub info_hash: Option<String>,
+    /// `ip:port`, an address alone (a ban), or an I2P address.
+    pub peer: Option<String>,
+    pub event: LogEvent,
+}
+
+impl JournalLine {
+    /// The line in plain English.
+    pub fn text(&self) -> String {
+        match &self.event {
+            LogEvent::Session(e) => e.text(),
+            LogEvent::Engine(kind, text) => engine_text(*kind, text),
+        }
+    }
+}
 
 /// Which entries to read (`Engine::torrent_log`).
 #[derive(Debug, Clone)]
@@ -157,13 +191,7 @@ impl Engine {
             "A torrent in Air is never searched for in the DHT by hand"
         );
         let session = self.shared.require_session(seed.kind)?;
-        let handle = torrent_handle(Some(&session), hash).with_context(|| {
-            if self.shared.waits_to_load(hash) {
-                self.shared.not_open(hash)
-            } else {
-                "The torrent is not open in the session yet. Try again in a moment"
-            }
-        })?;
+        let handle = self.shared.opened(&session, hash)?;
         session.search_dht_now(&handle)
     }
 }
@@ -232,6 +260,42 @@ pub(crate) fn tell_event(journal: &Journal, event: &Event, kept: bool) {
     );
 }
 
+/// An event of the engine in English: two kinds keep numbers instead of words.
+fn engine_text(kind: EventKind, text: &str) -> String {
+    let words = match kind {
+        EventKind::Copies => text
+            .parse::<u64>()
+            .ok()
+            .map(|n| format!("{n} full copies uploaded")),
+        EventKind::Upload => upload_text(text),
+        _ => None,
+    };
+    words.unwrap_or_else(|| text.to_owned())
+}
+
+/// `bytes=1048576;secs=90;peers=3` of a spell of uploading.
+fn upload_text(text: &str) -> Option<String> {
+    let mut numbers = [None; 3];
+    for part in text.split(';') {
+        let (key, value) = part.split_once('=')?;
+        let at = ["bytes", "secs", "peers"].iter().position(|k| *k == key)?;
+        numbers[at] = Some(value.parse::<u64>().ok()?);
+    }
+    let [Some(bytes), Some(secs), Some(peers)] = numbers else {
+        return None;
+    };
+    let time = match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    };
+    let peers = match peers {
+        1 => "1 peer".to_owned(),
+        n => format!("{n} peers at most"),
+    };
+    Some(format!("Uploaded {} in {time}, {peers}", librqbit::journal::bytes(bytes)))
+}
+
 impl Shared {
     /// What a check of a torrent's files found.
     pub(super) fn journal_checked(&self, hash: &str, stats: &TorrentStats) {
@@ -255,15 +319,16 @@ impl Shared {
         );
     }
 
-    fn journal_torrent(&self, hash: &str, event: JournalEvent) {
+    pub(super) fn journal_torrent(&self, hash: &str, event: JournalEvent) {
         if let Ok(hash) = hash.parse::<Id20>() {
             self.journal.push(JournalScope::Torrent(hash), None, event);
         }
     }
 
-    /// The torrent is gone from the list: so is its journal, and the same hash added again
-    /// starts a new one.
+    /// The torrent is gone from the list: so are its journal and the peers it remembered, and the
+    /// same hash added again starts a new one.
     pub(super) fn forget_journal(&self, hash: &str) {
+        self.peer_memory.forget(hash);
         if let Ok(hash) = hash.parse::<Id20>() {
             self.journal.forget(hash);
         }
@@ -291,26 +356,17 @@ pub(super) fn dht_part(dht: &Dht) -> DhtPart {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use librqbit::{
         AddTorrent, AddTorrentOptions, DhtSessionConfig, PeerEnd, Session, SessionOptions,
         dht::SearchNow,
     };
 
     use super::*;
-    use crate::Config;
-
-    fn offline(root: &Path) -> Engine {
-        let config = Config {
-            data_dir: Some(root.join("state")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-    }
+    use crate::engine::offline;
 
     /// A one-file torrent of 4 bytes, `private` or not, in the engine's list (Intake).
-    fn listed(engine: &Engine, root: &Path, name: &str, private: bool) -> (Seed, Vec<u8>) {
+    pub(in crate::engine) fn listed(engine: &Engine, root: &Path, name: &str, private: bool) -> (Seed, Vec<u8>) {
         let mut bytes = format!(
             "d4:infod6:lengthi4e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
             name.len()
@@ -338,7 +394,7 @@ mod tests {
     }
 
     /// A session with a DHT that knows nobody and asks nobody: no bootstrap, no saved table.
-    async fn session(root: &Path, journal: Arc<librqbit::Journal>, dht: bool) -> Arc<Session> {
+    pub(in crate::engine) async fn session(root: &Path, journal: Arc<librqbit::Journal>, dht: bool) -> Arc<Session> {
         Session::new_with_opts(
             root.join("out"),
             SessionOptions {
@@ -358,7 +414,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn add(session: &Arc<Session>, seed: &Seed, bytes: Vec<u8>, paused: bool) {
+    pub(in crate::engine) async fn add(session: &Arc<Session>, seed: &Seed, bytes: Vec<u8>, paused: bool) {
         session
             .add_torrent(
                 AddTorrent::from_bytes(bytes),
@@ -395,7 +451,7 @@ mod tests {
         sh.view.lock().sessions.intake = Some(session.clone());
 
         let live = |s: &Seed| {
-            let h = torrent_handle(Some(&session), &s.info_hash).unwrap();
+            let h = crate::engine::torrent_handle(Some(&session), &s.info_hash).unwrap();
             async move {
                 for _ in 0..200 {
                     if h.live().is_some() {

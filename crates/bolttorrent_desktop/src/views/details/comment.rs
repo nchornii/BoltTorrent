@@ -10,24 +10,26 @@
 
 use std::{cell::Cell, ops::Range, rc::Rc};
 
-use gpui_kit::base::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
+use gpui_kit::base::{
+    TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element,
-    ElementId, FocusHandle, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
-    UnderlineStyle, Window, anchored, deferred, div, point, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId,
+    FocusHandle, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Subscription, UnderlineStyle, Window, div, point, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
-    i18n::L,
+    i18n::{L, Lf},
     model::ToastTone,
     theme::Palette,
     views::rss::{is_hidden, is_web, open_web},
 };
 
-use super::{DetailsView, l2, ui};
+use super::{DetailsView, ui};
 
 /// How much of a comment shows before «Show all», in letters.
 const SHORT: usize = 4000;
@@ -565,15 +567,14 @@ impl DetailsView {
             ui::note(
                 L(
                     "The rest of the comment is too long to show here; «Copy comment» in its menu copies all of it.",
-                    "Остаток комментария слишком длинный, чтобы показать его здесь; «Копировать комментарий» в его меню копирует его целиком.",
+                    "Остаток комментария слишком длинный, чтобы показать его здесь; «Скопировать комментарий» в его меню копирует его целиком.",
                 ),
                 p,
             )
         });
         Some(
             div()
-                .flex()
-                .flex_col()
+                .col()
                 .items_start()
                 .min_w_0()
                 .child(
@@ -614,7 +615,7 @@ impl DetailsView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.comment.menu = None;
         self.model
-            .update(cx, |m, cx| m.toast(said, ToastTone::Ok, None, None, cx));
+            .update(cx, |m, cx| m.say(said, ToastTone::Ok, cx));
         cx.notify();
     }
 
@@ -627,7 +628,6 @@ impl DetailsView {
     ) -> Option<AnyElement> {
         let menu = self.comment.menu.as_ref()?;
         let raw = self.comment.text.as_ref()?.raw.clone();
-        let vp = window.viewport_size();
         let mut card = ui::popup_card("comment-menu", 200., true, p);
         if let Some(link) = menu.link.clone() {
             let open = link.clone();
@@ -642,18 +642,18 @@ impl DetailsView {
                         })),
                 )
                 .child(
-                    ui::popup_item("comment-menu-link", L("Copy link", "Копировать ссылку"), false, true, p)
+                    ui::popup_item("comment-menu-link", L("Copy link", "Скопировать ссылку"), false, true, p)
                         .debug_selector(|| "comment-menu-link".into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let u = short_url(&link);
-                            let said = l2(format!("Copied {u}"), format!("Скопировано: {u}"));
+                            let said = Lf!("Copied {u}", "Скопировано: {u}");
                             this.copy_said(link.clone(), said, cx);
                         })),
                 );
         }
         if let Some(picked) = menu.picked.clone() {
             card = card.child(
-                ui::popup_item("comment-menu-picked", L("Copy selected text", "Копировать выделенное"), false, true, p)
+                ui::popup_item("comment-menu-picked", L("Copy selected text", "Скопировать выделенное"), false, true, p)
                     .debug_selector(|| "comment-menu-picked".into())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let said = L("Selected text copied", "Выделенное скопировано").to_owned();
@@ -662,65 +662,18 @@ impl DetailsView {
             );
         }
         card = card.child(
-            ui::popup_item("comment-menu-copy", L("Copy comment", "Копировать комментарий"), false, true, p)
+            ui::popup_item("comment-menu-copy", L("Copy comment", "Скопировать комментарий"), false, true, p)
                 .debug_selector(|| "comment-menu-copy".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let said = L("Comment copied", "Комментарий скопирован").to_owned();
                     this.copy_said(raw.clone(), said, cx);
                 })),
         );
-        if !menu.focused.replace(true) {
-            let f = menu.focus.clone();
-            cx.defer_in(window, move |_, window, cx| window.focus(&f, cx));
-        }
-        let card = card
-            .track_focus(&menu.focus)
-            .on_action(cx.listener(|this, _: &crate::app::CloseTop, window, cx| {
-                this.esc_comment_menu(window, cx)
-            }))
-            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.esc_comment_menu(window, cx);
-                }
-            }));
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.comment.menu = None;
             cx.notify();
         };
-        Some(
-            div()
-                .child(
-                    deferred(
-                        anchored().position(point(px(0.), px(0.))).child(
-                            div()
-                                .id("comment-menu-smoke")
-                                .occlude()
-                                .w(vp.width)
-                                .h(vp.height)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| close(this, cx)),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, _, _, cx| close(this, cx)),
-                                ),
-                        ),
-                    )
-                    .with_priority(2),
-                )
-                .child(
-                    deferred(
-                        anchored()
-                            .position(menu.at)
-                            .snap_to_window_with_margin(px(4.))
-                            .child(card),
-                    )
-                    .with_priority(3),
-                )
-                .into_any_element(),
-        )
+        Some(ui::menu_at("comment-menu", (menu.at, &menu.focus, &menu.focused), card, Self::esc_comment_menu, close, window, cx))
     }
 
     /// Esc in the comment's menu: closes it and gives the focus back to the details.

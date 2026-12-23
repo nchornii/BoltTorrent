@@ -25,6 +25,7 @@ use tracing::trace_span;
 use url::Url;
 
 use crate::net::TrackerNet;
+use crate::scrape::Scraped;
 use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
@@ -68,6 +69,9 @@ pub struct TrackerComms {
     key: u32,
     /// Cuts the wait before the next announce short ("reannounce now").
     reannounce: Option<Arc<tokio::sync::Notify>>,
+    /// BoltTorrent (issue #53): the torrent could use more peers. A tracker that named a "min
+    /// interval" is announced to as soon as that is over; the others keep their interval.
+    more_peers: Option<Arc<tokio::sync::Notify>>,
     opts: TrackerOptions,
     /// Trackers that answered at least once, and what they know: they are told "stopped" when the
     /// torrent stops.
@@ -115,22 +119,36 @@ struct Schedule {
     due: Option<Instant>,
     /// The tracker asked not to be announced to before.
     not_before: Option<Instant>,
+    /// It said how soon it may be asked again, and that is then. None: it said nothing, so its
+    /// interval is what holds.
+    allowed_at: Option<Instant>,
     failures: u32,
     /// The last announce was answered.
     ok: bool,
     /// A UDP tracker's addresses at the last lookup.
     addrs: Option<UdpTrackerResolveResult>,
+    /// It was asked for its numbers alone and did not give them: it is not asked again.
+    no_scrape: bool,
 }
 
 impl Schedule {
     fn is_due(&self, now: Instant) -> bool {
         self.due.is_none_or(|d| d <= now)
     }
+
+    /// BoltTorrent (issue #53): more peers are wanted. Never sooner than the tracker allows.
+    fn hurry(&mut self) {
+        if let (Some(due), Some(allowed)) = (self.due, self.allowed_at) {
+            self.due = Some(due.min(allowed));
+        }
+    }
 }
 
 /// A tracker on this very computer may ask for less.
 const MIN_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a tracker has to tell its numbers alone. In tiers the next tracker waits for it.
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(15);
 /// When the tracker names none (libtorrent's default).
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
@@ -161,6 +179,9 @@ pub enum TrackerEvent {
         warning: Option<String>,
     },
     Failed(String),
+    /// BoltTorrent (issue #56): the announce that just worked came without the numbers of seeds
+    /// and peers, and the tracker told them when it was asked for them alone.
+    Counted(Scraped),
 }
 
 #[derive(Default)]
@@ -327,9 +348,29 @@ fn retry_delay(failures: u32) -> Duration {
     base + Duration::from_millis(rand::random_range(0..1000))
 }
 
-/// A "reannounce now" signal armed before an announce starts, so one asked for while the
-/// request is on its way is not lost.
-type Armed<'a> = Option<Pin<Box<Notified<'a>>>>;
+/// A signal armed before an announce starts, so one asked for while the request is on its way is
+/// not lost.
+type Signal<'a> = Option<Pin<Box<Notified<'a>>>>;
+
+/// "Reannounce now", and "more peers are wanted".
+struct Armed<'a> {
+    now: Signal<'a>,
+    more: Signal<'a>,
+}
+
+/// What ended a wait.
+enum Woken {
+    Time,
+    AskedNow,
+    MorePeers,
+}
+
+async fn signalled(signal: Signal<'_>) {
+    match signal {
+        Some(signal) => signal.await,
+        None => std::future::pending().await,
+    }
+}
 
 /// One torrent (as one peer: peer id and announced port) at one tracker. Two sessions (Air and
 /// Intake) never share a key: they listen on different ports.
@@ -438,6 +479,7 @@ impl TrackerComms {
         net: Arc<dyn TrackerNet>,
         udp_client: UdpTrackerClient,
         reannounce: Option<Arc<tokio::sync::Notify>>,
+        more_peers: Option<Arc<tokio::sync::Notify>>,
         opts: TrackerOptions,
         tiers: HashMap<Url, usize>,
     ) -> Option<BoxStream<'static, SocketAddr>> {
@@ -474,6 +516,7 @@ impl TrackerComms {
                 net,
                 key: rand::random(),
                 reannounce,
+                more_peers,
                 opts,
                 announced: Default::default(),
             });
@@ -529,32 +572,28 @@ impl TrackerComms {
         )
     }
 
-    /// Arms the "reannounce now" signal: a call to `reannounce` from now on ends the wait.
+    /// Arms the signals: a call to one of them from now on ends the wait.
     fn arm(&self) -> Armed<'_> {
-        let mut armed = self.reannounce.as_ref().map(|n| Box::pin(n.notified()));
-        if let Some(n) = armed.as_mut() {
-            n.as_mut().enable();
+        fn arm(signal: &Option<Arc<tokio::sync::Notify>>) -> Signal<'_> {
+            let mut armed = Box::pin(signal.as_ref()?.notified());
+            armed.as_mut().enable();
+            Some(armed)
         }
-        armed
+        Armed {
+            now: arm(&self.reannounce),
+            more: arm(&self.more_peers),
+        }
     }
 
-    /// Waits `duration`, or less if a reannounce was asked for since `armed` was armed. True
-    /// when the wait ended for a reannounce.
-    async fn wait(&self, duration: Duration, armed: Armed<'_>) -> bool {
-        match armed {
-            Some(now) => {
-                tokio::select! {
-                    _ = tokio::time::sleep(duration) => false,
-                    _ = now => {
-                        debug!("announcing now, as asked");
-                        true
-                    }
-                }
+    /// Waits `duration`, or less if one of the signals came since they were armed.
+    async fn wait(&self, duration: Duration, armed: Armed<'_>) -> Woken {
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => Woken::Time,
+            _ = signalled(armed.now) => {
+                debug!("announcing now, as asked");
+                Woken::AskedNow
             }
-            None => {
-                tokio::time::sleep(duration).await;
-                false
-            }
+            _ = signalled(armed.more) => Woken::MorePeers,
         }
     }
 
@@ -593,20 +632,36 @@ impl TrackerComms {
             while let Some(due) = s.due {
                 let wait = due.saturating_duration_since(Instant::now());
                 debug!("sleeping for {:?} after calling tracker", wait);
-                if !self.wait(wait, armed).await {
-                    break;
-                }
+                let woken = self.wait(wait, armed).await;
                 armed = self.arm();
-                s.due = self
-                    .due_when_asked(tracker.url(), s.not_before)
-                    .map(|floor| floor.min(due));
+                match woken {
+                    Woken::Time => break,
+                    Woken::AskedNow => {
+                        s.due = self
+                            .due_when_asked(tracker.url(), s.not_before)
+                            .map(|floor| floor.min(due));
+                    }
+                    Woken::MorePeers => s.hurry(),
+                }
             }
         }
     }
 
     /// One announce to one tracker, without retries. Returns when the next one is due: after the
     /// interval it asked for, or after the tracker's own back-off when it failed.
-    async fn announce_once(
+    ///
+    /// BoltTorrent: boxed. With the request in it this is 4 KB, and each tracker of each torrent
+    /// would keep that much through the half hour between two announces.
+    fn announce_once<'a>(
+        &'a self,
+        tracker: &'a SupportedTracker,
+        client: &'a UdpTrackerClient,
+        s: &'a mut Schedule,
+    ) -> BoxFuture<'a, Instant> {
+        self.announce(tracker, client, s).boxed()
+    }
+
+    async fn announce(
         &self,
         tracker: &SupportedTracker,
         client: &UdpTrackerClient,
@@ -634,6 +689,7 @@ impl TrackerComms {
                     self.announced.lock().insert(url.clone(), told);
                 }
                 let interval = self.force_tracker_interval.unwrap_or(a.interval);
+                let uncounted = a.seeders.is_none() && a.leechers.is_none();
                 self.stats.on_tracker_event(
                     url,
                     TrackerEvent::Announced {
@@ -651,7 +707,12 @@ impl TrackerComms {
                     let _ = self.tx.send(peer).await;
                 }
                 let now = Instant::now();
-                s.not_before = Some(now + a.min_interval.min(interval));
+                let allowed = now + a.min_interval.min(interval);
+                s.not_before = Some(allowed);
+                s.allowed_at = (!a.min_interval.is_zero()).then_some(allowed);
+                if uncounted {
+                    self.ask_counts(url, client, s).await;
+                }
                 now + interval
             }
             Err(err) => {
@@ -661,6 +722,7 @@ impl TrackerComms {
                 s.ok = false;
                 s.failures = s.failures.saturating_add(1);
                 s.not_before = None;
+                s.allowed_at = None;
                 let retry_in = retry_delay(s.failures);
                 debug!(?retry_in, "error calling tracker: {err:#}");
                 self.stats
@@ -668,6 +730,30 @@ impl TrackerComms {
                 drop(request);
                 Instant::now() + retry_in
             }
+        }
+    }
+
+    /// BoltTorrent (issue #56): the tracker answered without saying how many seeds and peers
+    /// there are. Where it can be asked for them alone it is, once for each such announce and by
+    /// the same way out; one that does not tell them is left alone while the torrent runs.
+    async fn ask_counts(&self, tracker: &Url, client: &UdpTrackerClient, s: &mut Schedule) {
+        if s.no_scrape || crate::scrape::scrape_url(tracker).is_none() {
+            return;
+        }
+        let hash = [self.info_hash];
+        let asked = crate::scrape::scrape(tracker, &hash, self.net.as_ref(), client);
+        let told = match tokio::time::timeout(SCRAPE_TIMEOUT, asked).await {
+            Ok(Ok(told)) => told.get(&self.info_hash).copied(),
+            Ok(Err(e)) => {
+                debug!("the tracker does not tell its numbers: {e:#}");
+                None
+            }
+            Err(_) => None,
+        };
+        s.no_scrape = told.is_none();
+        if let Some(numbers) = told {
+            self.stats
+                .on_tracker_event(tracker, TrackerEvent::Counted(numbers));
         }
     }
 
@@ -928,11 +1014,15 @@ impl TrackerComms {
             let wait = wake
                 .unwrap_or(now + Duration::from_secs(60))
                 .saturating_duration_since(now);
-            if self.wait(wait, armed).await {
+            match self.wait(wait, armed).await {
+                Woken::Time => {}
                 // "Reannounce now": every tracker is due, or will be as soon as it allows.
-                for (tracker, s) in tiers.iter().flatten().zip(schedules.iter_mut().flatten()) {
-                    s.due = self.due_when_asked(tracker.url(), s.not_before);
+                Woken::AskedNow => {
+                    for (tracker, s) in tiers.iter().flatten().zip(schedules.iter_mut().flatten()) {
+                        s.due = self.due_when_asked(tracker.url(), s.not_before);
+                    }
                 }
+                Woken::MorePeers => schedules.iter_mut().flatten().for_each(Schedule::hurry),
             }
         }
     }
@@ -980,7 +1070,7 @@ mod tests {
     use url::Url;
 
     use super::{
-        SupportedTracker, TorrentStatsProvider, TrackerComms, TrackerCommsStats, TrackerEvent,
+        Scraped, SupportedTracker, TorrentStatsProvider, TrackerComms, TrackerCommsStats, TrackerEvent,
         TrackerOptions, announce_interval, group_tiers,
     };
     use crate::{HttpResponse, TrackerNet, UdpTrackerClient};
@@ -999,6 +1089,9 @@ mod tests {
         min_interval: Mutex<Option<u64>>,
         /// Every announce is answered this late (a "stopped" one after `stop_delay` too).
         answer_delay: Mutex<Duration>,
+        /// Hosts whose answers have no numbers of seeds and peers, and whether they tell them
+        /// when asked for them alone.
+        silent: Mutex<HashMap<String, bool>>,
     }
 
     /// An announce handed a token: its tracker, and whether it still holds the token.
@@ -1016,6 +1109,8 @@ mod tests {
         requests: Arc<Mutex<Vec<Request>>>,
         /// For each result: whether its announce still held its token when it was written.
         held_at_result: Arc<Mutex<Vec<bool>>>,
+        /// The numbers trackers told when asked for them alone, by host.
+        counted: Arc<Mutex<Vec<(String, Scraped)>>>,
     }
 
     impl FakeTorrent {
@@ -1044,6 +1139,10 @@ mod tests {
         }
 
         fn on_tracker_event(&self, tracker: &Url, event: TrackerEvent) {
+            if let TrackerEvent::Counted(n) = event {
+                let host = tracker.host_str().unwrap_or_default().to_owned();
+                return self.counted.lock().push((host, n));
+            }
             let held = self
                 .requests
                 .lock()
@@ -1055,6 +1154,7 @@ mod tests {
                     self.answers.fetch_add(1, Ordering::SeqCst);
                 }
                 TrackerEvent::Failed(e) => self.errors.lock().push(e),
+                TrackerEvent::Counted(_) => unreachable!("returned above"),
             }
         }
     }
@@ -1069,6 +1169,7 @@ mod tests {
                 intervals: Mutex::new(HashMap::new()),
                 min_interval: Mutex::new(None),
                 answer_delay: Mutex::new(Duration::ZERO),
+                silent: Mutex::new(HashMap::new()),
             })
         }
 
@@ -1082,6 +1183,16 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let host = url.host_str().unwrap_or_default().to_owned();
             let query = url.query().unwrap_or_default().to_owned();
+            let silent = self.silent.lock().get(&host).copied();
+            if url.path() == "/scrape" {
+                self.asked.lock().push(format!("{host}/scrape?{query}"));
+                let mut body = b"d5:filesd20:".to_vec();
+                body.extend_from_slice(&[7; 20]);
+                body.extend_from_slice(b"d8:completei12e10:incompletei3eeee");
+                let status = if silent == Some(true) { 200 } else { 404 };
+                return Box::pin(async move { Ok(HttpResponse { status, body }) });
+            }
+            let counts = if silent.is_some() { "" } else { "8:completei5e10:incompletei1e" };
             let asked = format!("{host}?{query}");
             let delay = if query.contains("event=stopped") {
                 *self.stop_delay.lock()
@@ -1109,7 +1220,7 @@ mod tests {
                 Ok(HttpResponse {
                     status: 200,
                     body: [
-                        format!("d8:intervali{interval}e{min}").as_bytes(),
+                        format!("d{counts}8:intervali{interval}e{min}").as_bytes(),
                         b"5:peers6:\x7f\x00\x00\x01\x1a\xe1e".as_slice(),
                     ]
                     .concat(),
@@ -1171,6 +1282,7 @@ mod tests {
             net,
             udp,
             reannounce,
+            None,
             opts,
             tiers,
         )
@@ -1221,6 +1333,49 @@ mod tests {
         // a1 failed, a2 answered: a3 and the second tier are left alone.
         assert_eq!(hosts, vec!["a1", "a2"]);
         assert!(net.asked()[1].contains("event=started"));
+    }
+
+    /// Issue #56: a tracker that says nothing of its numbers is asked for them alone, after an
+    /// announce and no oftener; one that has none to tell is asked once.
+    #[tokio::test]
+    async fn numbers_an_announce_left_out_are_asked_for_with_it() {
+        let net = FakeNet::new(&[]);
+        for (host, tells) in [("tells", true), ("mute", false)] {
+            net.silent.lock().insert(host.into(), tells);
+        }
+        let torrent = FakeTorrent::default();
+        let now = Arc::new(tokio::sync::Notify::new());
+        let _rx = {
+            let mut rx = start_for(
+                Box::new(torrent.clone()),
+                net.clone(),
+                urls(&["tells", "mute", "counts"]),
+                HashMap::new(),
+                TrackerOptions::default(),
+                Some(now.clone()),
+                udp().await,
+            );
+            tokio::spawn(async move { while rx.next().await.is_some() {} })
+        };
+        let of = |kind: &str| net.asked().iter().filter(|a| a.starts_with(kind)).count();
+        let wait = async |n: usize| {
+            for _ in 0..200 {
+                if of("tells/scrape") == n && torrent.answers.load(Ordering::SeqCst) == 3 * n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        for n in [1, 2] {
+            wait(n).await;
+            assert_eq!((of("tells?"), of("tells/scrape")), (n, n));
+            assert_eq!((of("mute?"), of("mute/scrape")), (n, 1), "it has none to tell");
+            assert_eq!((of("counts?"), of("counts/scrape")), (n, 0), "it told them already");
+            now.notify_waiters();
+        }
+        let told = ("tells".to_owned(), Scraped { seeders: 12, leechers: 3 });
+        assert_eq!(*torrent.counted.lock(), vec![told; 2]);
     }
 
     #[tokio::test]
@@ -1443,6 +1598,56 @@ mod tests {
             after(1).await;
             assert_eq!(net.asked().len(), 4, "completed");
             assert!(net.asked()[3].contains("event=completed"));
+            poll.abort();
+        }
+    }
+
+    /// Issue #53: a download that wants more peers is told of them as soon as the tracker allows,
+    /// and a tracker that names no least interval keeps the one it gave.
+    #[tokio::test(start_paused = true)]
+    async fn wanting_more_peers_never_asks_sooner_than_the_tracker_allows() {
+        for (tiers, min, times) in [
+            (true, Some(300), [0, 300, 600]),
+            (false, Some(300), [0, 300, 600]),
+            (true, None, [0, 1800, 3600]),
+            (false, None, [0, 1800, 3600]),
+        ] {
+            let net = FakeNet::new(&[]);
+            *net.min_interval.lock() = min;
+            net.intervals.lock().insert("min".into(), 1800);
+            let more = Arc::new(tokio::sync::Notify::new());
+            let mut rx = TrackerComms::start(
+                Id20::new([7; 20]),
+                Id20::new([8; 20]),
+                urls(&["min"]),
+                Box::new(()),
+                None,
+                6881,
+                net.clone(),
+                udp().await,
+                None,
+                Some(more.clone()),
+                TrackerOptions { all_in_tier: !tiers, ..Default::default() },
+                HashMap::new(),
+            )
+            .unwrap();
+            let poll = tokio::spawn(async move { while rx.next().await.is_some() {} });
+            let mut asked = Vec::new();
+            for sec in (0..3700).step_by(7) {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                // They are wanted all the time, about once a minute.
+                if sec % 63 == 0 {
+                    more.notify_waiters();
+                }
+                if net.asked().len() > asked.len() {
+                    asked.push(sec);
+                }
+            }
+            for (seen, at) in asked.iter().zip(times) {
+                // Announced in the seven seconds from `seen` on.
+                assert!((*seen..=seen + 7).contains(&at), "tiers {tiers}, {min:?}: {asked:?}");
+            }
+            assert!(asked.len() >= 3);
             poll.abort();
         }
     }

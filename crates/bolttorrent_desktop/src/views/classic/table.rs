@@ -20,33 +20,38 @@ use gpui_kit::{
 
 use crate::{
     api::{ContentHint, Kind, StateName, Torrent},
-    format::{bytes, duration, speed, when},
-    i18n::{L, Lang, lang},
+    format::{bytes, decimal, duration, percent_sign, speed, when},
+    i18n::{L, Lf, lang},
     layout::{self, COL_GAP as GAP, COL_PAD as PAD, ClassicLayout, GroupBy, NAME_MIN, PaneDock, RowOpen},
     model::{Gate, SettingsSection, SortKey},
     motion,
     stops::Stop,
     theme::{self, Palette, mix},
     views::{
-        drag, hints,
+        drag, hints, jump,
         list::{
-            self as tablo,
+            self as tablo, calm,
             menu::{self, Entry, Item, Pick, RowAct, row_menu},
+            queue,
+            queue_drag::QueueList as _,
             sort::{cmp_names, order_key, share_of, sorted_in},
         },
     },
 };
 
 use super::{
-    ClassicView, Frame, LIST, Pop, anim,
+    ClassicView, ExtendPageNext, ExtendPagePrev, Frame, PageNext, PagePrev, Pop, TABLE_KEYS, anim,
+    arrange, filters,
     groups::{self, Line, cmp_labels},
     labels::RowsMove,
-    pop, row_actions, site,
+    pop, row_actions, site, size,
     ui::{self, cat_color, look_of, tok, two},
 };
 
 pub use crate::layout::Column as Col;
 
+/// The design's header and row, before the density: Tablo's table is measured by them too. This
+/// one's own heights are in [`size`].
 pub fn head_height() -> f32 {
     theme::grow(theme::fit().head)
 }
@@ -184,6 +189,14 @@ fn size_of(t: &Torrent) -> u64 {
     }
 }
 
+/// Its size; a dash while the server of a file from a link (issue #46) does not say it.
+fn size_text(t: &Torrent) -> String {
+    match &t.direct {
+        Some(d) if !d.size_known && !t.finished => "—".to_owned(),
+        _ => bytes(size_of(t)),
+    }
+}
+
 /// Connected seeds (peers with every piece) and the swarm's seeds as the tracker counts them.
 /// The connected count is known only when the peer list covers every connection and each
 /// peer's share: a partial list would call most seeds leeches.
@@ -219,7 +232,7 @@ fn eta(t: &Torrent) -> Option<u64> {
 /// means nothing now ([`crate::present::no_time_left`]), never at this rate for a download
 /// standing still.
 fn no_eta(t: &Torrent) -> &'static str {
-    if crate::present::no_time_left(t) {
+    if t.direct.is_some() || crate::present::no_time_left(t) {
         "—"
     } else {
         "∞"
@@ -237,6 +250,17 @@ fn coarse_duration(secs: u64) -> String {
         duration(h * 3600)
     } else {
         duration(h / 24 * 86400)
+    }
+}
+
+/// A time left in a cell `w` px wide, as the details pane says it; a column too narrow for both
+/// units keeps the larger one.
+pub(crate) fn eta_in(secs: u64, w: f32, window: &Window) -> String {
+    let full = crate::format::eta(secs);
+    if ui::figures_w(window, &full, theme::fs(12.5).as_f32()) <= w {
+        full
+    } else {
+        coarse_duration(secs)
     }
 }
 
@@ -313,10 +337,7 @@ fn day_title(t: &Torrent, now: u64) -> Option<String> {
     let back = (t.up_hours.len() - 1 - i) as u64;
     let at = crate::format::clock((now / 3600).saturating_sub(back) * 3600, false);
     let sum = bytes(sum);
-    Some(match lang() {
-        Lang::En => format!("{sum} sent in 24 hours, most of it at {at}"),
-        Lang::Ru => format!("За сутки отдано {sum}, больше всего в {at}"),
-    })
+    Some(Lf!("{sum} sent in 24 hours, most of it at {at}", "За сутки отдано {sum}, больше всего в {at}"))
 }
 
 /// The day's chart of a torrent: an upright bar for each of the 24 hours, the tallest as high as
@@ -436,7 +457,8 @@ pub(crate) fn cmp(col: Col, a: &Torrent, b: &Torrent) -> Ordering {
 /// engine's order (`base`).
 pub fn order<'a>(base: &[&'a Torrent], sort: Sort) -> Vec<&'a Torrent> {
     let mut v = base.to_vec();
-    let Some((then, then_desc)) = sort.then else {
+    // «№» is the engine's own order: no two are equal in it.
+    let Some((then, then_desc)) = sort.then.filter(|_| sort.col != Col::Num) else {
         v.sort_by(|a, b| cmp(sort.col, a, b));
         if sort.desc {
             v.reverse();
@@ -453,10 +475,7 @@ pub fn order<'a>(base: &[&'a Torrent], sort: Sort) -> Vec<&'a Torrent> {
 /// "64.2%" / "64,2 %": one decimal while it moves.
 fn pct(f: f64) -> String {
     let p = (f.clamp(0., 1.) * 100.).max(0.);
-    let sign = match lang() {
-        Lang::En => "%",
-        Lang::Ru => " %",
-    };
+    let sign = percent_sign();
     if p >= 100. {
         return format!("100{sign}");
     }
@@ -465,21 +484,21 @@ fn pct(f: f64) -> String {
     }
     // 100% only when everything is there.
     let s = format!("{:.1}", p.min(99.9));
-    let s = match lang() {
-        Lang::Ru => s.replace('.', ","),
-        Lang::En => s,
-    };
-    format!("{s}{sign}")
+    format!("{}{sign}", decimal(s))
 }
 
-/// The figure of the progress cell: a dash while the files wait for a check (the share it had,
-/// or 0 %, would say what nobody knows yet).
+/// How much of a torrent the progress cell says is there; none where nobody knows it now: while the
+/// files wait for a check, and where a finished one has an error. Its files are gone or changed,
+/// and the 100 % it had is no longer true.
+fn share_shown(t: &Torrent) -> Option<f64> {
+    let share = share_of(t).0;
+    let broken = t.state == StateName::Error && share >= 1.;
+    (!broken && !crate::present::share_unknown(t)).then_some(share)
+}
+
+/// The figure of the progress cell: a dash for a share nobody knows.
 fn progress_text(t: &Torrent) -> String {
-    if crate::present::share_unknown(t) {
-        "—".to_owned()
-    } else {
-        pct(share_of(t).0)
-    }
+    share_shown(t).map_or_else(|| "—".to_owned(), pct)
 }
 
 /// «connected (swarm)»; a dash where the connected count is not known.
@@ -508,7 +527,7 @@ pub(crate) fn cell_text_of(
                 .unwrap_or_default(),
             0.,
         ),
-        Col::Name => (t.name.clone(), ICON_ROOM),
+        Col::Name => (t.name.clone(), icon_room()),
         Col::Category => (
             t.category.clone().unwrap_or_else(|| "—".to_owned()),
             15.,
@@ -532,8 +551,9 @@ pub(crate) fn cell_text_of(
         Col::Seeding if t.seeding_secs > 0 => (coarse_duration(t.seeding_secs), 0.),
         Col::Limits => (limits(t), 0.),
         Col::Tags | Col::Left | Col::Seeding | Col::Folder => ("—".to_owned(), 0.),
-        Col::Size => (bytes(size_of(t)), 0.),
-        Col::Progress => (progress_text(t), 36.),
+        Col::Size => (size_text(t), 0.),
+        // The gaps and a bar long enough to compare with the others.
+        Col::Progress => (progress_text(t), 64.),
         Col::Status => (status.to_owned(), 19.),
         Col::Seeds => (pair(seeds(t)), 0.),
         Col::Peers => {
@@ -572,8 +592,24 @@ fn content_color(c: ContentHint, p: &Palette) -> (gpui_kit::Hsla, &'static str) 
     }
 }
 
-/// The name's icon and the gap after it.
-const ICON_ROOM: f32 = 20. + 8.;
+/// About what the two lines of hints over an empty table take, and the least its title, its words
+/// and its button do.
+const HINTS_H: f32 = 112.;
+const EMPTY_H: f32 = 146.;
+
+/// Between a figure and its unit.
+const UNIT_GAP: f32 = 4.;
+
+/// How many of the longest texts of a column are measured to fit it.
+const LONGEST: usize = 80;
+
+/// The square of the name's icon, and with the gap after it.
+fn type_px() -> f32 {
+    size::part(20., 16.)
+}
+fn icon_room() -> f32 {
+    type_px() + 8.
+}
 
 /// A 20 px square tinted softly with what the content is: its icon in the same colour. The
 /// category has a column of its own.
@@ -585,8 +621,8 @@ fn type_icon(t: &Torrent, p: &Palette) -> Div {
     };
     div()
         .flex_shrink_0()
-        .size(px(20.))
-        .rounded(theme::r(6.))
+        .size(px(type_px()))
+        .rounded(theme::r(size::part(6., 4.)))
         .flex()
         .items_center()
         .justify_center()
@@ -599,7 +635,7 @@ fn tag_chip(tag: &str, p: &Palette) -> Div {
     div()
         .flex_shrink_0()
         .px(px(6.))
-        .h(px(18.))
+        .h(px(size::part(18., 15.)))
         .flex()
         .items_center()
         .rounded(theme::r(5.))
@@ -616,7 +652,7 @@ fn name_cut(name: &str, room: f32, window: &mut Window) -> bool {
     if name.chars().count() as f32 * size * 0.25 < room {
         return false;
     }
-    ui::text_w(window, name, size) > room
+    ui::figures_w(window, name, size) > room
 }
 
 /// `.t-chip.t-air`: a torrent going out through TorrentVPN right now.
@@ -624,7 +660,7 @@ fn air_chip(p: &Palette) -> Div {
     div()
         .flex_shrink_0()
         .px(px(6.))
-        .h(px(18.))
+        .h(px(size::part(18., 15.)))
         .flex()
         .items_center()
         .rounded(theme::r(5.))
@@ -658,8 +694,9 @@ fn row_line(it: Item, hash: &str, view: &gpui_kit::WeakEntity<ClassicView>) -> P
 
 impl ClassicView {
     /// The steady order and the "#" numbers, worked out again only when the set, a state or
-    /// the queue changes (or every few seconds for orders that follow speeds).
-    pub(super) fn reorder(&mut self, f: &Frame, now: u64) {
+    /// the queue changes (or every few seconds for orders that follow speeds). While the rows are
+    /// `held` only what somebody asked for moves them.
+    pub(super) fn reorder(&mut self, f: &Frame, held: bool, now: u64, cx: &gpui_kit::App) {
         let refs = &f.all;
         let by = if self.sort.col.steady() {
             SortKey::State
@@ -674,7 +711,6 @@ impl ClassicView {
             // Edits of what the rows are gathered by; the days turn with the hour.
             if group != GroupBy::None {
                 (now / 3600).hash(&mut h);
-                (lang() as u8).hash(&mut h);
                 for t in refs {
                     (t.state as u8).hash(&mut h);
                     groups::stamp(group, t, &mut h);
@@ -682,9 +718,38 @@ impl ClassicView {
             }
             h.finish()
         };
-        let key = (f.scope, self.sort, group, stamp);
-        if self.order_for == Some(key) {
+        let set = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::hash::DefaultHasher::new();
+            for t in refs {
+                t.info_hash.hash(&mut h);
+            }
+            h.finish()
+        };
+        let key = calm::For {
+            asked: (f.scope, self.sort, group, lang()),
+            set,
+            values: stamp,
+        };
+        let by_queue = self.by_queue(cx).is_some();
+        let mut stale = key.stale(self.order_for.as_ref(), held);
+        if !stale && by_queue && self.order_for.is_some_and(|was| was.values != stamp) {
+            // It is held, but a place in the queue is what somebody asked for just now.
+            let now = queue::line(refs).into_iter().map(|t| t.info_hash.as_str());
+            stale = calm::queue_moved(&self.hand.queue_was, now);
+        }
+        if !stale {
             return;
+        }
+        // Who moves by the keys keeps the row in sight when it takes another place.
+        if self.kbd && f.selected.as_deref().is_some_and(|h| self.in_sight(h)) {
+            self.scrolled_to = None;
+        }
+        self.hand.queue_was.clear();
+        if by_queue {
+            self.hand
+                .queue_was
+                .extend(queue::line(refs).into_iter().map(|t| t.info_hash.clone()));
         }
         let base = sorted_in(refs, f.scope, SortKey::State);
         self.numbers = base
@@ -729,6 +794,7 @@ impl ClassicView {
         cx: &mut Context<Self>,
     ) {
         self.kbd = false;
+        self.typed.clear();
         window.focus(&self.table_focus, cx);
         let mods = ev.modifiers();
         self.model.update(cx, |m, cx| {
@@ -774,7 +840,47 @@ impl ClassicView {
         self.select_at(i, extend, cx);
     }
 
+    /// Page Up and Page Down: as many rows as the table shows, less the one that stays in sight.
+    fn page(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let high = self.scroll.bounds().size.height.as_f32();
+        let by = ((high / size::row()) as usize).saturating_sub(1).max(1);
+        let last = self.rows.len() - 1;
+        let i = self.cur_index(cx).map_or(0, |i| {
+            if down { (i + by).min(last) } else { i.saturating_sub(by) }
+        });
+        self.select_at(i, extend, cx);
+    }
+
+    /// A letter typed over the table: on to the name that begins with what was typed (`jump`).
+    fn type_letter(&mut self, letter: &str, cx: &mut Context<Self>) {
+        let typed = self.typed.push(letter, std::time::Instant::now()).to_owned();
+        let m = self.model.read(cx);
+        let names: HashMap<&str, &str> = m
+            .list_torrents()
+            .into_iter()
+            .map(|t| (t.info_hash.as_str(), t.name.as_str()))
+            .collect();
+        let shown: Vec<&str> = self
+            .rows
+            .iter()
+            .map(|h| names.get(h.as_str()).copied().unwrap_or_default())
+            .collect();
+        let to = jump::find(shown.iter().copied(), self.cur_index(cx), &typed);
+        if let Some(i) = to {
+            self.go_to(i, false, cx);
+        }
+    }
+
+    /// The keys go to row `i`; a name being typed is over.
     pub(super) fn select_at(&mut self, i: usize, extend: bool, cx: &mut Context<Self>) {
+        self.typed.clear();
+        self.go_to(i, extend, cx);
+    }
+
+    fn go_to(&mut self, i: usize, extend: bool, cx: &mut Context<Self>) {
         self.kbd = true;
         if let Some(h) = self.rows.get(i) {
             self.model
@@ -806,6 +912,7 @@ impl ClassicView {
         let Some(t) = m.torrent(&hash).cloned() else {
             return;
         };
+        let row = hash.clone();
         // The row's own network: in the merged list it may not be the open one.
         let mut entries = row_menu(&t, t.kind);
         // The pane says it all about this one already: its details can only go to a window.
@@ -824,7 +931,7 @@ impl ClassicView {
         let filing = [
             self.category_pop(&targets, cx),
             self.tags_pop(&targets, cx),
-            self.limits_pop(&targets),
+            self.limits_pop(&targets, cx),
         ];
         let seps = entries.iter().filter(|e| matches!(e, Entry::Sep)).count();
         let lines = (entries.len() - seps + filing.len() - 1, seps);
@@ -869,20 +976,22 @@ impl ClassicView {
             menu.min_w(px(232.))
         });
         self.show_menu(menu, at, None, lines, pop::MENU, by_keys, window, cx);
+        if let Some(m) = &mut self.row_menu {
+            m.row = Some(row);
+        }
     }
 
     // ---- the columns' arrangement ------------------------------------------------------------
 
-    /// A double click on a column's edge: as wide as the widest of its cells and its header.
-    fn fit_column(&mut self, c: Col, window: &mut Window, cx: &mut Context<Self>) {
-        if c == Col::Name {
-            return;
-        }
+    /// A double click on a column's edge, and «Подогнать» of the header's menu: each of `cols` as
+    /// wide as the widest of its cells and its header. The name takes what is left; one column
+    /// alone does not push it under its least.
+    fn fit_columns(&mut self, cols: &[Col], window: &mut Window, cx: &mut Context<Self>) {
         let measure = |text: &str, size: f32, window: &mut Window| -> f32 {
             if text.is_empty() {
                 return 0.;
             }
-            let mut font = gpui_kit::font(theme::font_text());
+            let mut font = theme::font_of(theme::font_text());
             font.features = theme::tnum();
             let run = TextRun {
                 len: text.len(),
@@ -898,26 +1007,32 @@ impl ClassicView {
                 .width
                 .as_f32()
         };
-        let head = measure(c.label(), 11.5, window) + 15.;
         let p = theme::colors(cx);
-        let m = self.model.read(cx);
-        let rows: Vec<Torrent> = m.torrents_of(m.mode).into_iter().cloned().collect();
-        let mut w = head;
-        for t in &rows {
-            let (text, extra) = cell_text_of(&self.numbers, c, t, &ui::state_text(t, &look_of(t, &p)));
-            w = w.max(measure(&text, 12.5, window) + extra);
-        }
-        // Measured at the design's text size: the layout's widths are, and grow with the
-        // user's text size when drawn.
-        let w = (w + 4.).ceil();
         let l = self.layout(cx);
-        let cols = l.fit(self.table_w / ui::text_scale());
-        let room = cols
-            .iter()
-            .find(|x| x.0 == Col::Name)
-            .map_or(0., |x| x.1 - NAME_MIN);
-        let w = w.min(l.width_of(c) + room.max(0.));
-        self.edit_layout(cx, |l| l.set_width(c, w));
+        let now = l.fit_words(self.table_w / ui::text_scale(), self.status_need);
+        let drawn = |c: Col| now.iter().find(|x| x.0 == c).map(|x| x.1);
+        let room = drawn(Col::Name).map_or(0., |w| (w - NAME_MIN).max(0.));
+        let mut widths = Vec::new();
+        for &c in cols.iter().filter(|c| **c != Col::Name) {
+            let m = self.model.read(cx);
+            let mut texts: Vec<(String, f32)> = m
+                .list_torrents()
+                .into_iter()
+                .map(|t| cell_text_of(&self.numbers, c, t, &ui::state_text(t, &look_of(t, &p))))
+                .collect();
+            // The widest is among the longest: thousands of rows are not measured for it.
+            texts.sort_by_key(|x| std::cmp::Reverse(x.0.chars().count()));
+            texts.dedup();
+            let mut w = measure(c.label(), 11.5, window) + 15.;
+            for (text, extra) in texts.iter().take(LONGEST) {
+                w = w.max(measure(text, 12.5, window) + extra);
+            }
+            // Measured at the design's text size: the layout's widths are, and grow with the
+            // user's text size when drawn.
+            let w = (w + 4.).ceil();
+            widths.push((c, if cols.len() == 1 { w.min(drawn(c).unwrap_or_else(|| l.width_of(c)) + room) } else { w }));
+        }
+        self.edit_layout(cx, |l| widths.into_iter().for_each(|(c, w)| l.set_width(c, w)));
     }
 
     /// While a header is dragged, the one under the pointer takes it before or after itself.
@@ -948,57 +1063,8 @@ impl ClassicView {
         }
     }
 
-    /// «Столбцы ›», in four groups: what the header's menu and the table's view offer.
-    pub(super) fn column_pops(&self, cx: &gpui_kit::App) -> Vec<Pop> {
-        let l = self.layout(cx);
-        let names = [
-            (L("Download", "Загрузка"), "download"),
-            (L("Network", "Сеть"), "network"),
-            (L("Seeding and dates", "Раздача и даты"), "calendar"),
-            (L("Labels and place", "Метки и место"), "tag"),
-        ];
-        layout::Column::GROUPS
-            .iter()
-            .zip(names)
-            .map(|(cols, (name, icon))| {
-                let items = cols
-                    .iter()
-                    .map(|&c| {
-                        Pop::check(c.name(), !l.hidden.contains(&c), false, move |this, _, cx| {
-                            this.edit_layout(cx, |l| l.toggle_column(c))
-                        })
-                    })
-                    .collect();
-                Pop::sub(name, icon, items)
-            })
-            .collect()
-    }
-
-    /// Whether columns that do not fit step aside or the table scrolls sideways.
-    pub(super) fn wide_pop(&self, cx: &gpui_kit::App) -> Pop {
-        Pop::check(
-            L("Scroll sideways, hide nothing", "Прокручивать вбок, а не прятать"),
-            self.layout(cx).wide,
-            false,
-            |this, _, cx| this.edit_layout(cx, |l| l.wide = !l.wide),
-        )
-    }
-
-    /// «Группировка ›».
-    pub(super) fn group_pop(&self, cx: &gpui_kit::App) -> Pop {
-        let now = self.layout(cx).group;
-        let items = GroupBy::ALL
-            .into_iter()
-            .map(|g| {
-                Pop::check(g.name(), now == g, false, move |this, _, cx| {
-                    this.edit_layout(cx, |l| l.group = g)
-                })
-            })
-            .collect();
-        Pop::sub(L("Group rows", "Группировка"), "rows", items)
-    }
-
-    /// The header's menu: the columns to show, fitting and resetting them.
+    /// The header's menu: the column pressed first, then the columns and the look of the rows
+    /// (`arrange`, as in «Вид» of the menu bar).
     fn header_menu(
         &mut self,
         on: Option<Col>,
@@ -1006,24 +1072,31 @@ impl ClassicView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut items = vec![Pop::Title(L("Columns", "Колонки"))];
-        items.extend(self.column_pops(cx));
-        items.push(self.wide_pop(cx));
-        items.push(Pop::Sep);
-        items.push(self.group_pop(cx));
-        items.push(Pop::Sep);
+        let table = self.table_now(cx);
+        let mut items = Vec::new();
         if let Some(c) = on.filter(|c| *c != Col::Name) {
             items.push(Pop::item(
-                format!("{} {}", L("Fit", "Подогнать"), ui::quoted(c.label())),
-                Some("columns-3"),
-                move |this, window, cx| this.fit_column(c, window, cx),
-            ));
-            items.push(Pop::item(
-                format!("{} {}", L("Hide", "Скрыть"), ui::quoted(c.label())),
+                Lf!("Hide {column}", "Скрыть {column}", column = ui::quoted(c.label())),
                 Some("eye-off"),
                 move |this, _, cx| this.edit_layout(cx, |l| l.toggle_column(c)),
             ));
+            items.push(Pop::item(
+                Lf!("Fit {column}", "Подогнать {column}", column = ui::quoted(c.label())),
+                Some("columns-3"),
+                move |this, window, cx| this.fit_columns(&[c], window, cx),
+            ));
         }
+        items.push(Pop::item(
+            L("Fit all the columns", "Подогнать все колонки"),
+            Some("table-2"),
+            |this, window, cx| {
+                let shown: Vec<Col> = this.layout(cx).shown();
+                this.fit_columns(&shown, window, cx)
+            },
+        ));
+        items.push(Pop::Sep);
+        items.extend([table.columns(), table.rows(), table.groups()].map(arrange::Node::pop));
+        items.push(Pop::Sep);
         items.push(Pop::item(
             L("Reset the columns", "Сбросить колонки"),
             Some("rotate-ccw"),
@@ -1054,9 +1127,10 @@ impl ClassicView {
         let s = ui::text_scale();
         let mut head = div()
             .id("cl-head")
+            .debug_selector(|| "cl-head".to_owned())
             .relative()
             .flex_shrink_0()
-            .h(px(head_height()))
+            .h(px(size::head()))
             .flex()
             .items_center()
             .gap(px(GAP))
@@ -1132,6 +1206,10 @@ impl ClassicView {
                 })
                 .child(c.label())
                 .children(arrow)
+                // A short name says its long one («Рейт.», «#»).
+                .when(c.name() != c.label() && self.row_menu.is_none(), |d| {
+                    d.tooltip(ui::tip(c.name()))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let s = this.sort.click(c);
                     this.sort = s;
@@ -1174,7 +1252,8 @@ impl ClassicView {
             ClassicLayout::dividers(cols)
         };
         for (i, d) in edges.into_iter().enumerate() {
-            let start_w = self.layout_width(d.col, cx);
+            // From the width it is drawn at: a narrow window may have made it narrower.
+            let start_w = cols.iter().find(|x| x.0 == d.col).map_or(0., |x| x.1) / s;
             let grip = drag::grip(
                 SharedString::from(format!("cl-th-edge-{i}")),
                 true,
@@ -1196,13 +1275,13 @@ impl ClassicView {
             .on_drag(ColumnResize, |_, _, _, cx| cx.new(|_| gpui_kit::EmptyView))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if ev.click_count() == 2 {
-                    this.fit_column(d.col, window, cx);
+                    this.fit_columns(&[d.col], window, cx);
                 }
             }))
-            .tooltip(ui::tip(L(
+            .when(self.row_menu.is_none(), |d| d.tooltip(ui::tip(L(
                 "Drag to resize · double click to fit",
-                "Перетащите, чтобы изменить ширину · двойной щелчок — по содержимому",
-            )));
+                "Перетащите, чтобы изменить ширину · двойной щелчок подгонит по содержимому",
+            ))));
             head = head.child(grip);
         }
 
@@ -1223,10 +1302,6 @@ impl ClassicView {
             }
         }
         head.into_any_element()
-    }
-
-    fn layout_width(&self, c: Col, cx: &gpui_kit::App) -> f32 {
-        self.model.read(cx).prefs.layout.classic.width_of(c)
     }
 
     /// One row. The hover fades; the selection and the cursor's mark do not: rows are picked a
@@ -1262,14 +1337,10 @@ impl ClassicView {
             0.
         };
         let lk = look_of(t, p);
-        let share = share_of(t).0;
         // New data shows as it comes: a bar gliding after every update kept the table moving.
-        let shown = if crate::present::share_unknown(t) { 0. } else { share as f32 };
+        let shown = share_shown(t).unwrap_or(0.) as f32;
         let err = t.state == StateName::Error;
         let muted = |s: String| div().text_color(p.text_3).child(s);
-        let num = |s: String, zero: bool| {
-            if zero { muted(s) } else { div().child(s) }
-        };
         let running = matches!(t.state, StateName::Downloading | StateName::Seeding);
 
         let mut row = div()
@@ -1277,7 +1348,8 @@ impl ClassicView {
             .debug_selector(|| format!("torrent-row-{h}"))
             .relative()
             .flex_shrink_0()
-            .h(px(theme::row_h(row_height())))
+            .h(px(size::row()))
+            .when(size::tight(), |d| d.line_height(px(size::row() - 3.)))
             .font_features(theme::tnum())
             .flex()
             .items_center()
@@ -1286,6 +1358,7 @@ impl ClassicView {
             .border_b_1()
             .border_color(p.line)
             .when(odd, |d| d.bg(p.text.opacity(if p.dark { 0.022 } else { 0.026 })))
+            .when(self.hand.held.has(&h), |d| d.opacity(0.4))
             .child(
                 div()
                     .absolute()
@@ -1338,7 +1411,7 @@ impl ClassicView {
                         && t.state == StateName::Seeding
                         && (t.up_bps > 0 || t.peers_connected > 0);
                     // A name cut short shows in full under the pointer.
-                    let room = w - ICON_ROOM - if live_air { 56. } else { 0. };
+                    let room = w - icon_room() - if live_air { 56. } else { 0. };
                     let cut = name_cut(&t.name, room, window);
                     div()
                         .flex_1()
@@ -1369,16 +1442,12 @@ impl ClassicView {
                         )
                         .into_any_element()
                 }
-                Col::Size => div().child(bytes(size_of(t))).into_any_element(),
+                Col::Size => self.amount((c, &h), size_text(t), w, p, window),
                 Col::Progress => {
-                    // A finished, stopped torrent's bar is paler: the fill as it shows over the
-                    // track, so its figure's ink is chosen against what is really there.
-                    let fill = if lk.dim {
-                        mix(lk.color, tk.track, 0.55)
-                    } else {
-                        lk.color
-                    };
-                    ui::progress(shown, progress_text(t), fill, w, p).into_any_element()
+                    let ink = ui::bar_ink(lk.color, lk.dim, shown);
+                    ui::progress(shown, progress_text(t), ink, w, window, p)
+                        .debug_selector(|| format!("cl-progress-{h}"))
+                        .into_any_element()
                 }
                 Col::Status => div()
                     .flex()
@@ -1416,7 +1485,7 @@ impl ClassicView {
                         let cut = if text == lk.word {
                             name_cut(&text, room, window)
                         } else {
-                            ui::text_w(window, &text, theme::fs(12.5).as_f32()) > room
+                            ui::figures_w(window, &text, theme::fs(12.5).as_f32()) > room
                         };
                         let shown = if cut { lk.word.to_owned() } else { text.clone() };
                         div()
@@ -1438,41 +1507,20 @@ impl ClassicView {
                         let (n, s) = leeches(t);
                         (Some(n), s)
                     };
-                    if running || v.0.is_some_and(|n| n > 0) {
+                    // A file from a link (issue #46) has none.
+                    if t.direct.is_none() && (running || v.0.is_some_and(|n| n > 0)) {
                         div().child(pair(v)).into_any_element()
                     } else {
                         muted("—".into()).into_any_element()
                     }
                 }
-                Col::Down => num(
-                    if running {
-                        speed(t.down_bps)
-                    } else {
-                        "—".into()
-                    },
-                    t.down_bps == 0,
-                )
-                .into_any_element(),
-                Col::Up => num(
-                    if running {
-                        speed(t.up_bps)
-                    } else {
-                        "—".into()
-                    },
-                    t.up_bps == 0,
-                )
-                .into_any_element(),
+                Col::Down | Col::Up => {
+                    let bps = if c == Col::Down { t.down_bps } else { t.up_bps };
+                    self.amount((c, &h), speed(if running { bps } else { 0 }), w, p, window)
+                }
                 Col::Eta => match eta(t) {
                     Some(s) => {
-                        // As the details pane says it; a column too narrow for both units
-                        // keeps the larger one.
-                        let full = crate::format::eta(s);
-                        let size = theme::fs(12.5).as_f32();
-                        if ui::text_w(window, &full, size) <= w {
-                            div().child(full).into_any_element()
-                        } else {
-                            div().child(coarse_duration(s)).into_any_element()
-                        }
+                        div().min_w_0().truncate().child(eta_in(s, w, window)).into_any_element()
                     }
                     None => muted(no_eta(t).into()).into_any_element(),
                 },
@@ -1501,14 +1549,14 @@ impl ClassicView {
                     .gap(px(4.))
                     .children(t.tags.iter().map(|x| tag_chip(x, p)))
                     .into_any_element(),
+                Col::Left | Col::Downloaded | Col::Uploaded => {
+                    self.amount((c, &h), cell_text_of(&self.numbers, c, t, "").0, w, p, window)
+                }
                 Col::Tags
                 | Col::Tracker
                 | Col::Folder
                 | Col::Added
                 | Col::Finished
-                | Col::Left
-                | Col::Downloaded
-                | Col::Uploaded
                 | Col::Seeding
                 | Col::Limits => {
                     let text = cell_text_of(&self.numbers, c, t, "").0;
@@ -1521,7 +1569,7 @@ impl ClassicView {
                         .into_any_element()
                 }
                 Col::TrackerStatus => tracker_cell(t, p).into_any_element(),
-                Col::Day => match day_chart(t, 16., p) {
+                Col::Day => match day_chart(t, size::part(16., 13.), p) {
                     Some(chart) => chart.w_full().into_any_element(),
                     None => muted("—".into()).into_any_element(),
                 },
@@ -1540,15 +1588,13 @@ impl ClassicView {
             });
         }
         let (h1, h2, h3) = (h.clone(), h.clone(), h.clone());
-        // Dragged to a category or a tag of the sidebar, with the other picked ones.
+        // Dragged to a category or a tag of the sidebar, or to another place in the queue, with
+        // the other picked ones.
         let (name, model) = (t.name.clone(), self.model.clone());
         row = row.on_drag(RowsMove(h.clone()), move |v, at, _, cx| {
             let n = row_actions::targets(model.read(cx), Some(&v.0)).len();
             let label = if n > 1 {
-                match lang() {
-                    Lang::En => format!("{n} torrents"),
-                    Lang::Ru => format!("Раздач: {n}"),
-                }
+                Lf!("{n} torrents", "Раздач: {n}")
             } else if name.chars().count() > 40 {
                 name.chars().take(39).chain(['…']).collect()
             } else {
@@ -1556,7 +1602,7 @@ impl ClassicView {
             };
             drag::Ghost::new(label, Some("layers"), at, cx)
         });
-        row.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+        row.children(self.grip(t, p, cx)).on_hover(cx.listener(move |this, on: &bool, _, cx| {
             if *on {
                 this.hovered = Some(h1.clone());
             } else if this.hovered.as_deref() == Some(h1.as_str()) {
@@ -1578,6 +1624,51 @@ impl ClassicView {
         .into_any_element()
     }
 
+    /// A size or a speed: its unit in a place of one width, so that the figures of a column end in
+    /// one line («1,3» over «922»), whatever stands after them. One without a unit is a dash.
+    fn amount(
+        &self,
+        (c, hash): (Col, &str),
+        text: String,
+        w: f32,
+        p: &Palette,
+        window: &mut Window,
+    ) -> AnyElement {
+        let Some((figure, unit)) = text.split_once('\u{a0}') else {
+            return div().text_color(p.text_3).child(text).into_any_element();
+        };
+        let slot = if unit.contains('/') { self.units.1 } else { self.units.0 };
+        let size = theme::fs(12.5);
+        let figure_w = crate::views::tablo::figures_width(window, figure, size, FontWeight::NORMAL);
+        if figure_w + slot > w {
+            // A column made narrower than its figures: cut at the end, never at the front.
+            return div().min_w_0().truncate().child(text).into_any_element();
+        }
+        div()
+            .flex()
+            .child(figure.to_owned())
+            .child(
+                div()
+                    .debug_selector(|| format!("cl-unit-{c:?}-{hash}"))
+                    .flex_shrink_0()
+                    .w(px(slot))
+                    .pl(px(UNIT_GAP))
+                    .child(unit.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    /// How wide the place of a unit is: of a size, of a speed. The widest there is, once a frame.
+    fn unit_slots(window: &mut Window) -> (f32, f32) {
+        let units = &crate::format::units()[..5];
+        let size = theme::fs(12.5).as_f32();
+        let widest = |after: &str, window: &mut Window| {
+            let one = |u: &&str| ui::figures_w(window, &format!("{u}{after}"), size);
+            units.iter().map(one).fold(0., f32::max).ceil() + UNIT_GAP
+        };
+        (widest("", window), widest(L("/s", "/с"), window))
+    }
+
     /// The buttons over the end of the name while the pointer is on the row: pause or start,
     /// the folder, the player. They lie over the name, so nothing moves under the pointer.
     fn row_tools(&self, t: &Torrent, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1589,7 +1680,8 @@ impl ClassicView {
             div()
                 .id(SharedString::from(format!("cl-rt-{what}-{h}")))
                 .debug_selector(|| format!("row-tool-{what}"))
-                .size(px(22.))
+                .h(px(size::part(22., 16.)))
+                .w(px(22.))
                 .rounded(theme::r(5.))
                 .flex()
                 .items_center()
@@ -1628,8 +1720,8 @@ impl ClassicView {
             .flex()
             .items_center()
             .gap(px(1.))
-            .p(px(1.))
-            .rounded(theme::r(7.))
+            .p(px(size::part(1., 0.)))
+            .rounded(theme::r(size::part(7., 5.)))
             .bg(p.menu)
             .border_1()
             .border_color(p.line_2)
@@ -1659,7 +1751,11 @@ impl ClassicView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let picture = window.viewport_size().height.as_f32() >= hints::SHORT_WINDOW;
+        let picture = crate::chrome::room(window).height.as_f32() >= hints::SHORT_WINDOW;
+        // The button whole in the smallest window too: the words go first, the pane under the table
+        // says each of the ways at length.
+        let s = ui::text_scale();
+        let words = self.table_h - HINTS_H * s.max(1.) >= EMPTY_H * s;
         let air = self.model.read(cx).air_on();
         // One list: what it is empty of is torrents, not downloads.
         let one = self.model.read(cx).merged();
@@ -1721,15 +1817,15 @@ impl ClassicView {
                     .text_color(p.text)
                     .child(title),
             )
-            .child(
+            .children(words.then(|| {
                 div()
                     .max_w(px(420.))
                     .text_center()
                     .text_size(theme::fs(12.5))
                     .line_height(theme::fs(18.))
                     .text_color(p.text_2)
-                    .child(text),
-            )
+                    .child(text)
+            }))
             .child(
                 ui::tool_button(
                     "cl-empty-add",
@@ -1743,6 +1839,7 @@ impl ClassicView {
                     true,
                     p,
                 )
+                .debug_selector(|| "cl-empty-add".to_owned())
                 // The button's hit area reaches 4 px above its face: this leaves the face
                 // where it was.
                 .mt(px(0.))
@@ -1762,47 +1859,23 @@ impl ClassicView {
             .into_any_element()
     }
 
-    /// Nothing passes the filters: what hides the torrents, and the way back to all of them.
-    fn render_none(&self, f: &Frame, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        // The filters at work, in the sidebar's and the search box's words.
-        let mut on: Vec<String> = Vec::new();
-        if self.status != super::Status::All {
-            on.push(ui::quoted(self.status.label()));
-        }
-        if let Some(c) = &self.category {
-            on.push(ui::quoted(if c.is_empty() {
-                L("No category", "Без категории")
-            } else {
-                c
-            }));
-        }
-        if let Some(x) = &self.tag {
-            on.push(ui::quoted(if x.is_empty() {
-                L("No tags", "Без меток")
-            } else {
-                x
-            }));
-        }
-        if let Some(x) = &self.folder {
-            on.push(ui::quoted(x));
-        }
-        if let Some(t) = &self.tracker {
-            on.push(ui::quoted(&t.label()));
-        }
-        let q = f.search.trim();
-        if !q.is_empty() {
-            on.push(format!("{} {}", L("search", "поиск"), ui::quoted(q)));
-        }
-        let how = if on.is_empty() {
-            L(
-                "The filters hide every torrent of this network.",
-                "Фильтры скрывают все раздачи этой сети.",
-            )
-            .to_owned()
-        } else {
-            format!("{} {}.", L("Filters:", "Фильтры:"), on.join(" · "))
+    /// Nothing passes the filters: the way back to all of them. What they are is said over the
+    /// table (`filters`), and here where one alone has no line there.
+    fn render_none(
+        &self,
+        f: &Frame,
+        parts: &[filters::Part],
+        said: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let names = |cx: &gpui_kit::App| -> Vec<String> {
+            let m = self.model.read(cx);
+            parts.iter().map(|x| x.label(m)).collect()
         };
-        let all = f.all.len();
+        let how = (!said && !parts.is_empty())
+            .then(|| Lf!("Filter: {names}", "Фильтр: {names}", names = names(cx).join(" · ")));
+        let all = f.whole;
         let content = div()
             .flex_1()
             .flex()
@@ -1834,35 +1907,26 @@ impl ClassicView {
                         "Под фильтры ничего не подходит",
                     )),
             )
-            .child(
+            .children(how.map(|how| {
                 div()
                     .max_w(px(440.))
                     .text_center()
                     .text_size(theme::fs(12.5))
                     .line_height(theme::fs(18.))
                     .text_color(p.text_2)
-                    .child(how),
-            )
+                    .child(how)
+            }))
             .child(
                 ui::tool_button(
                     "cl-reset-filters",
                     ui::Btn::Outline,
                     "funnel-x",
-                    Some(&format!(
-                        "{} ({all})",
-                        L("Show all torrents", "Показать все раздачи")
-                    )),
+                    Some(&Lf!("Show all torrents ({all})", "Показать все раздачи ({all})")),
                     true,
                     p,
                 )
                 .mt(px(0.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.clear_filters();
-                    this.net = None;
-                    this.model
-                        .update(cx, |m, cx| m.set_search(String::new(), cx));
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))),
             );
         anim::fade_in(content, "cl-none-in", motion::POP_IN).into_any_element()
     }
@@ -1889,7 +1953,15 @@ impl ClassicView {
         } else {
             self.table_w
         };
-        let fit = l.fit(full_w / s);
+        self.status_need = match self.tally(f.scope, &p, cx) {
+            Some(t) => {
+                let size = theme::fs(12.5).as_f32();
+                let words = t.words.iter().map(|w| ui::figures_w(window, w, size));
+                ((words.fold(0., f32::max) + 16. + 6. + 2.) / s).ceil()
+            }
+            None => 0.,
+        };
+        let fit = l.fit_words(full_w / s, self.status_need);
         let others: f32 = fit
             .iter()
             .filter(|x| x.0 != Col::Name)
@@ -1916,7 +1988,7 @@ impl ClassicView {
                 && let Some(i) = f.rows.iter().position(|t| &t.info_hash == sel)
                 && let Some(i) = groups::line_of(&f.lines, i)
             {
-                let h = theme::row_h(row_height());
+                let h = size::row();
                 // The first row of a group shows with its heading.
                 if i > 0 && matches!(f.lines[i - 1], Line::Head(_)) {
                     crate::views::list::viewport::Rows::reveal(&self.scroll, i - 1, h);
@@ -1926,6 +1998,10 @@ impl ClassicView {
             self.scrolled_to = f.selected.clone();
         }
 
+        self.aim(&f.rows, &f.lines, &f.all, cx);
+        self.units = Self::unit_slots(window);
+        let parts = self.filter_parts(&f.search);
+        let line = self.render_filters(f, &parts, &p, cx);
         let body: AnyElement = if !f.ready {
             div()
                 .flex_1()
@@ -1940,7 +2016,7 @@ impl ClassicView {
         } else if f.all.is_empty() {
             self.render_empty(f.mode, &p, window, cx)
         } else if f.lines.is_empty() {
-            self.render_none(f, &p, cx)
+            self.render_none(f, &parts, line.is_some(), &p, cx)
         } else {
             let mut list = div()
                 .id("cl-rows")
@@ -1952,7 +2028,7 @@ impl ClassicView {
                 .track_scroll(&self.scroll)
                 .flex()
                 .flex_col();
-            let shown = crate::views::list::viewport::Rows::new(&self.scroll, f.lines.len(), theme::row_h(row_height()), window);
+            let shown = crate::views::list::viewport::Rows::new(&self.scroll, f.lines.len(), size::row(), window);
             list = list.children(shown.before());
             for &line in &f.lines[shown.range.clone()] {
                 let i = match line {
@@ -1976,13 +2052,34 @@ impl ClassicView {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(list.children(shown.after()))
+                .child(list.children(shown.after()).child(
+                    // The empty place under the rows: a press there lets several picked ones go.
+                    div()
+                        .id("cl-void")
+                        .debug_selector(|| "cl-void".to_owned())
+                        .flex_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                if !ev.modifiers.modified() && !this.model.read(cx).picked.is_empty() {
+                                    this.set_picked(Vec::new(), cx);
+                                }
+                            }),
+                        ),
+                ))
+                .children(self.landing(p.blue))
                 .when(!l.wide, |d| {
                     d.children(crate::views::dialogs::scroll_thumb(&self.scroll, p.line_2))
                 })
                 .into_any_element()
         };
-        let head = self.render_head(&cols, &p, window, cx);
+        // Nothing to sort and nothing under the names: an empty list has no header.
+        let bare = f.ready && f.whole == 0;
+        let head = if bare {
+            div().into_any_element()
+        } else {
+            self.render_head(&cols, &p, window, cx)
+        };
         let table: AnyElement = if l.wide && !f.lines.is_empty() {
             self.render_wide(full_w, head, body, &p)
         } else {
@@ -1998,7 +2095,8 @@ impl ClassicView {
 
         div()
             .id("cl-table")
-            .key_context(LIST)
+            .debug_selector(|| "cl-table".into())
+            .key_context(TABLE_KEYS)
             .track_focus(&self.table_focus)
             .flex_1()
             .min_w_0()
@@ -2007,11 +2105,23 @@ impl ClassicView {
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.kbd = false;
+                    this.hand.press(ev.position);
                     window.focus(&this.table_focus, cx);
                 }),
             )
+            // Before the row's own buttons, which keep the press to themselves.
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.hand_off(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.hand_off(cx)))
+            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _, _| {
+                this.hand.moves(ev.pressed_button.is_some());
+            }))
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<RowsMove>, _, cx| {
+                let (row, at) = (ev.drag(cx).0.clone(), ev.event.position);
+                this.drag_moves(&row, at, ev.bounds.contains(&at), cx);
+            }))
+            .on_drop(cx.listener(|this, row: &RowsMove, window, cx| this.drag_ends(&row.0, window, cx)))
             .on_action(
                 cx.listener(|this, _: &tablo::SelectPrev, _, cx| this.step(false, false, cx)),
             )
@@ -2045,10 +2155,29 @@ impl ClassicView {
                     this.open_row(h, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &PagePrev, _, cx| this.page(false, false, cx)))
+            .on_action(cx.listener(|this, _: &PageNext, _, cx| this.page(true, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPagePrev, _, cx| this.page(false, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageNext, _, cx| this.page(true, true, cx)))
+            // Letters no shortcut took go to a name.
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if !this.table_focus.is_focused(window) {
+                    return;
+                }
+                if let Some(letter) = jump::letter(&ev.keystroke) {
+                    cx.stop_propagation();
+                    this.type_letter(&letter, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &tablo::ToggleRow, window, cx| {
                 // A button in a row has the focus: the key presses that.
                 if !this.table_focus.is_focused(window) {
                     cx.propagate();
+                    return;
+                }
+                // Inside a name being typed it is a space.
+                if this.typed.typing(std::time::Instant::now()) {
+                    this.type_letter(" ", cx);
                     return;
                 }
                 let t = this
@@ -2065,7 +2194,7 @@ impl ClassicView {
                 let at = crate::views::list::viewport::Rows::under(
                     &this.scroll,
                     groups::line_of(&this.lines, i).unwrap_or(i),
-                    theme::row_h(row_height()),
+                    size::row(),
                 );
                 this.open_row_menu(h, at, true, window, cx);
             }))
@@ -2073,7 +2202,13 @@ impl ClassicView {
                 let all = this.rows.clone();
                 this.set_picked(all, cx);
             }))
-            .on_action(cx.listener(|this, _: &tablo::ClearPicked, _, cx| {
+            .on_action(cx.listener(|this, _: &tablo::ClearPicked, window, cx| {
+                if this.hand.held.let_go() {
+                    // Esc lets go of the drag, and of nothing else.
+                    cx.stop_active_drag(window);
+                    cx.notify();
+                    return;
+                }
                 if this.model.read(cx).picked.is_empty() {
                     cx.propagate();
                 } else {
@@ -2082,6 +2217,7 @@ impl ClassicView {
             }))
             .relative()
             .children(self.render_hint(f, &p, cx))
+            .children(line)
             .child(table)
             .children(theme::list_wash(
                 window.last_input_was_keyboard()
@@ -2148,7 +2284,7 @@ impl ClassicView {
             .child(
                 div()
                     .absolute()
-                    .top(px(head_height()))
+                    .top(px(size::head()))
                     .bottom_0()
                     .right_0()
                     .w(px(10.))
@@ -2204,7 +2340,7 @@ impl ClassicView {
                 )
                 .debug_selector(|| "cl-intake-qb-go".into())
                 .on_click(move |_, _, cx| model.update(cx, |m, cx| m.open_qb_import(cx)));
-                hints::qb_line(qb, go.into_any_element(), true, p)
+                hints::qb_line(qb, go.into_any_element(), &self.model, true, p)
             });
             div()
                 .id("cl-intake-hints")
@@ -2230,6 +2366,7 @@ impl ClassicView {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
     use crate::views::list::sort::tests::torrent;
 
@@ -2287,6 +2424,23 @@ mod tests {
         for state in [StateName::Queued, StateName::Paused, StateName::Downloading] {
             assert_eq!(eta(state, |_| ()), "∞", "{state:?}");
         }
+    }
+
+    /// A finished torrent whose files are gone had 100 % once: nobody knows what it has now.
+    #[test]
+    fn a_share_nobody_knows_is_a_dash() {
+        let of = |state, have: u64| {
+            let mut t = torrent("x", Kind::Intake, state);
+            t.progress_bytes = t.selected_bytes * have / 100;
+            t.finished = have == 100;
+            t
+        };
+        let whole = of(StateName::Error, 100);
+        assert_eq!((share_shown(&whole), progress_text(&whole).as_str()), (None, "—"));
+        // A download that failed midway knows how far it got.
+        assert_eq!(share_shown(&of(StateName::Error, 50)), Some(0.5));
+        assert_eq!(share_shown(&of(StateName::Seeding, 100)), Some(1.));
+        assert_eq!(share_shown(&of(StateName::Checking, 50)), None, "it waits for its check");
     }
 
     fn tr(host: &str, error: Option<&str>, contacted: bool, updating: bool) -> crate::api::Tracker {
@@ -2503,7 +2657,7 @@ mod tests {
         assert_eq!(pct(0.99999), "99.9%", "100% only when it is all there");
         assert_eq!(pct(0.0), "0%");
         crate::i18n::set_lang(Lang::Ru);
-        assert_eq!(pct(0.094), "9,4 %");
+        assert_eq!(pct(0.094), "9,4\u{a0}%");
         crate::i18n::set_lang(Lang::En);
     }
 }

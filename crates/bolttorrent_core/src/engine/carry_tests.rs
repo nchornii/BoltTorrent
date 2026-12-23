@@ -3,7 +3,7 @@ use std::fs;
 
 use super::*;
 use crate::{
-    engine::trust::tests::{listed, listed_as, offline, put, session, set_files},
+    engine::trust::tests::{listed, listed_as, put, session, set_files},
     share::ShareAction,
     store::Category,
 };

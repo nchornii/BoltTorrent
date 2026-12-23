@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// The ending of a small file while it is written.
-pub(super) const UNFINISHED: &str = ".new";
+pub(in crate::engine) const UNFINISHED: &str = ".new";
 
 /// A deletion under way, in `drops/<hash>.json` of the data folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,9 +85,9 @@ pub(in crate::engine) fn is_whole(side: &Path, kept: &KeptEnds) -> bool {
 }
 
 /// Copies what is kept of `from` into a new small file `side`, on the drive before it takes the
-/// name. `length` is the file's in the torrent: an unfinished one may be shorter, and what it
+/// name. One of that name was left by a deletion that was cut off: the list knows of none here. `length` is the file's in the torrent: an unfinished one may be shorter, and what it
 /// does not have was never downloaded.
-pub(super) fn write_side(
+pub(in crate::engine) fn write_side(
     from: &Path,
     side: &Path,
     kept: &KeptEnds,
@@ -99,12 +99,9 @@ pub(super) fn write_side(
     let written = (|| {
         let dir = side.parent().context("bug: no parent")?;
         std::fs::create_dir_all(dir)?;
-        // Left by a deletion that was cut off: nobody reads them, the list knows of none here.
-        for old in [side, &unfinished] {
-            match std::fs::remove_file(old) {
-                Err(e) if !paths::is_absent(&e) => return Err(e.into()),
-                _ => {}
-            }
+        match std::fs::remove_file(&unfinished) {
+            Err(e) if !paths::is_absent(&e) => return Err(e.into()),
+            _ => {}
         }
         let mut src = File::open(from)?;
         let has = src.metadata()?.len();
@@ -123,8 +120,7 @@ pub(super) fn write_side(
         dst.flush()?;
         dst.sync_all()?;
         drop(dst);
-        disk::rename_noreplace(&unfinished, side)?;
-        anyhow::Ok(())
+        disk::put_in_place(&unfinished, side, from)
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&unfinished);
@@ -214,10 +210,13 @@ impl Record {
                     && !deleted.contains_key(&index)
                     && !out.lost.contains(&index)
             };
+            // It was finished without a piece it lacks for want of a file left out (issue #54), and
+            // it still is.
+            let is_whole = |p| has(after, p) || seed.finished_unix.is_some() && !has(before, p);
             out.complete = Some(
                 (0..layout.files.len())
                     .filter(|&i| !layout.files[i].attrs.padding && chosen(i))
-                    .all(|i| layout.pieces_of_file(i).all(|p| has(after, p))),
+                    .all(|i| layout.pieces_of_file(i).all(is_whole)),
             );
         }
         out.have = after;
@@ -331,15 +330,16 @@ pub(super) fn pieces_path(data: &Path, id: librqbit::dht::Id20) -> PathBuf {
 
 /// The saved pieces are those of a download with some not read yet (issue #32), and have a file
 /// of their own.
-pub(super) fn has_unread(data: &Path, id: librqbit::dht::Id20) -> bool {
+pub(in crate::engine) fn has_unread(data: &Path, id: librqbit::dht::Id20) -> bool {
     pieces_path(data, id).with_extension("part").exists()
 }
 
 /// Nothing is known of the pieces any more: every one is read. Whichever of the two files there
-/// is goes; a `.part` left behind would still call a file that is back missing.
+/// is goes; a `.part` left behind would still call a file that is back missing. So does what is
+/// known of the pieces it shares with files left out (issue #54).
 pub(super) fn forget_pieces(data: &Path, id: librqbit::dht::Id20) -> std::io::Result<()> {
     let saved = pieces_path(data, id);
-    for path in [saved.with_extension("part"), saved] {
+    for path in [saved.with_extension("border"), saved.with_extension("part"), saved] {
         match std::fs::remove_file(path) {
             Err(e) if !paths::is_absent(&e) => return Err(e),
             _ => {}
@@ -348,6 +348,6 @@ pub(super) fn forget_pieces(data: &Path, id: librqbit::dht::Id20) -> std::io::Re
     Ok(())
 }
 
-pub(super) fn saved_pieces(data: &Path, id: librqbit::dht::Id20) -> Option<Vec<u8>> {
+pub(in crate::engine) fn saved_pieces(data: &Path, id: librqbit::dht::Id20) -> Option<Vec<u8>> {
     std::fs::read(pieces_path(data, id)).ok()
 }

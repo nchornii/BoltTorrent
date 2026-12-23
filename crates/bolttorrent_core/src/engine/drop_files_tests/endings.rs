@@ -147,7 +147,7 @@ async fn the_ending_changes_while_a_deletion_is_cut_off() {
         w.copy_at(step, |_| ());
         w.delete(&["b.bin"]).await.unwrap();
         w.power_cut().await;
-        w.engine = Some(World::engine_at(w.root()));
+        w.engine = Some(offline(w.root()));
         w.choose(".!bt");
         w.open().await;
         w.settle().await;

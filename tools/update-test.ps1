@@ -11,9 +11,11 @@
 # What is checked:
 #   quit     a downloaded version goes in when BoltTorrent quits
 #   button   «Restart and update»: BoltTorrent closes, the installer waits for it, puts the files in and
-#            starts it again with the same config
+#            starts it again with the same config; how long there was no BoltTorrent
+#   start    a version that waited (the computer was switched off, nobody quit) goes in at the next start
 #   locked   a file held by another program: everything is put back, the old version says why
 #   forged   an installer other than the signed one is refused
+#   pictures of the news come along and are the signed ones
 # Pictures of what the window said are left in -Work\shots. Needs Python 3.12 for the little server.
 param(
     [string]$Key = $env:BOLTTORRENT_KEY_FILE,   # the private half of the signing key, a file (docs\RELEASING.md)
@@ -58,7 +60,8 @@ function Invoke-Pack([string]$version, [string]$out) {
 
 if (-not $Reuse) {
     Write-Host "== building $from"
-    Invoke-Cargo @("build", "--release", "-p", "bolttorrent-desktop", "-p", "bolttorrent", "-p", "bolttorrent-setup", "-p", "bolttorrent-services", "--bins")
+    Invoke-Cargo @("build", "--release", "-p", "bolttorrent-desktop", "-p", "bolttorrent", "-p", "bolttorrent-services", "--bins")
+    Invoke-Cargo @("build", "--profile", "setup", "-p", "bolttorrent-setup")
     Invoke-Pack $from $oldSetup
     Write-Host "== building the same as $To"
     try {
@@ -70,11 +73,21 @@ if (-not $Reuse) {
         # an exe that calls itself $To must not be taken for a release build (make-setup.ps1 -NoBuild)
         Remove-Item (Join-Path $rel "bolttorrent.exe") -ErrorAction SilentlyContinue
     }
-    [IO.File]::WriteAllText((Join-Path $Work "changes.md"), "## $To — test`n- The first change`n- The second change, a little longer than the first one`n", $utf8)
-    [IO.File]::WriteAllText((Join-Path $Work "changes.ru.md"), "## $To — test`n- Первое изменение`n- Второе изменение, чуть длиннее первого`n", $utf8)
-    New-Item -ItemType Directory -Force (Split-Path $signed -Parent) | Out-Null
-    & (Join-Path $rel "bolttorrent-sign.exe") sign --setup $newSetup --version $To --out $signed --key $Key `
-        --changelog (Join-Path $Work "changes.md") --changelog-ru (Join-Path $Work "changes.ru.md")
+    # A small repository for its news: both changelogs, a story with a cover and one feature, the Russian words.
+    $repo = Join-Path $Work "repo"
+    $media = Join-Path $repo "docs\media\releases\$To"
+    New-Item -ItemType Directory -Force $media, (Join-Path $repo "docs\releases"), (Split-Path $signed -Parent) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $repo "CHANGELOG.md"), "## $To — 2027-01-10`n`n### New`n`n- The first change`n- The second change, a little longer than the first one`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $repo "CHANGELOG.ru.md"), "## $To — 2027-01-10`n`n### Новое`n`n- Первое изменение`n- Второе изменение, чуть длиннее первого`n", $utf8)
+    $pictures = "../media/releases/$To"
+    [IO.File]::WriteAllText((Join-Path $repo "docs\releases\$To.md"), "# BoltTorrent $To`: a test`n`n![Cover]($pictures/cover.png)`n`n<table><tr><td><img src=`"$pictures/one.png`"><br><b>One thing.</b> It is new.</td></tr></table>`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $repo "docs\releases\$To.ru.md"), "# BoltTorrent $To`: проверка`n`n- ``one.png`` **Одна вещь.** Она новая.`n", $utf8)
+    Copy-Item (Join-Path $root "docs\media\releases\2.6.0\cover.png") (Join-Path $media "cover.png")
+    Copy-Item (Join-Path $root "docs\media\releases\2.6.0\stops.png") (Join-Path $media "one.png")
+    $raw = Join-Path $site "raw\v$To\docs\media\releases\$To"
+    New-Item -ItemType Directory -Force $raw | Out-Null
+    Copy-Item "$media\*" $raw
+    & (Join-Path $rel "bolttorrent-sign.exe") sign --setup $newSetup --version $To --out $signed --key $Key --root $repo
     if ($LASTEXITCODE) { throw "signing failed" }
 }
 
@@ -134,9 +147,11 @@ try {
     Assert-That "bolttorrent.exe is another file" ((Get-AppHash) -ne $old)
     Assert-That "the installed version is $To" ((Get-Record) -eq $To) "($(Get-Record))"
     Assert-That "nothing was started on the way out" (-not (Test-Path (Join-Path $box "launches.txt")))
+    $pictures = @(Get-ChildItem (Join-Path $data "updates\pictures") -ErrorAction SilentlyContinue)
+    Assert-That "the pictures of its news came along" ($pictures.Count -eq 2) "($($pictures.Count))"
     Start-App "--open updates --shot `"$shots\2-updated.png`" --shot-delay-ms 4000"
     $memo = Get-Content (Join-Path $data "updates\state.json") -Raw -Encoding utf8 | ConvertFrom-Json
-    Assert-That "the new version knows it has just come" ($memo.news[0] -eq $To -and -not $memo.pending)
+    Assert-That "the new version knows it has just come" ($memo.updated[0] -eq $To -and -not $memo.pending)
     Assert-That "the downloaded installer is cleared away" (-not (Get-ChildItem (Join-Path $data "updates") -Filter "*.exe"))
     Assert-That "the list is untouched" ((Get-Content (Join-Path $data "seeds.json") -Raw) -match "intake_proxy")
 
@@ -144,14 +159,41 @@ try {
     Reset-Box
     $t = Get-Date
     Start-App "--open updates --film `"$Work\film`" --film-span 60000-60100 --act `"9000 update`"" 100
-    $closed = ((Get-Date) - $t).TotalSeconds
+    $end = Get-Date
+    $closed = ($end - $t).TotalSeconds
     $r = Wait-Result
+    # From the moment the window is gone to the moment the new one is started.
+    $took = ((Get-Item (Join-Path $data "updates\result")).LastWriteTime - $end).TotalSeconds
+    Write-Host ("         {0:N1} s without BoltTorrent" -f $took)
     Assert-That "BoltTorrent closed by itself" ($closed -lt 50) ("({0:N0} s)" -f $closed)
     Assert-That "the installer ended well" ($r -eq "0") "(result: $r)"
     Assert-That "the installed version is $To" ((Get-Record) -eq $To) "($(Get-Record))"
     Start-Sleep -Seconds 1
     $launch = Get-Content (Join-Path $box "launches.txt") -ErrorAction SilentlyContinue
     Assert-That "it is started again with the same config" ("$launch" -eq "$app`t--shown --config `"$config`"") "($launch)"
+
+    Write-Host "== start: a version that waited goes in at the next start"
+    Reset-Box
+    $line = "--offscreen --config `"$config`" --lang $Lang"
+    $open = Start-Process -FilePath $app -ArgumentList "$line --film `"$Work\film`" --film-span 60000-60100" -WindowStyle Hidden -PassThru
+    $null = $open.Handle
+    $till = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $till -and -not (Test-Path (Join-Path $data "updates\bolttorrent-update.json"))) { Start-Sleep -Milliseconds 200 }
+    # Asked like this, as an installer asks, it leaves what is downloaded alone.
+    $null = Start-Quiet $app "$line --do quit" 60
+    if (-not $open.WaitForExit(30000)) { Stop-Process -Id $open.Id -Force }
+    Start-Sleep -Seconds 1
+    Assert-That "it was left waiting" ((Get-Record) -eq $from -and (Test-Path (Join-Path $data "updates\bolttorrent-setup-$To.exe"))) "($(Get-Record))"
+    $t = Get-Date
+    $null = Start-Quiet $app $line 60
+    $r = Wait-Result
+    $took = ((Get-Item (Join-Path $data "updates\result")).LastWriteTime - $t).TotalSeconds
+    Write-Host ("         {0:N1} s from the start to the new version's start" -f $took)
+    Assert-That "the installer ended well" ($r -eq "0") "(result: $r)"
+    Assert-That "the installed version is $To" ((Get-Record) -eq $To) "($(Get-Record))"
+    Start-Sleep -Seconds 1
+    $launch = Get-Content (Join-Path $box "launches.txt") -ErrorAction SilentlyContinue
+    Assert-That "it is started again as it was" ("$launch" -eq "$app`t--config `"$config`"") "($launch)"
 
     Write-Host "== locked: another program holds a file"
     Reset-Box

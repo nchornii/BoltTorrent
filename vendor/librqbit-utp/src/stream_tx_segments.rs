@@ -326,10 +326,20 @@ impl Segments {
         true
     }
 
+    /// BoltTorrent: the last segment is not sent after all. Its bytes go into the next one:
+    /// counted as queued they were skipped, and the peer got a stream with a hole in it.
+    fn unqueue(&mut self, last: &Segment) {
+        self.offset -= last.payload_size as u64;
+        self.len_bytes -= last.payload_size;
+    }
+
     pub fn pop_mtu_probe(&mut self, seq_nr: SeqNr) -> bool {
         let last_segment_seq_nr = self.snd_una + self.segments.len() as u16 - 1;
         match self.segments.pop_back() {
-            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && !s.is_delivered => true,
+            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && !s.is_delivered => {
+                self.unqueue(&s);
+                true
+            }
             Some(s) => {
                 self.segments.push_back(s);
                 false
@@ -351,6 +361,7 @@ impl Segments {
                     PopExpiredProbe::Empty
                 }
                 (true, true) if s.retransmit_count() >= max_probe_retransmissions => {
+                    self.unqueue(&s);
                     PopExpiredProbe::Expired {
                         payload_size: s.payload_size,
                         rewind_to: self.snd_una + self.segments.len() as u16 - 1,
@@ -581,7 +592,7 @@ mod tests {
 
     use crate::raw::{UtpHeader, selective_ack::SelectiveAck};
 
-    use super::Segments;
+    use super::{PopExpiredProbe, Segments};
 
     fn make_segments(start_seq_nr: u16, count: u16) -> Segments {
         let mut ftx = Segments::new(start_seq_nr.into());
@@ -827,5 +838,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![]
         );
+    }
+
+    /// BoltTorrent: the segment after a probe that did not fit starts where the probe did.
+    #[test]
+    fn a_refused_mtu_probe_leaves_no_hole() {
+        let queued = |segs: &mut Segments| {
+            segs.iter_mut_for_sending(None)
+                .map(|s| (s.payload_offset(), s.payload_size()))
+                .collect::<Vec<_>>()
+        };
+        let mut segs = Segments::new(1.into());
+        assert!(segs.enqueue(10, false));
+        assert!(segs.enqueue(20, true));
+        assert!(segs.pop_mtu_probe(2.into()));
+        assert_eq!(segs.total_len_bytes(), 10);
+        assert!(segs.enqueue(15, true));
+        assert_eq!(queued(&mut segs), [(0, 10), (10, 15)]);
+
+        // The other way a probe ends: nobody answered it in time.
+        assert!(matches!(
+            segs.pop_expired_mtu_probe(true, 0),
+            PopExpiredProbe::Expired { payload_size: 15, .. }
+        ));
+        assert_eq!(segs.total_len_bytes(), 10);
+        assert!(segs.enqueue(12, false));
+        assert_eq!(queued(&mut segs), [(0, 10), (10, 12)]);
     }
 }

@@ -1,7 +1,7 @@
 //! What time it is. The window asks here and not the system, so a test can stop the clock: the
 //! layout check (`input_tests/fit.rs`) would otherwise see other dates, and other widths, every day.
 
-use web_time::SystemTime;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 
@@ -27,8 +27,5 @@ pub fn now() -> SystemTime {
 }
 
 pub fn local() -> DateTime<Local> {
-    #[cfg(target_family = "wasm")]
-    return Local::now();
-    #[cfg(not(target_family = "wasm"))]
     now().into()
 }

@@ -1,0 +1,17 @@
+[package]
+name = "bolttorrent-words"
+version = "2.8.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Gathers BoltTorrent's texts for the translators and keeps the files of languages/ up to date"
+
+[[bin]]
+name = "words"
+path = "src/main.rs"
+
+[dependencies]
+bolttorrent-lang = { path = "../bolttorrent_lang" }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full"] }
+serde_json.workspace = true

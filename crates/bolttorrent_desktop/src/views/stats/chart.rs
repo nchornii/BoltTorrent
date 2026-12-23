@@ -11,16 +11,17 @@
 //! another, and never again. Another period or direction is simply there (the owner's rule for
 //! switches), and so is new data.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Instant};
+
 use chrono::Datelike as _;
 use gpui_kit::{
     Bounds, Context, DispatchPhase, Div, FontWeight, Hsla, InteractiveElement as _,
     MouseMoveEvent, ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _,
     Window, canvas, div, prelude::FluentBuilder as _, px,
 };
-use web_time::Instant;
 
-use crate::{format, i18n::L, motion, prefs::Flow, theme, views::tablo::meters::Snap};
+use crate::theme::Words as _;
+use crate::{format, i18n::{L, Lf}, motion, prefs::Flow, theme, views::tablo::meters::Snap};
 
 use super::{
     StatsView,
@@ -167,11 +168,15 @@ struct Look {
     band: Hsla,
     line: Hsla,
     cross: Hsla,
+    stub: Hsla,
     radius: f32,
 }
 
 struct Scene {
     plot: Plot,
+    /// The columns that are over and moved nothing: a stub says "nothing", where a gap would
+    /// look like a day that was not drawn.
+    quiet: Vec<bool>,
     /// Where the line stands, as a share of the height from the top.
     at: f32,
     /// One direction alone: a rule in the middle of its height.
@@ -227,6 +232,9 @@ fn paint(s: &Scene, bounds: Bounds<Pixels>, window: &mut Window) {
         let dim = s.hover.is_some_and(|(at, _)| at != i);
         let fade = if dim { 1. - 0.55 * lit } else { 1. };
         let tone = |c: Hsla| c.opacity(fade);
+        if s.quiet.get(i) == Some(&true) {
+            snap.rect(window, [x0, mid - 2., x1, mid], [1., 1., 0., 0.], tone(look.stub));
+        }
         // Sent: from the line upwards, the last part rounded at the top.
         let top_part = col.up.iter().rposition(|v| *v > 0.);
         let mut y = mid - snap.one();
@@ -266,7 +274,7 @@ pub fn hour_name(hour: usize) -> String {
 pub fn bucket_name(b: &Bucket, unit: Unit) -> String {
     match (unit, b.hour) {
         (Unit::Hour, Some(h)) => hour_name(h as usize),
-        (Unit::Month, _) => format!("{} {}", month_name(b.start), b.start.year()),
+        (Unit::Month, _) => format::month_year(month_name(b.start), b.start),
         _ => format::day(b.start),
     }
 }
@@ -276,14 +284,16 @@ pub fn bucket_name(b: &Bucket, unit: Unit) -> String {
 fn tick(b: &Bucket, i: usize, unit: Unit, n: usize) -> String {
     match unit {
         Unit::Hour => format!("{i:02}:00"),
-        Unit::Month if i == 0 || b.start.month() == 1 => format!(
-            "{} \u{2019}{:02}",
-            month_name(b.start),
-            b.start.year() % 100
+        // translators: A month with the last two digits of its year, under a chart: "Nov ’26".
+        Unit::Month if i == 0 || b.start.month() == 1 => Lf!(
+            "{month} ’{year:02}",
+            "{month} ’{year:02}",
+            month = month_name(b.start),
+            year = b.start.year() % 100,
         ),
         Unit::Month => month_name(b.start).to_owned(),
         Unit::Day if n <= 7 => format::day(b.start),
-        Unit::Day => format!("{} {}", b.start.day(), format::month_short(b.start)),
+        Unit::Day => format::day_month(b.start),
     }
 }
 
@@ -304,6 +314,8 @@ pub struct ChartArgs<'a> {
     pub quiet: Div,
     /// The days before this one kept no split, as the legend says.
     pub unsplit_until: Option<String>,
+    /// The first day of the history.
+    pub since: chrono::NaiveDate,
 }
 
 pub fn chart(
@@ -364,7 +376,12 @@ pub fn chart(
     } else {
         [skin.air, skin.intake, skin.unsplit]
     };
+    let quiet = a.buckets.iter().map(|b| {
+        let ahead = b.hour.is_some_and(|h| f64::from(h) >= a.clock);
+        a.flow.of(b.sum.up, b.sum.down) == 0 && !ahead && b.end >= a.since
+    });
     let scene = Scene {
+        quiet: quiet.collect(),
         hover: state.hover.filter(|i| lit > 0. && *i < n).map(|i| (i, lit)),
         at,
         alone,
@@ -376,6 +393,7 @@ pub fn chart(
             band: if skin.classic { p.line } else { p.raise },
             line: p.line,
             cross: p.text_3,
+            stub: p.text_3.opacity(p.text_3.a * 0.45),
             radius: if skin.classic { 2. } else { 3. },
         },
     };
@@ -413,8 +431,7 @@ pub fn chart(
             .left_0()
             .w(px(gutter_w - 8.))
             .text_right()
-            .text_size(theme::fs(10.5))
-            .line_height(theme::fs(13.))
+            .text(10.5, 13.)
             .text_color(p.text_3)
             .whitespace_nowrap()
             .child(text)
@@ -446,8 +463,8 @@ pub fn chart(
     let room = theme::fs(match a.unit {
         Unit::Hour => 46.,
         Unit::Month => 52.,
-        Unit::Day if n <= 7 => 96.,
-        Unit::Day => 64.,
+        Unit::Day if n <= 7 => 96. * format::day_wide(),
+        Unit::Day => 64. * format::day_wide(),
     })
     .as_f32();
     let mut every = ((n as f32 * room / width).ceil() as usize).max(1);
@@ -516,8 +533,8 @@ pub fn chart(
 
     let what = match a.flow {
         Flow::All => L("Traffic", "Трафик"),
-        Flow::Up => L("Sent", "Отдача"),
-        Flow::Down => L("Received", "Загрузка"),
+        Flow::Up => L("Sent", "Отдано"),
+        Flow::Down => L("Received", "Скачано"),
     };
     let caption = match a.unit {
         Unit::Hour => L("by hour", "по часам"),
@@ -553,8 +570,7 @@ pub fn chart(
             div()
                 .relative()
                 .mt(px(4.))
-                .flex()
-                .flex_col()
+                .col()
                 .gap(px(10.))
                 .child(
                     div()
@@ -720,14 +736,13 @@ fn tooltip(b: &Bucket, a: &ChartArgs, split: bool, ahead: bool, skin: &Skin) -> 
     let monthly = a.unit == Unit::Month;
     if let Some(peak) = s.peak {
         let when = if monthly {
-            let at = format::local(peak.at_unix).date_naive();
-            format!("{} {}", at.day(), format::month_short(at))
+            format::day_month(format::local(peak.at_unix).date_naive())
         } else {
             format::clock(peak.at_unix, false)
         };
         card = card.child(bubble_line(
             None,
-            &format!("{} · {}", L("Peak", "Пик"), skin.of_net(peak.kind, when)),
+            &Lf!("Peak · {when}", "Пик · {when}", when = skin.of_net(peak.kind, when)),
             format::speed(peak.bytes_per_sec),
             skin,
         ));
@@ -746,11 +761,11 @@ fn tooltip(b: &Bucket, a: &ChartArgs, split: bool, ahead: bool, skin: &Skin) -> 
                 .mt(px(2.))
                 .text_size(theme::fs(10.5))
                 .text_color(p.text_3)
-                .child(format!(
-                    "{} {} {}",
-                    s.active,
-                    L("days with uploads of", "дн. с раздачей из"),
-                    (b.end - b.start).num_days() + 1
+                .child(Lf!(
+                    "{n} days with uploads of {of}",
+                    "{n} дн. с раздачей из {of}",
+                    n = s.active,
+                    of = (b.end - b.start).num_days() + 1,
                 )),
         );
     }

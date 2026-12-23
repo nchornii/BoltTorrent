@@ -1,0 +1,29 @@
+// The eight torrents of the program's own demo (bolttorrent.exe --demo): all of them free to share.
+export type State = 'down' | 'queued' | 'paused' | 'up' | 'done';
+export interface Torrent {
+  id: string; name: string; cat?: 'Linux' | 'Video'; kind: 'disc' | 'archive' | 'film' | 'music' | 'code'; what: string; state: State; part: number; pct: string; size: string; have: string; line: string; place?: string;
+  /** What it gave: in all, and how much of the way to its limit that is, 0 to 1 */
+  sent: string; given: number; ratio: number;
+  down: number; up: number; peers: number; left: string; swarm: [number, number]; pieces: number; done: number; avail: string; replied: string; next: string; added: string; day: string; seeding: string; hash: string;
+  /** How many files it has, and the name of a single one */
+  files: number; file?: string;
+}
+const today = 'today at 09:13';
+export const torrents: readonly Torrent[] = [
+  { id: 'arch', name: 'Arch Linux 2026.12.01', cat: 'Linux', kind: 'disc', what: 'Linux', state: 'down', part: .643, pct: '64.3%', size: '1.3 GB', have: '856 MB', line: '856 MB of 1.3 GB · 1 min left · 22 peers', sent: '42.8 MB', given: .02, ratio: .03, down: 4400, up: 188, peers: 22, left: '1 min', swarm: [409, 25], pieces: 333, done: 219, avail: '10.27', replied: 'replied 1 min ago', next: 'in 13 min', added: today, day: today, seeding: '—', hash: '25e6438e…3a09', files: 1, file: 'arch-linux-2026.12.01.iso' },
+  { id: 'osm', name: 'OpenStreetMap — Europe extract', kind: 'archive', what: 'Archive', state: 'down', part: .22, pct: '22.0%', size: '3.9 GB', have: '880 MB', line: '880 MB of 3.9 GB · 28 min left · 9 peers', sent: '44.0 MB', given: .01, ratio: .01, down: 1800, up: 44.5, peers: 9, left: '28 min', swarm: [72, 11], pieces: 998, done: 227, avail: '4.42', replied: 'replied 19 min ago', next: 'in 12 min', added: today, day: today, seeding: '—', hash: 'ff3c1927…d710', files: 9 },
+  { id: 'kdenlive', name: 'Kdenlive — editing lessons', cat: 'Video', kind: 'film', what: 'Video', state: 'down', part: .07, pct: '7.0%', size: '6.2 GB', have: '446 MB', line: '446 MB of 6.2 GB · 1 h 16 min left · 6 peers', sent: '22.2 MB', given: 0, ratio: 0, down: 1300, up: 0, peers: 6, left: '1 h 16 min', swarm: [418, 15], pieces: 1587, done: 120, avail: '3.07', replied: 'replied 13 min ago', next: 'in 17 min', added: today, day: today, seeding: '—', hash: 'a03c9470…8911', files: 9 },
+  { id: 'fedora', name: 'Fedora Workstation 43 Live', cat: 'Linux', kind: 'disc', what: 'Linux', state: 'queued', part: 0, pct: '0%', size: '2.4 GB', have: '0 B', line: '2.4 GB, not started yet', place: '1st in line', sent: '0 B', given: 0, ratio: 0, down: 0, up: 0, peers: 0, left: '∞', swarm: [167, 0], pieces: 614, done: 0, avail: '0.00', replied: 'replied 9 min ago', next: 'in 21 min', added: today, day: today, seeding: '—', hash: '0b3e20d8…5de1', files: 1, file: 'fedora-workstation-43-live.iso' },
+  { id: 'freesound', name: 'Freesound — nature sounds', kind: 'music', what: 'Audio', state: 'paused', part: .41, pct: '41.0%', size: '922 MB', have: '378 MB', line: '378 MB of 922 MB', sent: '18.9 MB', given: .01, ratio: .02, down: 0, up: 0, peers: 0, left: '∞', swarm: [133, 24], pieces: 230, done: 96, avail: '0.41', replied: 'replied 7 min ago', next: 'in 11 min', added: 'yesterday at 09:13', day: 'Tue, 22 Dec', seeding: '1 d', hash: '9290fb88…0313', files: 15 },
+  { id: 'godot', name: 'Godot 4.5 — demo projects', cat: 'Linux', kind: 'code', what: 'Linux', state: 'up', part: 1, pct: '100%', size: '1.7 GB', have: '1.7 GB', line: 'downloaded · sent 140 MB of 3.4 GB · 2 peers', sent: '140 MB', given: .04, ratio: .08, down: 0, up: 270, peers: 2, left: '—', swarm: [308, 17], pieces: 435, done: 435, avail: '1.27', replied: 'replied 16 min ago', next: 'in 22 min', added: today, day: today, seeding: '5 min', hash: 'aeb153b1…3e16', files: 9 },
+  { id: 'sintel', name: 'Sintel 4K', cat: 'Video', kind: 'film', what: 'Video', state: 'up', part: 1, pct: '100%', size: '4.4 GB', have: '4.4 GB', line: 'downloaded · sent 3.1 GB of 8.8 GB · 3 peers', sent: '3.1 GB', given: .355, ratio: .71, down: 0, up: 802, peers: 3, left: '—', swarm: [66, 1], pieces: 1126, done: 1126, avail: '1.72', replied: 'replied 22 min ago', next: 'in 27 min', added: 'Mon at 09:13', day: 'Mon, 21 Dec', seeding: '20 h', hash: 'f90d7c98…5214', files: 9 },
+  { id: 'bunny', name: 'Big Buck Bunny 60fps', cat: 'Video', kind: 'film', what: 'Video', state: 'done', part: 1, pct: '100%', size: '870 MB', have: '870 MB', line: 'limit reached · ratio 2.00 of 2.00', sent: '1.7 GB', given: 1, ratio: 2, down: 0, up: 0, peers: 0, left: '—', swarm: [249, 8], pieces: 218, done: 218, avail: '1.00', replied: 'replied 6 min ago', next: 'in 18 min', added: 'Sat at 09:13', day: 'Sat, 19 Dec', seeding: '2 d 22 h', hash: '35a18e0a…c415', files: 9 },
+];
+export const speed = (kb: number) => (kb >= 1000 ? `${(kb / 1000).toFixed(1)} MB/s` : `${kb} KB/s`);
+export const stateIcon: Record<State, [string, boolean]> = { down: ['circle-arrow-down', true], queued: ['clock', false], paused: ['circle-pause', false], up: ['circle-arrow-up', true], done: ['circle-check', false] };
+/** The last half an hour of the download speed, as the big tile shows it: 54 columns, 0 to 1 */
+export const halfHour = [.15, .15, .19, .17, .17, .16, .13, .12, .2, .63, .64, .63, .62, .44, .42, .38, .42, .46, .62, .74, .75, .69, .68, .69, .72, .9, .83, .7, .6, .56, .61, .8, .88, .99, .94, .9, .73, .62, .78, .9, .86, .74, .55, .6, .67, .74, .82, .88, .75, .6, .54, .64, .84, .97];
+halfHour[53] = 1;
+/** The same of the upload on its own tile, and what each of the last seven days brought */
+export const upHour = [.94, .83, 1, .94, .55, .53, .47, .38, .51, .47, .4, .43, .32, .66, .81, .66, .66, .66, .49, .47, .51, .32];
+export const week: readonly [string, number][] = [['Th', .07], ['Fr', .56], ['Sa', 1], ['Su', 0], ['Mo', .44], ['Tu', .15], ['We', .7]];

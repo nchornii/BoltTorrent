@@ -10,9 +10,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     api::{Kind, Torrent},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, ToastTone},
     theme::{self, glyph},
     views::dialogs::{
@@ -104,14 +105,10 @@ impl AddPeersView {
                     .map(|s| s.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                match lang() {
-                    Lang::En => format!(
-                        "Not an address: {few}. Use the form 1.2.3.4:51413 or [2001:db8::1]:51413."
-                    ),
-                    Lang::Ru => format!(
-                        "Не похоже на адрес: {few}. Нужен вид 1.2.3.4:51413 или [2001:db8::1]:51413."
-                    ),
-                }
+                Lf!(
+                    "Not an address: {few}. Use the form 1.2.3.4:51413 or [2001:db8::1]:51413.",
+                    "Не похоже на адрес: {few}. Нужен вид 1.2.3.4:51413 или [2001:db8::1]:51413.",
+                )
             });
             cx.notify();
             return;
@@ -140,19 +137,19 @@ impl AddPeersView {
                 cx.notify();
             });
             let Some(n) = n else { return };
-            let text = match (lang(), air) {
-                (Lang::En, true) => {
-                    format!("Peers accepted: {n} of {total}. They connect through the VPN adapter.")
-                }
-                (Lang::En, false) => format!("Peers accepted: {n} of {total}."),
-                (Lang::Ru, true) => {
-                    format!("Пиров принято: {n} из {total}. Соединение пойдёт через адаптер VPN.")
-                }
-                (Lang::Ru, false) => format!("Пиров принято: {n} из {total}."),
+            let text = match air {
+                true => Lf!(
+                    "Peers accepted: {n} of {total}. They connect through the VPN adapter.",
+                    "Пиров принято: {n} из {total}. Соединение пойдёт через адаптер VPN.",
+                ),
+                false => Lf!(
+                    "Peers accepted: {n} of {total}.",
+                    "Пиров принято: {n} из {total}.",
+                ),
             };
             model.update(cx, |m, cx| {
                 m.ask_add_peers(None, cx);
-                m.toast(text, ToastTone::Ok, None, None, cx);
+                m.say(text, ToastTone::Ok, cx);
             });
         })
         .detach();
@@ -204,11 +201,10 @@ impl Render for AddPeersView {
                     .appearance(false)
                     .bordered(false)
                     .font_family(theme::font_mono())
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
+                    .text(13., 19.)
                     .h(px(6. * 19. + 16.)),
             );
-        let mut body = div().flex().flex_col().child(field(
+        let mut body = div().col().child(field(
             L("Addresses, one per line", "Адреса, по одному в строке"),
             area,
             &p,
@@ -259,7 +255,7 @@ impl Render for AddPeersView {
         dialog(
             Frame {
                 id: "add-peers",
-                width: 480.,
+                width: super::FORM_W,
                 title: L("Add peers", "Добавить пиров").into(),
                 sub: Some(t.name.clone().into()),
                 body: body.into_any_element(),

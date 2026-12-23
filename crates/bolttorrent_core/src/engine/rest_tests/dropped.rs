@@ -6,7 +6,7 @@ use crate::{adding::RemoveMode, engine::drop_files::kept_file};
 
 /// a.bin has the pieces 0 to 3 and a part of 4, b/b.bin the rest of 4, all of 5 and 6 and a part
 /// of 7, c.bin the rest of 7, and 8 and 9.
-fn mixed(salt: u64) -> Files {
+pub(super) fn mixed(salt: u64) -> Files {
     vec![
         ("a.bin", noise(salt + 1, 4 * PIECE + 5000)),
         ("b/b.bin", noise(salt + 2, 3 * PIECE)),

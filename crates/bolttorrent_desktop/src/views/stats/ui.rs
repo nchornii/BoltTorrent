@@ -1,22 +1,22 @@
 //! What the Statistics screen is built of, in either look: Tablo's tiles with big figures and
 //! the one lime accent, or Classic's calm panels with Air green and Intake blue.
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Instant,
 };
-use web_time::Instant;
 
 use gpui_kit::{
-    Bounds, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, Bounds, BoxShadow, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     canvas, div, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     api::Kind,
-    i18n::L,
+    i18n::Lf,
     motion,
     prefs::{Flow, Look},
     theme::{self, Palette, mix},
@@ -94,10 +94,7 @@ impl Pill {
 /// A canvas over its parent that notes the parent's box each frame.
 fn measure(note: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
     canvas(move |b, _, _| note(b), |_, _, _, _| {})
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+        .cover()
 }
 
 /// The colours and measures of one look.
@@ -122,8 +119,9 @@ pub struct Skin {
 impl Skin {
     pub fn new(p: &Palette, split: bool) -> Self {
         let classic = p.look == Look::Classic;
-        // Paper's lime is black: the year grid's olive keeps it a colour on light Tablo.
-        let lime = if p.dark {
+        // Paper's accent is black: an olive keeps it a colour in the charts. The other light
+        // themes have a colour of their own.
+        let lime = if p.dark || p.green != p.text {
             p.green
         } else {
             mix(gpui_kit::rgba(theme::DARK.green).into(), p.green, 0.52)
@@ -153,8 +151,7 @@ impl Skin {
             let p = &self.p;
             div()
                 .relative()
-                .flex()
-                .flex_col()
+                .col()
                 .gap(px(6.))
                 .px(px(14.))
                 .py(px(12.))
@@ -171,13 +168,24 @@ impl Skin {
     /// for all its words is not there at all; controls without the room beside the title go
     /// under it.
     pub fn head(&self, title: &str, caption: Option<String>, right: Option<Div>) -> Div {
+        // Two words of big text may take two lines in a small tile.
+        let title = div()
+            .max_w_full()
+            .text_size(theme::fs(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.p.text)
+            .child(title.to_owned());
+        self.head_of(title.into_any_element(), caption, right)
+    }
+
+    /// The same with a title of its own kind.
+    pub fn head_of(&self, title: AnyElement, caption: Option<String>, right: Option<Div>) -> Div {
         let p = &self.p;
         let line = theme::fs(20.);
         // Its line begins with nothing, so words wider than the room wrap to the next one, out of
         // sight.
         let caption = div()
-            .flex_1()
-            .min_w_0()
+            .rest()
             .h(line)
             .line_height(line)
             .overflow_hidden()
@@ -198,15 +206,7 @@ impl Skin {
             .gap_x(px(8.))
             .gap_y(px(4.))
             .min_h(px(22.))
-            .child(
-                // Two words of big text may take two lines in a small tile.
-                div()
-                    .max_w_full()
-                    .text_size(theme::fs(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(title.to_owned()),
-            )
+            .child(title)
             .child(caption)
             // A switch is a little taller than the title: the line keeps its height, so the
             // titles of two panels side by side stand level.
@@ -217,14 +217,11 @@ impl Skin {
     pub fn empty(&self, text: &str) -> Div {
         div()
             .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .text_center()
             .px(px(16.))
             .py(px(10.))
-            .text_size(theme::fs(12.))
-            .line_height(theme::fs(17.))
+            .text(12., 17.)
             .text_color(self.p.text_2)
             .child(text.to_owned())
     }
@@ -266,9 +263,7 @@ impl Skin {
     /// A square of colour and a word: a legend.
     pub fn key(&self, color: Hsla, label: &str) -> Div {
         div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
+            .row(5.)
             .text_size(theme::fs(11.5))
             .text_color(self.p.text_2)
             .whitespace_nowrap()
@@ -285,8 +280,8 @@ impl Skin {
     pub fn of_net(&self, kind: Kind, rest: String) -> String {
         match (self.split, kind) {
             (false, _) => rest,
-            (true, Kind::Air) => format!("{}, {rest}", L("Air", "Эфир")),
-            (true, Kind::Intake) => format!("{}, {rest}", L("regular", "обычная сеть")),
+            (true, Kind::Air) => Lf!("Air, {rest}", "Эфир, {rest}"),
+            (true, Kind::Intake) => Lf!("regular, {rest}", "обычная сеть, {rest}"),
         }
     }
 
@@ -426,19 +421,26 @@ pub fn segmented(
         }))
 }
 
-/// A row of a list inside a panel: a label, a value and a note under or beside it.
+/// A row of a list inside a panel: the value, then right beside it what it is, and when at the
+/// end. The value leads, so the eye never travels from a word to a number across the panel.
 pub fn stat_row(label: &str, value: String, note: String, skin: &Skin) -> Div {
     let p = &skin.p;
     div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
+        .row(10.)
         .min_h(px(26.))
         .text_size(theme::fs(12.))
         .child(
+            skin.tnum()
+                .w(em(12., 5.4))
+                .flex_shrink_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .whitespace_nowrap()
+                .child(value),
+        )
+        .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .rest()
                 .line_clamp(2)
                 .text_ellipsis()
                 .text_color(p.text_2)
@@ -447,19 +449,8 @@ pub fn stat_row(label: &str, value: String, note: String, skin: &Skin) -> Div {
         .child(
             skin.tnum()
                 .flex_shrink_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .whitespace_nowrap()
-                .child(value),
-        )
-        .child(
-            skin.tnum()
-                .flex_shrink_0()
-                .w(px(172.))
                 .text_right()
                 .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
                 .text_size(theme::fs(11.5))
                 .text_color(p.text_3)
                 .child(note),
@@ -471,8 +462,7 @@ pub fn bubble(skin: &Skin) -> Div {
     let p = &skin.p;
     div()
         .absolute()
-        .flex()
-        .flex_col()
+        .col()
         .gap(px(3.))
         .px(px(10.))
         .py(px(8.))
@@ -490,9 +480,7 @@ pub fn bubble(skin: &Skin) -> Div {
 pub fn bubble_line(color: Option<Hsla>, label: &str, value: String, skin: &Skin) -> Div {
     let p = &skin.p;
     div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
+        .row(6.)
         .child(
             div()
                 .size(px(7.))

@@ -6,15 +6,17 @@
 
 use gpui_kit::{
     AnyElement, App, AsyncApp, Div, Entity, FontWeight, InteractiveElement as _,
-    ParentElement as _, PathPromptOptions, SharedString, Stateful, Styled as _, div,
+    ParentElement as _, PathPromptOptions, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     format::bytes,
-    i18n::{L, Lang, count, lang},
+    i18n::{L, Lf, count},
     model::AppModel,
-    theme::{self, Palette},
+    theme::{self, KeyStop as _, Words as _, Palette},
+    views::dialogs::tip,
 };
 
 /// Under this height of the window the empty lists leave out their picture: with a hint over
@@ -36,14 +38,10 @@ pub fn adapter_button() -> &'static str {
 
 /// «Качаем в D:\Downloads · свободно 412 ГБ»: the words before it, the folder, and its disk's free space once known.
 pub fn folder_text(folder: &str, free: Option<u64>) -> (String, String, Option<String>) {
-    let (before, room) = match lang() {
-        Lang::En => ("Downloading to", "free"),
-        Lang::Ru => ("Качаем в", "свободно"),
-    };
     (
-        before.to_owned(),
+        L("Downloading to", "Качаем в").to_owned(),
         folder.to_owned(),
-        free.map(|b| format!("{room} {}", bytes(b))),
+        free.map(|b| Lf!("free {size}", "свободно {size}", size = bytes(b))),
     )
 }
 
@@ -108,8 +106,7 @@ pub fn adapter_bar(button: AnyElement, dense: bool, p: &Palette) -> Stateful<Div
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .rest()
                 .line_height(theme::fs(if dense { 16. } else { 17. }))
                 .child(adapter_text()),
         )
@@ -135,11 +132,8 @@ pub fn folder_line(
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(5.))
+                .rest()
+                .row(5.)
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(div().flex_shrink_0().text_color(p.text_2).child(before))
@@ -165,10 +159,7 @@ pub fn qb_text(n: usize) -> String {
         ["torrent", "torrents"],
         ["раздачу", "раздачи", "раздач"],
     );
-    match lang() {
-        Lang::En => format!("{n} can be brought over from qBittorrent"),
-        Lang::Ru => format!("Из\u{a0}qBittorrent можно перенести {n}"),
-    }
+    Lf!("{n} can be brought over from qBittorrent", "Из\u{a0}qBittorrent можно перенести {n}")
 }
 
 /// The line's button.
@@ -177,8 +168,31 @@ pub fn qb_button() -> &'static str {
 }
 
 /// The line under the folder's while a qBittorrent on this computer has torrents that are not
-/// here; the look's button opens the row in Settings that does it (`AppModel::open_qb_import`).
-pub fn qb_line(n: usize, button: AnyElement, dense: bool, p: &Palette) -> Stateful<Div> {
+/// here; the look's button opens the row in Settings that does it (`AppModel::open_qb_import`), ×
+/// takes the offer away for good (`AppModel::decline_qb`).
+pub fn qb_line(
+    n: usize,
+    button: AnyElement,
+    model: &Entity<AppModel>,
+    dense: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    let model = model.clone();
+    let (hover, press, ink) = (p.raise_2, p.raise_3, p.text);
+    let close = div()
+        .named("qb-line-x")
+        .key_stop()
+        .flex_shrink_0()
+        .size(px(28.))
+        .rounded(theme::r(6.))
+        .middle()
+        .text_color(p.text_3)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(ink))
+        .active(move |s| s.bg(press))
+        .child(theme::svg_icon_inherit("x", 12.))
+        .tooltip(tip(L("Don't offer again", "Больше не\u{a0}предлагать")))
+        .on_click(move |_, _, cx| model.update(cx, |m, cx| m.decline_qb(true, cx)));
     card("intake-qb-line", false, dense, p)
         .child(
             div()
@@ -186,19 +200,20 @@ pub fn qb_line(n: usize, button: AnyElement, dense: bool, p: &Palette) -> Statef
                 .text_color(p.text_2)
                 .child(theme::svg_icon_inherit("log-in", 16.)),
         )
-        .child(div().flex_1().min_w_0().truncate().child(qb_text(n)))
+        .child(div().rest().truncate().child(qb_text(n)))
         .child(button)
+        .child(close)
 }
 
 /// «Изменить»: the folder picker Settings uses; the folder chosen is saved with «Отменить»
 /// in the toast (`AppModel::set_download_dir`).
 pub fn pick_download_dir(model: Entity<AppModel>, cx: &mut App) {
-    let rx = crate::pick::paths(PathPromptOptions {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
         multiple: false,
         prompt: None,
-    }, cx);
+    });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let picked = match rx.await {
             Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -227,6 +242,7 @@ pub fn pick_download_dir(model: Entity<AppModel>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]

@@ -1,99 +1,125 @@
 //! The window's part of updating BoltTorrent (`bolttorrent_services::update` does the work): what the
-//! services tell about new versions, the toasts that say it, the buttons, and installing a
+//! services tell of new versions, the window of their news, the buttons, and installing a
 //! downloaded version when nobody is looking.
+//!
+//! A newer version is said once, by the pill in the title bar (`views::update`), which stays there: no
+//! note comes and goes for it. A note comes for what the person has to hear: that BoltTorrent was
+//! updated, that it could not be, and the answer to «Проверить обновления».
 
 use std::{
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use gpui_kit::{AsyncApp, Context, WeakEntity};
 
 use crate::{
     api::{UpdateFault, UpdateMode, UpdatePhase, UpdateView},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, SettingsSection, ToastAction, ToastTone},
-    views::settings::updates::{NOTES_ROW, UPDATE_ROW, fault_words},
+    views::{
+        session_ctl::Confirm,
+        settings::updates::fault_words,
+        update::{
+            news::NewsOf,
+            say::{Say, Trouble, say},
+        },
+    },
 };
 
 /// The window must have been out of sight this long before BoltTorrent restarts by itself.
 const UNSEEN: Duration = Duration::from_secs(10 * 60);
 /// Less than this coming in is no download worth waiting for, bytes a second.
 const TRICKLE: u64 = 10 * 1024;
+/// The note that answers «Проверить обновления», and the one of an installation that failed.
+const CHECK: &str = "update-check";
+const FAILED: &str = "update-failed";
+/// The note that BoltTorrent was updated.
+const UPDATED: &str = "updated";
 
 /// What the window remembers about updates besides the services' view.
 #[derive(Default)]
 pub struct UpdateWatch {
-    /// The version and phase a toast has told of in this run.
-    said: Option<(String, UpdatePhase)>,
+    /// How things stood before the look that is going on.
+    phase: UpdatePhase,
+    /// The person asked whether there is a newer version and has no answer yet.
+    asked: bool,
     /// Since when the window is out of sight.
     hidden: Option<Instant>,
 }
 
 impl AppModel {
-    /// The services' news about a version; what the user should know becomes a toast.
+    /// What there is to say of a newer version now (`views::update::say`).
+    pub fn update_say(&self) -> Say {
+        let v = &self.update;
+        let phase = match &v.phase {
+            UpdatePhase::Checking if v.found.is_some() => &self.update_watch.phase,
+            now => now,
+        };
+        say(v, phase, self.update_mode())
+    }
+
+    /// The services' news about a version.
     pub(crate) fn take_update(&mut self, v: UpdateView, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.update, v.clone());
+        if v.phase != UpdatePhase::Checking {
+            self.update_watch.phase = v.phase.clone();
+        }
         if let Some(tray) = cx.try_global::<crate::tray::Tray>() {
-            let ready = v.phase == UpdatePhase::Ready;
-            tray.set_update(v.found.as_ref().filter(|_| ready).map(|f| f.version.clone()));
+            tray.set_update(match self.update_say() {
+                Say::Ready(version) => Some(version),
+                _ => None,
+            });
+        }
+        // Installed (the demo goes on without a restart), or taken back: nothing to show there.
+        if v.found.is_none() && self.news == Some(NewsOf::Update) {
+            self.news = None;
         }
         if v.updated_from.is_some() && old.updated_from.is_none() {
-            let text = match lang() {
-                Lang::En => format!("BoltTorrent is updated to {}", v.current),
-                Lang::Ru => format!("BoltTorrent обновлён до {}", v.current),
-            };
-            let notes = v.news.is_some().then(|| ToastAction {
-                label: L("What's new", "Что нового").to_owned(),
-                run: Rc::new(|m: &mut AppModel, cx: &mut Context<AppModel>| {
-                    m.show_updates(NOTES_ROW, cx)
-                }),
-            });
-            self.toast(text, ToastTone::Ok, Some(15), notes, cx);
+            let text = Lf!(
+                "BoltTorrent is updated to {current}",
+                "BoltTorrent обновлён до {current}",
+                current = v.current,
+            );
+            let news = self.whats_new_action();
+            self.toast_instead(UPDATED, text, ToastTone::Ok, Some(15), news, cx);
         }
-        if let Some(f @ UpdateFault::Install(_)) = &v.fault
+        if let Some(f @ (UpdateFault::Install(_) | UpdateFault::NotAllowed)) = &v.fault
             && old.fault.as_ref() != Some(f)
         {
             let text = fault_words(f);
-            self.toast(text, ToastTone::Error, None, Some(open_updates()), cx);
+            let more = ToastAction::new(L("What to do", "Что делать"), |m, cx| m.open_news(cx));
+            self.toast_instead(FAILED, text, ToastTone::Error, None, Some(more), cx);
         }
-        let Some(version) = v.found.as_ref().map(|f| f.version.clone()) else {
-            return;
-        };
-        let asks = !v.installed || self.update_mode() != UpdateMode::Auto;
-        let tell = match v.phase {
-            UpdatePhase::Found => asks && v.fault.is_none(),
-            // A version that failed has said so already.
-            UpdatePhase::Ready => !matches!(v.fault, Some(UpdateFault::Install(_))),
-            _ => false,
-        };
-        let what = (version.clone(), v.phase.clone());
-        if !tell || self.update_watch.said.as_ref() == Some(&what) {
-            return;
+        if self.update_watch.asked && v.phase != UpdatePhase::Checking {
+            self.answer_check(&v, cx);
         }
-        self.update_watch.said = Some(what);
-        // Settings is open: its row says it.
-        if self.settings_open {
-            return;
+    }
+
+    /// What «Проверить обновления» found: the news, where nothing else is open, or a note.
+    fn answer_check(&mut self, v: &UpdateView, cx: &mut Context<Self>) {
+        self.update_watch.asked = false;
+        self.dismiss_topic(CHECK, cx);
+        if let Some(fault) = &v.fault {
+            let again = ToastAction::new(L("Try again", "Повторить"), |m, cx| {
+                m.look_for_updates(cx)
+            });
+            let text = fault_words(fault);
+            self.toast_instead(CHECK, text, ToastTone::Error, Some(12), Some(again), cx);
+        } else if v.found.is_some() {
+            // It was asked for; but what was opened meanwhile is not covered, the pill is there.
+            if !self.modal_open() {
+                self.open_news(cx);
+            }
+        } else {
+            let text = Lf!(
+                "You have the latest version, {current}",
+                "У вас последняя версия, {current}",
+                current = v.current,
+            );
+            let news = self.whats_new_action();
+            self.toast_instead(CHECK, text, ToastTone::Ok, Some(8), news, cx);
         }
-        let (text, action) = match (&v.phase, lang()) {
-            (UpdatePhase::Ready, l) => (
-                match l {
-                    Lang::En => format!("BoltTorrent {version} is downloaded"),
-                    Lang::Ru => format!("Скачана новая версия: {version}"),
-                },
-                ToastAction {
-                    label: L("Restart and update", "Обновить").to_owned(),
-                    run: Rc::new(|m: &mut AppModel, cx: &mut Context<AppModel>| {
-                        m.install_update(cx)
-                    }),
-                },
-            ),
-            (_, Lang::En) => (format!("BoltTorrent {version} is out"), open_updates()),
-            (_, Lang::Ru) => (format!("Вышла новая версия: {version}"), open_updates()),
-        };
-        self.toast(text, ToastTone::Info, Some(20), Some(action), cx);
     }
 
     pub fn update_mode(&self) -> UpdateMode {
@@ -102,19 +128,113 @@ impl AppModel {
             .map_or(UpdateMode::default(), |a| a.behaviour.updates)
     }
 
+    // ---- the news ----------------------------------------------------------------------------
+
+    /// What a press on the pill does: the news of the newer version with the button that puts it
+    /// in. From the disk image there is something to do first.
+    pub fn open_news(&mut self, cx: &mut Context<Self>) {
+        match self.update_say() {
+            Say::Nothing => self.news = Some(NewsOf::Current),
+            Say::Trouble(Trouble::Image { can_move }, _) => self.ask_move(can_move),
+            _ => self.show_news(cx),
+        }
+        cx.notify();
+    }
+
+    /// The news of the newer version, whatever stands in its way.
+    pub fn show_news(&mut self, cx: &mut Context<Self>) {
+        // It says at its foot what the note said.
+        self.dismiss_topic(FAILED, cx);
+        self.news = Some(NewsOf::Update);
+        cx.notify();
+    }
+
+    /// «Что нового»: what the version that runs brought.
+    pub fn open_whats_new(&mut self, cx: &mut Context<Self>) {
+        // The note that leads here has done its work.
+        self.dismiss_topic(UPDATED, cx);
+        self.news = Some(NewsOf::Current);
+        cx.notify();
+    }
+
+    pub fn close_news(&mut self, cx: &mut Context<Self>) {
+        self.news = None;
+        cx.notify();
+    }
+
+    /// The button of a note about the version that runs.
+    pub fn whats_new_action(&self) -> Option<ToastAction> {
+        Some(ToastAction::new(L("What's new", "Что нового"), |m, cx| m.open_whats_new(cx)))
+    }
+
     /// Settings → General, brought to a row of «Обновления».
     pub fn show_updates(&mut self, row: &str, cx: &mut Context<Self>) {
         self.settings_start = Some(format!("jump:{row}"));
         self.open_settings(true, Some(SettingsSection::General), cx);
     }
 
-    /// «Проверить обновления» of the menus and the palette: the answer shows in Settings.
+    // ---- a Mac: from the disk image into Applications ----------------------------------------------
+
+    /// The question before BoltTorrent moves itself into Applications, or how to do it by hand.
+    fn ask_move(&mut self, can_move: bool) {
+        let title = L(
+            "BoltTorrent is not installed yet",
+            "BoltTorrent ещё не\u{a0}установлен",
+        );
+        self.win.confirm = Some(if can_move {
+            Confirm {
+                title: title.to_owned(),
+                about: None,
+                text: L(
+                    "It runs from the disk image and can't update itself there. It will move to Applications, open from there and eject the image. Your torrents and settings stay.",
+                    "Он запущен с\u{a0}образа диска и\u{a0}обновляться там не\u{a0}может. BoltTorrent переместит себя в\u{a0}«Программы», откроется оттуда и\u{a0}извлечёт образ. Раздачи и\u{a0}настройки останутся.",
+                )
+                .to_owned(),
+                ok: L("Move to Applications", "Переместить в\u{a0}«Программы»").to_owned(),
+                danger: false,
+                run: Rc::new(|m: &mut AppModel, cx: &mut Context<AppModel>| m.move_to_applications(cx)),
+                other: None,
+            }
+        } else {
+            Confirm {
+                title: title.to_owned(),
+                about: None,
+                text: L(
+                    "It runs from the disk image and can't update itself there. Quit it, drag it to Applications in the image's window and open it from there.",
+                    "Он запущен с\u{a0}образа диска и\u{a0}обновляться там не\u{a0}может. Завершите его, перетащите в\u{a0}«Программы» в\u{a0}окне образа и\u{a0}откройте оттуда.",
+                )
+                .to_owned(),
+                ok: L("Quit BoltTorrent", "Завершить BoltTorrent").to_owned(),
+                danger: false,
+                run: Rc::new(crate::views::session_ctl::leave),
+                other: None,
+            }
+        });
+    }
+
+    /// BoltTorrent copies itself into Applications and opens from there once this one has quit.
+    pub fn move_to_applications(&mut self, cx: &mut Context<Self>) {
+        let call = self.backend().move_to_applications();
+        let what = L(
+            "Couldn't move BoltTorrent",
+            "Не удалось переместить BoltTorrent",
+        );
+        self.then_quit(what, call, cx);
+    }
+
+    // ---- looking, downloading, installing -----------------------------------------------------------
+
+    /// «Проверить обновления» of the menus and the palette: the news when there is a newer
+    /// version, else a look and its answer where the person is.
     pub fn look_for_updates(&mut self, cx: &mut Context<Self>) {
-        self.show_updates(UPDATE_ROW, cx);
-        if matches!(
-            self.update.phase,
-            UpdatePhase::Idle | UpdatePhase::Fresh | UpdatePhase::Found
-        ) {
+        if self.update_say() != Say::Nothing {
+            return self.open_news(cx);
+        }
+        self.update_watch.asked = true;
+        self.dismiss_topic(CHECK, cx);
+        let text = L("Looking for a newer version…", "Ищем новую версию…");
+        self.toast_instead(CHECK, text, ToastTone::Info, Some(60), None, cx);
+        if self.update.phase != UpdatePhase::Checking {
             self.check_update(cx);
         }
     }
@@ -152,19 +272,71 @@ impl AppModel {
             return;
         }
         let call = self.backend().install_update(!self.shown);
-        let task = self.act(
-            L("Couldn't start the update", "Не удалось начать обновление"),
-            call,
-            cx,
-        );
+        let what = L("Couldn't start the update", "Не удалось начать обновление");
+        self.then_quit(what, call, cx);
+    }
+
+    /// What the next start would not know: the tab of the network, the torrent and the window's place
+    /// are kept anyway.
+    fn keep_for_the_next(&self) {
+        if let Some(path) = self.prefs_path()
+            && self.stats_open
+            && let Err(e) = crate::prefs::save_reopen_stats(&path, true)
+        {
+            tracing::warn!("Could not keep the open tab: {e:#}");
+        }
+    }
+
+    /// The first start after an update goes on where the last one stopped.
+    pub(crate) fn reopen_after_update(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.prefs.reopen_stats) {
+            return;
+        }
+        if let Some(path) = self.prefs_path()
+            && let Err(e) = crate::prefs::save_reopen_stats(&path, false)
+        {
+            tracing::warn!("Could not note that the tab is open again: {e:#}");
+        }
+        self.open_stats(cx);
+    }
+
+    /// «Обновить» of the tray. Over something half done the window comes up with the news instead:
+    /// a restart would lose it.
+    pub fn update_from_the_tray(&mut self, cx: &mut Context<Self>) -> bool {
+        let at_once = if self.win.locked {
+            self.win.held.is_empty()
+        } else {
+            !self.half_done()
+        };
+        if at_once {
+            self.install_update(cx);
+        } else if !self.win.locked {
+            self.open_news(cx);
+        }
+        at_once
+    }
+
+    /// `call` hands BoltTorrent over to its next copy: after an Ok this one quits.
+    fn then_quit(
+        &mut self,
+        what: &'static str,
+        call: crate::api::Call<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.act(what, call, cx);
         let demo = self.is_demo();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if task.await.is_some() && !demo {
-                let _ = this.update(cx, |_, cx| cx.quit());
+                let _ = this.update(cx, |m, cx| {
+                    m.keep_for_the_next();
+                    cx.quit();
+                });
             }
         })
         .detach();
     }
+
+    // ---- by itself ---------------------------------------------------------------------------
 
     /// Every snapshot: a downloaded version is installed while nobody is looking.
     pub(crate) fn update_alone(&mut self, cx: &mut Context<Self>) {
@@ -185,42 +357,28 @@ impl AppModel {
         }
     }
 
+    /// Something a restart would lose: any window open over the list (a torrent being added, a page
+    /// of Settings, what a search found, a question), things that wait for the password, words
+    /// typed into the filter.
+    fn half_done(&self) -> bool {
+        self.gate.is_some() || self.modal_open() || !self.win.held.is_empty() || !self.search.is_empty()
+    }
+
     /// Whether the window, out of sight for `unseen`, may restart to update: nothing comes in,
-    /// nothing is being checked, moved or watched, and no dialog is left half filled.
+    /// nothing is being checked, moved or watched, and nothing is left half done.
     pub(crate) fn may_update_alone(&self, unseen: Duration) -> bool {
         let v = &self.update;
         let waits = v.phase == UpdatePhase::Ready
-            && v.installed
+            && v.installed()
             && v.alone
             && self.update_mode() == UpdateMode::Auto;
-        let filling = self.gate.is_some()
-            || self.create_open
-            || self.editing.is_some()
-            || self.links.is_some()
-            || self.add_peers_for.is_some()
-            || self.replacing_trackers.is_some()
-            || self.settings_file.is_some()
-            || self.removing.is_some()
-            || self.rss_open
-            || self.picking_look
-            || self.win.confirm.is_some();
         waits
             && unseen >= UNSEEN
-            && !filling
+            && !self.half_done()
             && !self.backend().busy()
             && self.snap.as_deref().is_some_and(|s| {
                 s.down_bps < TRICKLE
                     && !s.torrents.iter().any(|t| t.state.on_files())
             })
-    }
-}
-
-/// «Показать»: the row in Settings, where the rest is done.
-fn open_updates() -> ToastAction {
-    ToastAction {
-        label: L("Show", "Показать").to_owned(),
-        run: Rc::new(|m: &mut AppModel, cx: &mut Context<AppModel>| {
-            m.show_updates(UPDATE_ROW, cx)
-        }),
     }
 }

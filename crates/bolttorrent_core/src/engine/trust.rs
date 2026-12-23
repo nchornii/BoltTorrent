@@ -38,6 +38,88 @@ pub(super) fn upload_failure_text(failure: &UploadCheckFailure) -> String {
     }
 }
 
+/// One file of a download as "Mark as complete" sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteFile {
+    /// Its index in the torrent.
+    pub index: usize,
+    /// Its path in the torrent, its parts joined with `/`.
+    pub path: String,
+    /// Its length in the torrent.
+    pub expected: u64,
+    /// One of the files the download fetches.
+    pub chosen: bool,
+    /// Where it is on disk (the name with the ending of unfinished files first); None when it is
+    /// not there.
+    pub on_disk: Option<PathBuf>,
+    /// Its length there.
+    pub found: Option<u64>,
+    /// Both its own name and the one of an unfinished file (`on_disk`) are there: which one holds
+    /// its data is not known, so the download cannot be marked complete.
+    pub both_names: bool,
+    /// Why its length could not be read.
+    pub unreadable: Option<String>,
+    /// Its size fits, and a check of it (issue #42) found only so many bytes whole.
+    pub damaged: Option<u64>,
+}
+
+impl CompleteFile {
+    /// The ending of unfinished files it has on disk (`.!qB` or another chosen one), if any.
+    pub fn ending(&self) -> Option<&str> {
+        let own = self.path.rsplit('/').next()?;
+        let there = self.on_disk.as_ref()?.file_name()?.to_str()?;
+        there.strip_prefix(own).filter(|e| !e.is_empty())
+    }
+
+    /// Its length on disk is the one in the torrent (an empty file may be missing).
+    pub fn fits(&self) -> bool {
+        !self.both_names
+            && self.unreadable.is_none()
+            && self.damaged.is_none()
+            && match self.found {
+                Some(length) => length == self.expected,
+                None => self.expected == 0,
+            }
+    }
+}
+
+/// What marking a download complete would claim, and what stands in its way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteReport {
+    pub hash: String,
+    pub name: String,
+    /// Every file of the torrent (padding files left out), in its order.
+    pub files: Vec<CompleteFile>,
+    /// The size of the chosen files.
+    pub chosen_bytes: u64,
+    /// Of them, the bytes of the files that have their full size on disk: what is claimed.
+    pub claimed_bytes: u64,
+    /// Why it cannot be marked complete; empty when it can.
+    pub refused: Vec<String>,
+}
+
+impl CompleteReport {
+    pub fn can_mark(&self) -> bool {
+        self.refused.is_empty()
+    }
+
+    /// The chosen files whose size does not fit: their pieces are not claimed, they download.
+    pub fn mismatched(&self) -> impl Iterator<Item = &CompleteFile> {
+        self.files.iter().filter(|f| f.chosen && !f.fits())
+    }
+
+    fn refusal(seed: &Seed, why: String) -> Self {
+        Self {
+            hash: seed.info_hash.clone(),
+            name: seed.shown_name().to_owned(),
+            files: Vec::new(),
+            chosen_bytes: 0,
+            claimed_bytes: 0,
+            refused: vec![why],
+        }
+    }
+}
+
 /// The report of one download from its files on disk. Reads only their names and sizes. Blocks.
 fn report_of(seed: &Seed) -> anyhow::Result<CompleteReport> {
     let (_, meta) = read_seed_metainfo(seed)?;
@@ -69,11 +151,19 @@ fn report_of(seed: &Seed) -> anyhow::Result<CompleteReport> {
     };
     for file in &meta.files {
         let placed = where_now.get(&file.index);
-        let on_disk = placed.and_then(|p| p.on_disk());
+        // Left out, its parts in a folder of their own (issue #55).
+        let part = seed.part_of(file.index);
+        let on_disk = match &part {
+            Some((path, _)) => path.is_file().then(|| path.clone()),
+            None => placed.and_then(|p| p.on_disk()),
+        };
         let (found, unreadable) = match &on_disk {
             Some(path) => match librqbit::storage::regular_file_length(path) {
                 // Deleted (issue #34), and all that is kept of it is there: the pieces its
                 // neighbours share with it can be claimed.
+                Ok(Some(there)) if let Some((_, ends)) = &part => {
+                    (Some(ends.whole_length(file.length, there)), None)
+                }
                 Ok(Some(there)) if let Some(gone) = meta.deleted.get(&file.index) => {
                     (Some(gone.kept.whole_length(file.length, there)), None)
                 }
@@ -92,8 +182,9 @@ fn report_of(seed: &Seed) -> anyhow::Result<CompleteReport> {
                 .is_none_or(|chosen| chosen.contains(&file.index)),
             on_disk,
             found,
-            both_names: placed.is_some_and(|p| p.twice()),
+            both_names: part.is_none() && placed.is_some_and(|p| p.twice()),
             unreadable,
+            damaged: None,
         };
         if entry.chosen {
             report.chosen_bytes += entry.expected;
@@ -134,12 +225,8 @@ fn report_of(seed: &Seed) -> anyhow::Result<CompleteReport> {
 impl Engine {
     /// Issue #29: what "Mark as complete" would claim for each of these downloads, from the names
     /// and sizes of their files. Changes nothing.
-    pub fn completion_report(
-        &self,
-        hashes: Vec<String>,
-    ) -> impl Future<Output = anyhow::Result<Vec<CompleteReport>>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move {
+    pub fn completion_report(&self, hashes: Vec<String>) -> Answer<Vec<CompleteReport>> {
+        self.run(|sh| async move {
             let mut reports = Vec::with_capacity(hashes.len());
             for hash in hashes {
                 reports.push(sh.completion_report(&hash).await?);
@@ -152,13 +239,8 @@ impl Engine {
     /// with its size, without reading them; each piece is hashed before it is uploaded, and one that fails sends the
     /// download to a full check. `confirmed`: the user was shown the report and agreed. All or
     /// nothing: when one of them cannot be marked, none is.
-    pub fn mark_complete(
-        &self,
-        hashes: Vec<String>,
-        confirmed: bool,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.mark_complete(hashes, confirmed).await })
+    pub fn mark_complete(&self, hashes: Vec<String>, confirmed: bool) -> Answer<Batch> {
+        self.run(|sh| async move { sh.mark_complete(hashes, confirmed).await })
     }
 }
 
@@ -187,7 +269,23 @@ impl Shared {
         let report = tokio::task::spawn_blocking(move || report_of(&look))
             .await
             .context("Could not look at the files of the torrent")?;
-        Ok(report.unwrap_or_else(|e| CompleteReport::refusal(&seed, format!("{e:#}"))))
+        let mut report = match report {
+            Ok(report) => report,
+            Err(e) => return Ok(CompleteReport::refusal(&seed, format!("{e:#}"))),
+        };
+        // Issue #42: a check of these very files found them damaged. Their size proves nothing then.
+        let damaged = self.file_checks.damaged(hash);
+        for file in report.files.iter_mut().filter(|f| f.chosen && f.fits()) {
+            if let Some(found) = damaged.get(&file.index).filter(|d| d.on_disk == file.found) {
+                file.damaged = Some(found.good);
+                report.claimed_bytes -= file.expected;
+                report.refused.push(format!(
+                    "Of {} only {} bytes of {} are whole",
+                    file.path, found.good, file.expected
+                ));
+            }
+        }
+        Ok(report)
     }
 
     async fn mark_complete(&self, hashes: Vec<String>, confirmed: bool) -> anyhow::Result<Batch> {
@@ -195,7 +293,7 @@ impl Shared {
             confirmed,
             "Marking a torrent complete needs a confirmation. Its files are not read; each piece is checked before it is uploaded"
         );
-        let _guard = self.op_lock.lock().await;
+        let _guard = self.my_turn().await;
         ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
         let mut batch = Batch::default();
         let mut reports = Vec::with_capacity(hashes.len());
@@ -246,21 +344,26 @@ impl Shared {
         let id = Id20::from_str(hash).map_err(|e| anyhow!("{e}"))?;
         let handle = torrent_handle(Some(&session), hash)
             .context("The torrent is not in its session yet. Try again in a moment")?;
-        let whole: HashSet<usize> = report
-            .files
-            .iter()
-            .filter(|f| f.fits())
-            .map(|f| f.index)
-            .collect();
-        let bits = handle.claimable_pieces(seed.only_files.as_deref(), |i| whole.contains(&i))?;
+        let old = session.load_fastresume(id).await?;
+        // A file left out takes nothing from the chosen ones, however much of it there is: the
+        // pieces it shares with them stay when they were here (issue #62), and otherwise are looked for
+        // on the disk while the download counts as complete without them.
+        let on_disk: HashMap<usize, u64> =
+            report.files.iter().filter_map(|f| Some((f.index, f.found?))).collect();
+        let had = handle.have_pieces().ok().map(|(have, _)| have.into_boxed_slice());
+        let said = handle.made_by_hand(
+            seed.only_files.as_deref(),
+            |index| on_disk.get(&index).copied(),
+            had.as_deref().or(old.as_deref()),
+        )?;
         ensure!(
-            bits.iter().any(|b| *b != 0),
+            !said.says_nothing(),
             "None of its pieces lies wholly in files of their full size"
         );
         self.settle_held_move(hash, true)?;
         self.ensure_not_moving(hash)?;
         self.ensure_drop_over(hash)?;
-        let old = session.load_fastresume(id).await?;
+        self.end_file_check(hash, FilesCheckEnd::Interrupted).await;
         self.collect(seed.kind, &session);
         drop(handle);
         // Out of its session, its saved bitfield kept, so a failure below can put it back.
@@ -268,7 +371,7 @@ impl Shared {
             .forget_keep_fastresume(TorrentIdOrHash::Hash(id))
             .await?;
         let marked = async {
-            session.store_fastresume(id, bits).await?;
+            session.store_hand_made(id, said).await?;
             self.edit_seed(hash, |seed| {
                 seed.marked_complete = true;
                 seed.stalled_secs = 0;
@@ -277,9 +380,11 @@ impl Shared {
         }
         .await;
         if let Err(e) = marked {
+            // Nothing that was said is left, of the shared pieces either.
+            let back = self.forget_pieces(seed.kind, hash).await;
             let back = match old {
                 Some(old) => session.store_fastresume(id, old).await,
-                None => session.clear_fastresume(id).await,
+                None => back,
             };
             if let Err(back) = back {
                 tracing::warn!("Could not put back the saved pieces of {hash}: {back:#}");
@@ -389,15 +494,6 @@ pub(super) mod tests {
             .unwrap()
     }
 
-    pub(in crate::engine) fn offline(root: &Path) -> Engine {
-        let config = Config {
-            data_dir: Some(root.join("state")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-    }
-
     /// Intake's session: no ports, no DHT, no trackers.
     pub(in crate::engine) async fn session(engine: &Engine, root: &Path) -> Arc<Session> {
         let session = Session::new_with_opts(
@@ -451,6 +547,8 @@ pub(super) mod tests {
                 && matches!(handle.stats().state, TorrentStatsState::Live)
                 && done(&handle)
             {
+                // Its check may have ended after that tick had looked: the list hears of it now.
+                tick(engine, session).await;
                 return handle;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

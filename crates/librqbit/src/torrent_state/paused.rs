@@ -1,10 +1,10 @@
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
-use size_format::SizeFormatterBinary as SF;
 use tracing::{trace, warn};
 
 use crate::{
     chunk_tracker::{ChunkTracker, HaveNeededSelected},
+    size_text::SizeText,
     storage::TorrentStorage,
     type_aliases::FileStorage,
 };
@@ -45,7 +45,7 @@ pub(crate) fn size_chosen_files(
             trace!(
                 "Set length for file {:?} to {} in {:?}",
                 fi.relative_filename,
-                SF::new(fi.len),
+                SizeText(fi.len),
                 now.elapsed()
             );
         }

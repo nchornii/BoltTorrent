@@ -25,7 +25,7 @@ impl<'a> Query<'a> {
             .map_or(text, |(_, h)| h).split(['&', ' ']).next().unwrap_or_default();
         let prefix = (hash.len() >= 6 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash);
         let now = crate::clock::now()
-            .duration_since(web_time::UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         Self { text, prefix, partial_hash: hash == text, parsed: query::parse(text), now }
     }
@@ -213,6 +213,7 @@ mod tests {
             contacted: true,
             updating: false,
             warning: warning.map(Into::into),
+            sent_peers: None,
         }
     }
 

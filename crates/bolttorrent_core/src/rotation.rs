@@ -35,11 +35,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(not(target_family = "wasm"))]
 use librqbit::SwarmReport;
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_family = "wasm"))]
 pub(crate) mod scrape;
 
 /// Numbers older than this say nothing any more.
@@ -107,7 +105,6 @@ pub(crate) struct Swarm {
 /// different parts, and adding them up would count a peer twice. Both numbers are of one answer.
 /// `finished_unix`: since when the download is complete; in answers to its announces since then
 /// one of the seeds is us.
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn swarm_of(
     reports: impl IntoIterator<Item = SwarmReport>,
     finished_unix: Option<u64>,

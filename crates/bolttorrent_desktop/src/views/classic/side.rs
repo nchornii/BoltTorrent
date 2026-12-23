@@ -8,43 +8,54 @@
 //! it among the others, a right click offers the same and hiding it (Settings → «Раскладка»
 //! brings hidden ones back).
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Bounds, Context, Div, DragMoveEvent, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, PathBuilder, Pixels,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
+    AnyElement, AppContext as _, Context, Div, DragMoveEvent, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
 use crate::{
-    api::{Kind, Link, Torrent},
-    format::speed,
-    i18n::L,
-    layout::Section,
+    api::{ChartSpan, Kind, Link, Torrent},
+    i18n::{L, Lf},
+    layout::{self, ClassicLayout, Section},
     model::SettingsSection,
+    model_chart::{ChartAt, span_name},
     tabs::TabId,
     theme::{self, Palette},
     views::{
         drag,
         list::find::{self, TrackerFilter},
+        speed_halves::{self, Dress, Halves},
     },
 };
 
 use super::{
     ClassicView, Frame, Pop, Status,
-    labels::{self, NameOf, RowsMove},
+    labels::{NameOf, RowsMove},
+    size,
     ui::{self, cat_color},
 };
 
-/// The folders the sidebar lists at most, the fullest first.
-const FOLDERS: usize = 8;
-/// The speed card at the sidebar's foot, and the window height it needs.
-const CARD_H: f32 = 78.;
+/// How many trackers and folders the sidebar lists, the fullest first, before «Ещё 12» opens the
+/// rest; a rest shorter than that line is worth is listed at once.
+const FIRST: usize = 8;
+const REST: usize = 2;
+/// The window height the speed graph at the sidebar's foot needs.
 const CARD_ROOM: f32 = 700.;
-/// How much of the history its graph shows, in samples.
+/// How much of the history it shows until another time is chosen: three minutes, a sample a second.
 const CARD_SPAN: usize = 180;
+/// The most points of its lines: about as many as it is wide for.
+const CARD_POINTS: usize = 200;
+/// Its margins are those of the filters over it.
+const CARD_PAD: f32 = 18.;
+
+/// The upper edge of the speed graph being dragged.
+#[derive(Clone, Copy)]
+struct SpeedDrag;
 
 /// A section of the sidebar being dragged to another place.
 #[derive(Clone, Copy)]
@@ -54,19 +65,13 @@ fn section_name(s: Section) -> &'static str {
     s.name()
 }
 
-/// Height of an item and the step between items (`.t-f` and the 1 px gap of `.t-side`).
-fn item_h() -> f32 {
-    theme::grow(theme::fit().side_item)
-}
-fn pitch() -> f32 {
-    theme::grow(theme::fit().side_pitch)
-}
-
 /// What an item shows on its left.
 enum Mark {
     Icon(&'static str, Hsla),
     Dot(Hsla),
     Tag(Hsla),
+    /// In the ink of its words.
+    Quiet(&'static str),
 }
 
 /// The tracker filter's lines as they were worked out, and what for.
@@ -92,7 +97,8 @@ struct Item {
     naming: bool,
     mark: Mark,
     label: String,
-    count: usize,
+    /// None: a line that is no filter («Ещё 12»).
+    count: Option<usize>,
     on: bool,
     click: OnClick,
     /// The torrents of a filter, for its right-click menu (start, stop, remove them all).
@@ -108,12 +114,36 @@ impl Item {
             naming: false,
             mark,
             label,
-            count,
+            count: Some(count),
             on,
             click,
             pass: None,
         }
     }
+}
+
+/// The line that opens the rest of a long list, or closes it again.
+fn more_line(rest: usize, open: bool, field: fn(&mut ClassicView) -> &mut bool) -> Item {
+    let label = match open {
+        true => L("Fewer", "Свернуть").to_owned(),
+        false => Lf!("{rest} more", "Ещё {rest}"),
+    };
+    let icon = if open { "chevron-up" } else { "chevron-down" };
+    let click: OnClick = Rc::new(move |this: &mut ClassicView, cx: &mut Context<ClassicView>| {
+        let f = field(this);
+        *f = !*f;
+        cx.notify();
+    });
+    Item {
+        count: None,
+        ..Item::new(Mark::Quiet(icon), label, 0, false, click)
+    }
+}
+
+/// How many lines of `n` a list shows, and whether it needs [`more_line`].
+fn cut(n: usize, open: bool) -> (usize, bool) {
+    let long = n > FIRST + REST;
+    (if long && !open { FIRST } else { n }, long)
 }
 
 /// A filter of one value: a click puts it on, a second one lets it go; from Statistics (where
@@ -133,7 +163,7 @@ fn toggling(
 }
 
 /// The last part of a path, and the whole of a short one.
-fn short_path(path: &str) -> String {
+pub(super) fn short_path(path: &str) -> String {
     let last = path
         .trim_end_matches(['\\', '/'])
         .rsplit(['\\', '/'])
@@ -146,19 +176,25 @@ fn short_path(path: &str) -> String {
     }
 }
 
-fn status_mark(s: Status, p: &Palette) -> Mark {
+/// The icon of a status and its colour.
+pub(super) fn status_icon(s: Status, p: &Palette) -> (&'static str, Hsla) {
     match s {
-        Status::All => Mark::Icon("layers", p.text),
-        Status::Active => Mark::Icon("arrow-up-down", p.blue),
-        Status::Stalled => Mark::Icon("hourglass", p.amber),
-        Status::Downloading => Mark::Icon("circle-arrow-down", p.blue),
-        Status::Seeding => Mark::Icon("circle-arrow-up", p.green),
-        Status::Completed => Mark::Icon("circle-check", p.green),
-        Status::Paused => Mark::Icon("circle-pause", p.gray),
-        Status::Queued => Mark::Icon("clock", p.gray),
-        Status::Checking => Mark::Icon("scan-search", p.amber),
-        Status::Errors => Mark::Icon("triangle-alert", p.red),
+        Status::All => ("layers", p.text),
+        Status::Active => ("arrow-up-down", p.blue),
+        Status::Stalled => ("hourglass", p.amber),
+        Status::Downloading => ("circle-arrow-down", p.blue),
+        Status::Seeding => ("circle-arrow-up", p.green),
+        Status::Completed => ("circle-check", p.green),
+        Status::Paused => ("circle-pause", p.gray),
+        Status::Queued => ("clock", p.gray),
+        Status::Checking => ("scan-search", p.amber),
+        Status::Errors => ("triangle-alert", p.red),
     }
+}
+
+fn status_mark(s: Status, p: &Palette) -> Mark {
+    let (icon, color) = status_icon(s, p);
+    Mark::Icon(icon, color)
 }
 
 impl ClassicView {
@@ -176,11 +212,9 @@ impl ClassicView {
         div()
             .id(SharedString::from(format!("cl-lab-{s:?}")))
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .pt(px(12.))
-            .pb(px(5.))
+            .row(4.)
+            .pt(px(size::part(12., 9.)))
+            .pb(px(size::part(5., 3.)))
             .px(px(10.))
             .text_size(theme::fs(10.5))
             .font_weight(FontWeight::MEDIUM)
@@ -199,13 +233,13 @@ impl ClassicView {
             ))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .rest()
                     .truncate()
                     .child(section_name(s).to_uppercase()),
             )
             .children(right)
-            .tooltip(ui::tip(if folded {
+            // Not over the menu that a right click opened here.
+            .when(self.row_menu.is_none(), |d| d.tooltip(ui::tip(if folded {
                 L(
                     "Unfold · drag to move · right click for more",
                     "Развернуть · перетащите, чтобы переставить · правый щелчок — ещё",
@@ -215,7 +249,7 @@ impl ClassicView {
                     "Fold · drag to move · right click for more",
                     "Свернуть · перетащите, чтобы переставить · правый щелчок — ещё",
                 )
-            }))
+            })))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.edit_layout(cx, |l| l.toggle_fold(s));
             }))
@@ -276,6 +310,18 @@ impl ClassicView {
                 move |this, _, cx| this.edit_layout(cx, |l| l.toggle_section(s)),
             ),
             Pop::Sep,
+            Pop::check(
+                L("Hide empty filters", "Прятать пустые фильтры"),
+                l.hide_empty,
+                false,
+                |this, _, cx| this.edit_layout(cx, |l| l.hide_empty = !l.hide_empty),
+            ),
+            Pop::check(
+                L("Speed graph", "График скорости"),
+                l.speed_card,
+                false,
+                |this, _, cx| this.edit_layout(cx, |l| l.speed_card = !l.speed_card),
+            ),
             Pop::item(
                 L("Layout settings…", "Настроить раскладку…"),
                 Some("layout-dashboard"),
@@ -322,7 +368,7 @@ impl ClassicView {
         // The highlight stands on the chosen item at once: the filters are clicked all day long,
         // and a highlight sliding after every click only got in the way.
         let shown: f32 = if on.is_some() { 1. } else { 0. };
-        let y = on.map_or(0., |i| i as f32 * pitch());
+        let y = on.map_or(0., |i| i as f32 * size::side_pitch());
         let clicks: Vec<_> = items.iter().map(|i| i.click.clone()).collect();
         let keys = cx.listener(move |this, e: &gpui_kit::KeyDownEvent, _, cx| {
             let down = match e.keystroke.key.as_str() {
@@ -351,8 +397,7 @@ impl ClassicView {
             .key_stop()
             .on_key_down(keys)
             .relative()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(1.))
             .child(
             div()
@@ -360,7 +405,7 @@ impl ClassicView {
                 .left_0()
                 .right_0()
                 .top(px(y))
-                .h(px(item_h()))
+                .h(px(size::side_item()))
                 .rounded(theme::r(7.))
                 .bg(p.raise_3.opacity(shown)),
         );
@@ -374,6 +419,7 @@ impl ClassicView {
             let mark = match it.mark {
                 // The chosen filter's icon is filled; dots and tags sit in the icons' 16 px.
                 Mark::Icon(name, c) => theme::svg_icon_as(name, 16., c, it.on).into_any_element(),
+                Mark::Quiet(name) => theme::svg_icon_inherit(name, 16.).into_any_element(),
                 Mark::Dot(c) => div()
                     .flex_shrink_0()
                     .mx(px(4.))
@@ -392,16 +438,14 @@ impl ClassicView {
             let click = it.click.clone();
             let pass = it.pass.clone();
             let more = it.more;
-            let zero = it.count == 0 && !it.on;
+            let zero = !it.on && it.count.is_none_or(|n| n == 0);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("cl-side-{id}-{i}")))
                     .debug_selector(|| format!("cl-side-{id}-{i}"))
                     .relative()
-                    .h(px(item_h()))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
+                    .h(px(size::side_item()))
+                    .row(9.)
                     .px(px(10.))
                     .rounded(theme::r(7.))
                     .text_color(fg)
@@ -413,7 +457,7 @@ impl ClassicView {
                     .child(mark)
                     // Nothing passes it: there, but quiet.
                     .when(zero, |d| d.text_color(p.text_3))
-                    .child(div().flex_1().min_w_0().truncate().child(it.label))
+                    .child(div().rest().truncate().child(it.label))
                     .when_some(it.tip, |d, tip| d.tooltip(ui::tip(tip)))
                     .when_some(it.rows, |d, file| {
                         d.drag_over::<RowsMove>(move |s, _, _, _| s.bg(drop_bg))
@@ -423,13 +467,13 @@ impl ClassicView {
                                 cx.notify();
                             }))
                     })
-                    .child(
+                    .children(it.count.map(|n| {
                         div()
                             .flex_shrink_0()
                             .text_size(theme::fs(11.5))
                             .text_color(p.text_3)
-                            .child(it.count.to_string()),
-                    )
+                            .child(n.to_string())
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| click(this, cx)))
                     .when_some(pass, |d, pass| {
                         d.on_mouse_down(
@@ -444,13 +488,23 @@ impl ClassicView {
         list
     }
 
-    pub(super) fn render_side(&self, f: &Frame, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_side(
+        &self,
+        f: &Frame,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = theme::colors(cx);
         let m = self.model.read(cx);
         let stats = f.stats_open;
         let l = self.layout(cx);
         let hide_empty = l.hide_empty;
         let naming = self.naming.as_ref().map(|n| &n.what);
+
+        let Some(n) = self.tally(f.scope, &p, cx) else {
+            return div().w(px(width)).h_full().bg(p.bg_2).into_any_element();
+        };
 
         // Status.
         let statuses: Vec<Item> = Status::ALL
@@ -460,7 +514,7 @@ impl ClassicView {
                 ..Item::new(
                     status_mark(s, &p),
                     s.label().to_owned(),
-                    f.all.iter().filter(|t| s.passes(t)).count(),
+                    n.status(s),
                     !stats && self.status == s,
                     Rc::new(
                         move |this: &mut ClassicView, cx: &mut Context<ClassicView>| {
@@ -475,7 +529,7 @@ impl ClassicView {
                 )
             })
             .zip(Status::ALL)
-            .filter(|(it, s)| !hide_empty || it.count > 0 || it.on || s.always())
+            .filter(|(it, s)| !hide_empty || it.count != Some(0) || it.on || s.always())
             .map(|x| x.0)
             .collect();
 
@@ -496,7 +550,7 @@ impl ClassicView {
             nets.push(Item::new(
                 Mark::Icon(TabId::All.icon(), p.text),
                 L("Both", "Обе").to_owned(),
-                m.list_torrents().len(),
+                n.net(None),
                 !stats && net.is_none(),
                 Rc::new(
                     move |this: &mut ClassicView, cx: &mut Context<ClassicView>| {
@@ -517,7 +571,7 @@ impl ClassicView {
                     Kind::Air if !m.needs_adapter() => format!("{name} · {vpn}"),
                     _ => name,
                 },
-                m.torrents_of(k).len(),
+                n.net(Some(k)),
                 !stats && if merged { net == Some(k) } else { f.mode == k },
                 Rc::new(
                     move |this: &mut ClassicView, cx: &mut Context<ClassicView>| {
@@ -542,14 +596,15 @@ impl ClassicView {
                 Pop::item(L(what.0, what.1), Some("x"), move |this, _, cx| remove(this, cx)),
             ]
         };
-        let cats = labels::categories(m);
-        let any_cat = !cats.is_empty();
+        let any_cat = !n.cats.is_empty();
         let in_settings: Vec<String> = (m.snap.as_deref())
             .map(|s| s.settings.categories.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default();
-        let mut cat_items: Vec<Item> = cats
-            .into_iter()
-            .map(|c| {
+        let mut cat_items: Vec<Item> = n
+            .cats
+            .iter()
+            .map(|(c, count)| {
+                let (c, count) = (c.clone(), *count);
                 let (of, to, gone) = (c.clone(), c.clone(), c.clone());
                 let mut more = edit_lines(
                     NameOf::RenameCategory(c.clone()),
@@ -583,10 +638,7 @@ impl ClassicView {
                     ..Item::new(
                         Mark::Tag(cat_color(&c, &p)),
                         c.clone(),
-                        f.all
-                            .iter()
-                            .filter(|t| t.category.as_deref() == Some(c.as_str()))
-                            .count(),
+                        count,
                         // Statistics in the main area: no filter of the list is lit, as above.
                         !stats && self.category.as_deref() == Some(c.as_str()),
                         toggling(|v| &mut v.category, c.clone()),
@@ -594,7 +646,7 @@ impl ClassicView {
                 }
             })
             .collect();
-        let no_cat = f.all.iter().filter(|t| t.category.is_none()).count();
+        let no_cat = n.no_cat;
         if any_cat && (no_cat > 0 || self.category.as_deref() == Some("")) {
             cat_items.push(Item {
                 pass: Some(Rc::new(|t: &Torrent| t.category.is_none())),
@@ -610,11 +662,12 @@ impl ClassicView {
         }
 
         // Tags, by name; they live on the torrents.
-        let tags = labels::tags(f.all.iter().copied());
-        let any_tag = !tags.is_empty();
-        let mut tag_items: Vec<Item> = tags
-            .into_iter()
-            .map(|x| {
+        let any_tag = !n.tags.is_empty();
+        let mut tag_items: Vec<Item> = n
+            .tags
+            .iter()
+            .map(|(x, count)| {
+                let (x, count) = (x.clone(), *count);
                 let (of, to, gone) = (x.clone(), x.clone(), x.clone());
                 Item {
                     naming: naming == Some(&NameOf::RenameTag(x.clone())),
@@ -630,7 +683,7 @@ impl ClassicView {
                     ..Item::new(
                         Mark::Icon("tag", p.text_3),
                         x.clone(),
-                        f.all.iter().filter(|t| t.tags.contains(&x)).count(),
+                        count,
                         !stats && self.tag.as_ref() == Some(&x),
                         toggling(|v| &mut v.tag, x.clone()),
                     )
@@ -643,7 +696,7 @@ impl ClassicView {
                 ..Item::new(
                     Mark::Icon("circle-dashed", p.text_3),
                     L("No tags", "Без меток").to_owned(),
-                    f.all.iter().filter(|t| t.tags.is_empty()).count(),
+                    n.no_tag,
                     !stats && self.tag.as_deref() == Some(""),
                     toggling(|v| &mut v.tag, String::new()),
                 )
@@ -651,21 +704,15 @@ impl ClassicView {
         }
 
         // Folders, the fullest first; with one there is nothing to choose.
-        let mut folders: Vec<(String, usize)> = Vec::new();
-        {
-            let mut n: std::collections::HashMap<&str, usize> = Default::default();
-            for t in &f.all {
-                *n.entry(super::groups::place(t)).or_default() += 1;
-            }
-            folders.extend(n.into_iter().map(|(a, b)| (a.to_owned(), b)));
-            folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        }
+        let folders = n.folders.clone();
         let many = folders.len() > 1;
         let chosen = self.folder.as_ref();
-        let folder_items: Vec<Item> = folders
+        let (first, long) = cut(folders.len(), self.all_folders);
+        let rest = folders.len() - first.min(folders.len());
+        let mut folder_items: Vec<Item> = folders
             .into_iter()
             .enumerate()
-            .filter(|(i, (path, _))| many && (*i < FOLDERS || chosen == Some(path)))
+            .filter(|(i, (path, _))| many && (*i < first || chosen == Some(path)))
             .map(|(_, (path, n))| {
                 let of = path.clone();
                 Item {
@@ -681,12 +728,15 @@ impl ClassicView {
                 }
             })
             .collect();
+        if long {
+            folder_items.push(more_line(rest, self.all_folders, |v| &mut v.all_folders));
+        }
 
         // Trackers (qBittorrent's tracker filter): trackerless, tracker error, other error and
         // warning, then the sites, the busiest first. The groups show once a torrent has a
         // tracker; a group without torrents is faint but there, as in qBittorrent.
-        let any_tracker = f.all.iter().any(|t| !t.trackers.is_empty());
-        let tracker_items: Vec<Item> = match &m.snap {
+        let any_tracker = n.any_tracker;
+        let lines: Vec<(TrackerFilter, usize)> = match &m.snap {
             Some(snap) if any_tracker => {
                 let mut kept = self.sites.borrow_mut();
                 let good = kept.as_ref().is_some_and(|s| {
@@ -699,14 +749,23 @@ impl ClassicView {
                         snap: snap.clone(),
                         scope: f.scope,
                         chosen: self.tracker.clone(),
-                        lines: find::tracker_groups(&f.all, 8, self.tracker.as_ref()),
+                        lines: find::tracker_groups(&f.all, usize::MAX, self.tracker.as_ref()),
                     });
                 }
                 kept.as_ref().map(|s| s.lines.clone()).unwrap_or_default()
             }
             _ => Vec::new(),
-        }
+        };
+        // The groups of trouble always; of the sites the busiest, and the chosen one wherever it is.
+        let is_site = |tf: &TrackerFilter| matches!(tf, TrackerFilter::Site(_));
+        let sites = lines.iter().filter(|x| is_site(&x.0)).count();
+        let groups = lines.len() - sites;
+        let (first, long) = cut(sites, self.all_sites);
+        let mut tracker_items: Vec<Item> = lines
         .into_iter()
+        .enumerate()
+        .filter(|(i, (tf, _))| *i < groups + first || self.tracker.as_ref() == Some(tf))
+        .map(|x| x.1)
         .filter(|(tf, n)| !hide_empty || *n > 0 || self.tracker.as_ref() == Some(tf))
         .map(|(tf, count)| {
             let color = match &tf {
@@ -741,6 +800,19 @@ impl ClassicView {
             }
         })
         .collect();
+        if long {
+            tracker_items.push(more_line(sites - first, self.all_sites, |v| &mut v.all_sites));
+        }
+        // A name the column cuts shows whole under the pointer: what is left of the width after
+        // the paddings, the mark and the count.
+        let room = width - 16. - 20. - 16. - 9. - 34. * ui::text_scale();
+        let size = theme::fs(12.5).as_f32();
+        for it in [&mut cat_items, &mut tag_items, &mut tracker_items].into_iter().flatten() {
+            let long = it.label.chars().count() > 12;
+            if long && it.tip.is_none() && ui::text_w(window, &it.label, size) > room {
+                it.tip = Some(it.label.clone());
+            }
+        }
 
         let (hover, hover_bg, press_bg) = (p.text, p.raise_2, p.raise_3);
         // A 20 px target for a sign of a few pixels, as wide as the label line is high.
@@ -753,9 +825,7 @@ impl ClassicView {
             .my(px(-4.))
             .mr(px(-4.))
             .rounded(theme::r(5.))
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .cursor_pointer()
             .key_stop()
             .hover(move |s| s.text_color(hover).bg(hover_bg))
@@ -784,7 +854,7 @@ impl ClassicView {
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                let hashes = this.targets(cx).into_iter().map(|t| t.info_hash).collect();
+                let hashes = this.targets(cx).into_iter().map(|t| t.info_hash.clone()).collect();
                 this.name(NameOf::Tag(hashes), window, cx);
             }))
             .into_any_element()
@@ -815,8 +885,7 @@ impl ClassicView {
             .px(px(8.))
             .pt(px(0.))
             .pb(px(12.))
-            .flex()
-            .flex_col()
+            .col()
             .on_drop(cx.listener(|this, m: &SectionMove, _, cx| {
                 if let Some((target, after)) = this.section_drop.take() {
                     let s = m.0;
@@ -890,8 +959,7 @@ impl ClassicView {
                     .id(SharedString::from(format!("cl-sec-{s:?}")))
                     .relative()
                     .flex_shrink_0()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .on_drag_move(cx.listener(
                         move |this, ev: &DragMoveEvent<SectionMove>, _, cx| {
                             this.section_drag_over(s, ev, cx)
@@ -903,23 +971,24 @@ impl ClassicView {
                     .children(marker),
             );
         }
-        let card = (l.speed_card && f.ready && self.tall).then(|| self.speed_card(&p, cx));
+        let card = (l.speed_card && f.ready && self.tall).then(|| self.speed_card(width, &p, window, cx));
         div()
             .flex_shrink_0()
             .w(px(width))
             .h_full()
-            .flex()
-            .flex_col()
+            .col()
             .bg(p.bg_2)
             .border_r_1()
             .border_color(p.line)
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<SpeedDrag>, _, cx| {
+                this.drag_speed(ev, cx)
+            }))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
+                    .col()
                     .child(side)
                     .children(crate::views::dialogs::scroll_thumb(
                         &self.side_scroll,
@@ -930,122 +999,170 @@ impl ClassicView {
             .into_any_element()
     }
 
-    /// Whether a window `h` px high has room for the speed card under the filters.
+    /// Whether a window `h` px high has room for the speed graph under the filters.
     pub(super) fn tall_enough(h: f32) -> bool {
         h >= CARD_ROOM
     }
 
-    /// The speeds now over their last minutes, at the sidebar's foot: a click opens Statistics,
-    /// a right click puts the card away.
-    fn speed_card(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// How much higher than usual the speed graph may be in a window `h` px high: what is over
+    /// goes to the filters and to it in halves.
+    pub(super) fn speed_spare(h: f32) -> f32 {
+        ((h - CARD_ROOM) / 2.).max(0.)
+    }
+
+    /// How high the speed graph is drawn, before the user's text size.
+    fn speed_h(&self, l: &ClassicLayout) -> f32 {
+        l.speed_h.min(layout::SPEED_H + self.speed_spare)
+    }
+
+    fn drag_speed(&mut self, ev: &DragMoveEvent<SpeedDrag>, cx: &mut Context<Self>) {
+        let h = (ev.bounds.bottom() - ev.event.position.y).as_f32() / ui::text_scale();
+        let most = layout::SPEED_MAX.min(layout::SPEED_H + self.speed_spare);
+        let h = h.clamp(layout::SPEED_MIN, most);
+        if (self.layout(cx).speed_h - h).abs() > 0.5 {
+            self.edit_layout(cx, |l| l.speed_h = h);
+        }
+    }
+
+    /// The speeds of the last minutes at the sidebar's foot, each direction in a half of its own
+    /// (`speed_halves`). A click opens Statistics; a right click chooses the time or puts the
+    /// graph away; its upper edge makes it higher.
+    fn speed_card(&self, width: f32, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let m = self.model.read(cx);
-        let last = |v: &[u64]| v[v.len().saturating_sub(CARD_SPAN)..].to_vec();
-        let (down, up) = m
-            .history
-            .as_ref()
-            .map_or_else(Default::default, |h| (last(&h.down), last(&h.up)));
-        let (d, u) = m.snap.as_deref().map_or((0, 0), |s| (s.down_bps, s.up_bps));
-        let hover = p.raise_2;
-        let value = |icon: &'static str, v: u64, c: Hsla| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(theme::svg_icon(icon, 12., c))
-                .child(
-                    div()
-                        .text_size(theme::fs(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if v > 0 { p.text } else { p.text_3 })
-                        .child(if v > 0 { speed(v) } else { L("0 B/s", "0 Б/с").to_owned() }),
-                )
+        let span = m.prefs.charts.side;
+        let steps = if span.is_none() { CARD_SPAN } else { usize::MAX };
+        let now = m.snap.as_deref().map_or((0, 0), |s| (s.down_bps, s.up_bps));
+        let limits = m.snap.as_deref().map_or((None, None), |s| s.settings.limits_now());
+        let halves = m
+            .history_of(span.unwrap_or_default())
+            .map(|h| Halves::new(h, steps, CARD_POINTS, limits))
+            .unwrap_or_default();
+        let dress = Dress {
+            id: "cl-speed",
+            names: false,
+            text: (11.5, 10.5),
+            stroke: 1.25,
+            room: width - 1. - 2. * CARD_PAD,
+            span: span.unwrap_or_default(),
         };
+        let height = self.speed_h(&m.prefs.layout.classic) * ui::text_scale();
+        let hover = p.raise_2;
+        let graph = speed_halves::draw(
+            halves,
+            now,
+            self.speed_at,
+            dress,
+            Some(card_tip(span)),
+            if self.speed_at.is_some() { p.raise_2 } else { p.bg_2 },
+            p,
+            window,
+            |this: &mut Self, at, cx| {
+                if this.speed_at != at {
+                    this.speed_at = at;
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+        let grip = drag::grip("cl-speed-grip", false, p.blue.opacity(0.6))
+            .top(px(-4.))
+            .on_drag(SpeedDrag, |_, _, _, cx| cx.new(|_| gpui_kit::EmptyView))
+            .on_click(cx.listener(|this, ev: &gpui_kit::ClickEvent, _, cx| {
+                // Not the click of the graph under it, which opens Statistics.
+                cx.stop_propagation();
+                if ev.click_count() == 2 {
+                    this.edit_layout(cx, |l| l.speed_h = layout::SPEED_H);
+                }
+            }));
         div()
-            .id("cl-speed-card")
-            .debug_selector(|| "cl-speed-card".to_owned())
+            .named("cl-speed-card")
+            .relative()
             .flex_shrink_0()
-            .h(px(CARD_H))
+            .h(px(height))
             .border_t_1()
             .border_color(p.line)
             .flex()
-            .flex_col()
-            .pt(px(8.))
+            .px(px(CARD_PAD))
+            .pt(px(6.))
+            .pb(px(5.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
-            .font_features(theme::tnum())
-            .tooltip(ui::tip(L(
-                "Both speeds over the last minutes. Click for the statistics, right click to hide",
-                "Обе скорости за последние минуты. Щелчок открывает статистику, правый — убирает график",
-            )))
-            .child(
-                div()
-                    .px(px(18.))
-                    .flex()
-                    .justify_between()
-                    .child(value("arrow-down", d, p.blue))
-                    .child(value("arrow-up", u, p.green)),
-            )
-            .child(div().flex_1().min_h_0().pt(px(4.)).child(graph(down, up, p)))
+            .child(graph.rest())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model.update(cx, |m, cx| m.open_session_stats(true, cx))
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    let items = vec![Pop::item(
-                        L("Hide the speed graph", "Убрать график скорости"),
-                        Some("eye-off"),
-                        |this, _, cx| this.edit_layout(cx, |l| l.speed_card = false),
-                    )];
-                    this.popup(ev.position, items, window, cx);
+                    this.speed_card_menu(ev.position, window, cx);
+                    // The keys stay with the menu.
+                    window.prevent_default();
                 }),
             )
+            .child(grip)
             .into_any_element()
+    }
+
+    /// How much time the graph shows, and the way to put it away.
+    fn speed_card_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.model.read(cx).prefs.charts.side;
+        let time = |span: Option<ChartSpan>| {
+            let label = span.map_or(L("3 minutes", "3 минуты"), span_name);
+            Pop::check(label, span == now, false, move |this, _, cx| {
+                this.speed_at = None;
+                this.model.update(cx, |m, cx| m.set_chart(ChartAt::Side, span, cx))
+            })
+        };
+        let mut items: Vec<Pop> = CARD_TIMES.map(time).into();
+        items.push(Pop::Sep);
+        items.push(Pop::item(
+            L("Hide the speed graph", "Убрать график скорости"),
+            Some("eye-off"),
+            |this, _, cx| this.edit_layout(cx, |l| l.speed_card = false),
+        ));
+        self.popup(at, items, window, cx);
     }
 }
 
-/// Two small filled lines, each against the same scale.
-fn graph(down: Vec<u64>, up: Vec<u64>, p: &Palette) -> impl IntoElement {
-    let top = down.iter().chain(&up).copied().max().unwrap_or(0).max(64 * 1024) as f32 * 1.1;
-    let (blue, green) = (p.blue, p.green);
-    canvas(
-        |_, _, _| (),
-        move |b: Bounds<Pixels>, (), window, _| {
-            let (x0, y0) = (b.origin.x.as_f32(), b.origin.y.as_f32());
-            let (w, h) = (b.size.width.as_f32(), b.size.height.as_f32());
-            for (list, c) in [(&down, blue), (&up, green)] {
-                let n = list.len();
-                if n < 2 {
-                    continue;
-                }
-                let at = |i: usize| {
-                    let x = x0 + i as f32 / (n - 1) as f32 * w;
-                    let y = y0 + h - 1. - (list[i] as f32 / top).min(1.) * (h - 2.);
-                    point(px(x), px(y))
-                };
-                let mut area = PathBuilder::fill();
-                area.move_to(point(px(x0), px(y0 + h)));
-                (0..n).for_each(|i| area.line_to(at(i)));
-                area.line_to(point(px(x0 + w), px(y0 + h)));
-                area.close();
-                if let Ok(path) = area.build() {
-                    window.paint_path(path, c.opacity(0.14));
-                }
-                let mut line = PathBuilder::stroke(px(1.25));
-                line.move_to(at(0));
-                (1..n).for_each(|i| line.line_to(at(i)));
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, c);
-                }
-            }
-        },
-    )
-    .size_full()
+/// The times the graph can show, three minutes first.
+const CARD_TIMES: [Option<ChartSpan>; 3] = [None, Some(ChartSpan::HalfHour), Some(ChartSpan::Day)];
+
+/// The hint of the graph's words.
+fn card_tip(span: Option<ChartSpan>) -> String {
+    let time = match span {
+        None => L("Speeds of the last 3 minutes", "Скорости за последние 3 минуты"),
+        Some(ChartSpan::Day) => L("Speeds of the last 24 hours", "Скорости за последние сутки"),
+        Some(_) => L("Speeds of the last 30 minutes", "Скорости за последние 30 минут"),
+    };
+    [
+        time,
+        L(
+            "Download goes up from the middle line, upload goes down from it",
+            "Приём идёт вверх от средней линии, отдача вниз",
+        ),
+        L(
+            "Each has a scale of its own, its highest speed is written at the edge",
+            "У каждого своя шкала, наибольшая скорость написана у края",
+        ),
+        L(
+            "Click for the statistics, right click for another time or to hide the graph",
+            "Щелчок открывает статистику, правый щелчок меняет время или убирает график",
+        ),
+    ]
+    .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_list_opens_and_a_short_rest_is_listed_at_once() {
+        assert_eq!(cut(3, false), (3, false));
+        assert_eq!(cut(FIRST + REST, false), (FIRST + REST, false));
+        assert_eq!(cut(FIRST + REST + 1, false), (FIRST, true));
+        assert_eq!(cut(40, true), (40, true));
+    }
 
     #[test]
     fn a_folder_is_called_by_its_last_part() {

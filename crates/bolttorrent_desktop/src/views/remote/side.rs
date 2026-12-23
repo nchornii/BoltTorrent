@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::{
     i18n::L,
-    theme::{self, KeyStop as _, Palette},
+    theme::{self, KeyStop as _, Words as _, Palette},
     views::{classic::ui, dialogs::scroll_thumb},
 };
 
@@ -21,13 +21,11 @@ use super::{
 impl RemoteScreen {
     pub(super) fn render_side(&self, w: f32, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div()
-            .id("rq-side")
-            .debug_selector(|| "rq-side".into())
+            .named("rq-side")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.side_scroll)
-            .flex()
-            .flex_col()
+            .col()
             .px(px(8.))
             .py(px(10.));
         col = col.child(self.head(L("Status", "Статус"), p));
@@ -133,9 +131,7 @@ impl RemoteScreen {
             .mb(px(1.))
             .px(px(8.))
             .rounded(theme::r(7.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .text_size(theme::fs(12.5))
             .text_color(if on { p.text } else { p.text_2 })
             .cursor_pointer()
@@ -148,7 +144,7 @@ impl RemoteScreen {
                 }
             })
             .child(theme::svg_icon(icon, 16., color))
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(div().rest().truncate().child(label))
             .child(
                 div()
                     .flex_shrink_0()

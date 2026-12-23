@@ -4,20 +4,22 @@
 //! rows of «Группы», with the changed marks against what a new install has. «Подтверждения» and
 //! «Окно» are two groups since round 13 (they were one, «Подтверждения и окно»).
 
-use std::sync::LazyLock;
+use std::{rc::Rc, sync::LazyLock};
 
 use gpui_kit::{
-    AsyncApp, Context, Div, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, div, prelude::FluentBuilder as _,
+    Context, Div, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::{Load, SettingsView, defaults, help::Term, ui};
+use crate::views::after::After as _;
+use crate::theme::Words as _;
 use crate::{
     api::{AppSettings, Associations, EngineBehaviour, EngineSettings},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf, Lang, lang},
     model::SettingsSection,
     theme::Palette,
-    views::dialogs::settings_file,
+    views::dialogs::{OnPick, select, settings_file},
 };
 
 /// The window's settings of a new install, as the services fill them in (they have no
@@ -65,13 +67,45 @@ impl SettingsView {
             .on_click(
                 cx.listener(|this, _, window, cx| this.go(SettingsSection::Appearance, window, cx)),
             );
-        // Each language is named in itself, so it reads the same in both.
-        let langs = [(Lang::En, "English"), (Lang::Ru, "Русский")];
+        // Each language is named in itself, so whoever got lost in another one finds theirs.
+        let langs = Lang::all();
+        let named = |l: &Lang| match l.done() {
+            100.. => l.name().to_owned(),
+            done => format!("{} · {done}{}", l.name(), crate::format::percent_sign()),
+        };
+        let names: Vec<String> = langs.iter().map(named).collect();
+        let chosen = langs.iter().position(|l| *l == lang()).unwrap_or(0);
+        let pick: OnPick<Self> = Rc::new(move |this: &mut Self, i, _, cx| {
+            if let Some(l) = langs.get(i) {
+                this.pick_lang(*l, cx);
+            }
+        });
+        let open_menu = self.menus.open == Some("set-lang");
+        let list = select("set-lang", &names, chosen, 30., p, window, cx, |this: &mut Self| &mut this.menus, pick, open_menu);
         let language = ui::Row::new("set-lang-row", L("Language", "Язык"))
-            .keywords("language english russian язык английский русский")
-            .control(ui::choice("set-lang", &langs, lang(), p, |l| {
-                Box::new(cx.listener(move |this, _, _, cx| this.pick_lang(l, cx)))
-            }));
+            .keywords("language english russian translation язык английский русский перевод")
+            .control(list);
+        let translate = ui::Row::new("set-translate-row", L("Your own translation", "Свой перевод"))
+            .hint(L(
+                "A file in this folder appears in the list above. Saved again, it is read as soon as you come back to this window.",
+                "Файл из\u{a0}этой папки появится в\u{a0}списке выше. Сохраните его снова, и\u{a0}он перечитается, как только вы вернётесь в\u{a0}это окно",
+            ))
+            .keywords("translate translation language po poedit contribute перевод перевести переводчик язык добавить свой")
+            .control(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("set-translate-how", Some("book-open"), L("How to translate", "Как перевести"), p)
+                            .on_click(|_, _, cx| {
+                                cx.open_url(&format!("{}/tree/main/languages", bolttorrent_services::update::REPOSITORY));
+                            }),
+                    )
+                    .child(
+                        ui::button("set-translate-folder", Some("folder-open"), L("Open the folder", "Открыть папку"), p)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_own_languages(cx))),
+                    ),
+            );
         let eta = self.app_switch(
             "set-eta-seconds",
             app.eta_seconds,
@@ -91,13 +125,10 @@ impl SettingsView {
         );
         let data_dir = app.data_dir.clone();
         let data = ui::Row::new("set-data-row", L("BoltTorrent's data folder", "Папка данных BoltTorrent"))
-            .hint(format!(
-                "{}{}",
-                app.data_dir,
-                L(
-                    " — the torrent list, event log, daily history and .torrent copies",
-                    "\u{a0}— здесь список раздач, журнал событий, история по дням и копии .torrent",
-                )
+            .hint(Lf!(
+                "The torrent list, event log, daily history and .torrent copies\n{data_dir}",
+                "Список раздач, журнал событий, история по дням и\u{a0}копии .torrent\n{data_dir}",
+                data_dir = app.data_dir,
             ))
             .keywords("folder data папка")
             .control(
@@ -118,12 +149,12 @@ impl SettingsView {
                 "The language and the window's look",
                 "Язык и вид окна",
             ))
-            .row(look)
-            .row(language)
-            .rows([eta, data]);
+            .rows([language, look, eta, translate]);
 
         // ---- Startup and the tray
-        let tray_text = if app.tray {
+        // A Linux desktop may have nothing that shows the icon: GNOME by itself does not.
+        let no_icon = app.tray && crate::tray::nobody_shows_it(cx);
+        let tray_text = if app.tray && !no_icon {
             L(
                 "Only the tray icon shows; click it to open the window.",
                 "Виден только значок в\u{a0}трее; щелчок по нему открывает окно",
@@ -145,10 +176,17 @@ impl SettingsView {
                 app.tray,
                 d.tray,
                 L("Close to the tray", "Закрывать в\u{a0}трей"),
-                L(
-                    "The close button hides the window and BoltTorrent keeps seeding and downloading. Quit from the tray icon's menu.",
-                    "Кнопка закрытия прячет окно, а BoltTorrent продолжает раздавать и качать. Выйти\u{a0}— через меню значка в\u{a0}трее",
-                ),
+                if no_icon {
+                    L(
+                        "Nothing on this desktop shows tray icons, so the close button minimizes the window. If windows can't be minimized here, BoltTorrent quits. On GNOME the extension “AppIndicator and KStatusNotifierItem Support” shows the icons.",
+                        "На этом рабочем столе значки в\u{a0}трее никто не\u{a0}показывает, поэтому кнопка закрытия сворачивает окно. Если окна здесь не\u{a0}сворачиваются, BoltTorrent закрывается. В\u{a0}GNOME значки показывает расширение «AppIndicator and KStatusNotifierItem Support»",
+                    )
+                } else {
+                    L(
+                        "The close button hides the window and BoltTorrent keeps seeding and downloading. Quit from the tray icon's menu.",
+                        "Кнопка закрытия прячет окно, а BoltTorrent продолжает раздавать и качать. Выйти можно в меню значка в трее",
+                    )
+                },
                 |a| &mut a.tray,
                 p,
                 window,
@@ -179,6 +217,20 @@ impl SettingsView {
                 L("Start minimized", "Запускать свёрнутым"),
                 tray_text,
                 |a| &mut a.start_minimized,
+                p,
+                window,
+                cx,
+            ))
+            .row(self.engine_switch(
+                "set-start-paused",
+                s.behaviour.start_paused,
+                defaults::engine().behaviour.start_paused,
+                L("Start with all torrents paused", "Запускаться с\u{a0}раздачами на паузе"),
+                L(
+                    "Nothing runs until you choose “Resume the session” in the command palette (Ctrl+P) or untick Edit → Pause the session in Classic.",
+                    "Ничего не\u{a0}пойдёт, пока вы не\u{a0}выберете «Продолжить сессию» в\u{a0}палитре команд (Ctrl+P) или в\u{a0}Классике не\u{a0}снимете отметку «Правка → Приостановить сессию»",
+                ),
+                |b| &mut b.start_paused,
                 p,
                 window,
                 cx,
@@ -299,47 +351,6 @@ impl SettingsView {
             ))
             .row(self.lock_row(app, p, window, cx));
 
-        // ---- The session
-        let eb = &s.behaviour;
-        let ed = &defaults::engine().behaviour;
-        let torrents = ui::Group::new(L("Torrents", "Раздачи"))
-            .icon("layers")
-            .about(L(
-                "How torrents start and what Windows knows about downloaded files",
-                "Как раздачи ведут себя при запуске и что Windows знает о скачанных файлах",
-            ))
-            .row(self.engine_switch(
-                "set-start-paused",
-                eb.start_paused,
-                ed.start_paused,
-                L("Start with every torrent paused", "Открываться с\u{a0}раздачами на паузе"),
-                L(
-                    "Nothing runs until you choose “Resume the session” in the command palette (Ctrl+P) or untick Edit → Pause the session in Classic.",
-                    "Ничего не\u{a0}пойдёт, пока вы не\u{a0}выберете «Продолжить сессию» в\u{a0}палитре команд (Ctrl+P) или в\u{a0}Классике не\u{a0}снимете отметку «Правка → Приостановить сессию»",
-                ),
-                |b| &mut b.start_paused,
-                p,
-                window,
-                cx,
-            ))
-            .row(self.engine_switch(
-                "set-motw",
-                eb.mark_of_the_web,
-                ed.mark_of_the_web,
-                L(
-                    "Mark downloads as from the internet",
-                    "Помечать скачанное как полученное из интернета",
-                ),
-                L(
-                    "Windows and Office then warn before opening such files (SmartScreen, Protected View).",
-                    "Тогда Windows и Office предупредят перед открытием таких файлов (SmartScreen, защищённый просмотр)",
-                ),
-                |b| &mut b.mark_of_the_web,
-                p,
-                window,
-                cx,
-            ).help(Term::Motw));
-
         // ---- File associations
         let default_apps = ui::Row::new(
             "set-default-apps-row",
@@ -365,17 +376,18 @@ impl SettingsView {
                 "Открываются ли .torrent и magnet-ссылки в BoltTorrent",
             ))
             .rows(self.associations(p, window, cx))
-            // A Mac keeps no such page of its settings: the switches above are all there is.
-            .rows((!cfg!(target_os = "macos")).then_some(default_apps));
+            // Only Windows has such a page: elsewhere the switches above are all there is.
+            .rows(cfg!(windows).then_some(default_apps));
 
-        // ---- The settings in a file
+        // ---- Moving in, a copy to keep, starting over
         let words = "backup restore copy transfer move computer резервная копия перенос сохранить восстановить другой компьютер";
-        let settings_file = ui::Group::new(L("Settings file", "Файл настроек"))
+        let moving = ui::Group::new(L("Moving and backup", "Перенос и копия"))
             .icon("save")
             .about(L(
-                "A copy of your settings, to keep or to take to another computer",
-                "Копия настроек: про запас или для другого компьютера",
+                "Torrents from qBittorrent, a copy of your settings, and the folder it is all kept in",
+                "Раздачи из qBittorrent, копия настроек и папка, где всё это хранится",
             ))
+            .rows(self.qb_row(p, cx))
             .row(
                 ui::Row::new("set-export-row", L("Export settings", "Экспорт настроек"))
                     .hint(L(
@@ -403,25 +415,30 @@ impl SettingsView {
                                 settings_file::pick_import(this.model.clone(), cx);
                             })),
                     ),
-            );
+            )
+            .row(
+                ui::Row::new("set-reset-row", L("Reset settings", "Сбросить настройки"))
+                    .hint(L(
+                        "A list of what you changed: put back one setting or all of them.",
+                        "Список того, что вы поменяли: вернуть можно одну настройку или все сразу",
+                    ))
+                    .control(
+                        ui::button("set-reset-open", None, L("Show changes", "Показать изменения"), p)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_changed_view(window, cx))),
+                    ),
+            )
+            .row(data);
 
-        let page = div().flex().flex_col().child(interface.build(p));
-        if cfg!(target_family = "wasm") {
-            // The rest is about a program with a window on this computer; the server's new
-            // versions come as a new image.
-            return page
-                .child(confirm.build(p))
-                .child(window_group.build(p))
-                .child(torrents.build(p));
-        }
-        page.child(startup.build(p))
+        div()
+            .col()
+            .child(interface.build(p))
+            .child(startup.build(p))
             .child(self.updates(app, p, cx).build(p))
             .child(files.build(p))
             .child(confirm.build(p))
             .child(window_group.build(p))
             .child(power.build(p))
-            .child(torrents.build(p))
-            .child(settings_file.build(p))
+            .child(moving.build(p))
     }
 
     /// An on/off setting of the window's settings: the whole row switches it; changed against
@@ -441,16 +458,36 @@ impl SettingsView {
     ) -> ui::Row {
         ui::switch_row(id, on, title, p, window, cx)
             .hint(hint)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.edit_app(cx, |a| {
-                    let f = flag(a);
-                    *f = !*f;
-                })
-            }))
-            .changed(
-                on != default,
-                cx.listener(move |this, _, _, cx| this.edit_app(cx, |a| *flag(a) = default)),
-            )
+            .flips(on, default, cx, move |this, cx, to| this.edit_app(cx, |a| to(flag(a))))
+    }
+
+    /// Whether Windows is told that a download came from the internet; it stands with what is
+    /// done to finished files (Downloads).
+    pub(super) fn motw_row(
+        &mut self,
+        s: &EngineSettings,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ui::Row {
+        self.engine_switch(
+            "set-motw",
+            s.behaviour.mark_of_the_web,
+            defaults::engine().behaviour.mark_of_the_web,
+            L(
+                "Mark downloads as from the internet",
+                "Помечать скачанное как полученное из интернета",
+            ),
+            L(
+                "Windows and Office then warn before opening such files (SmartScreen, Protected View).",
+                "Тогда Windows и Office предупредят перед открытием таких файлов (SmartScreen, защищённый просмотр)",
+            ),
+            |b| &mut b.mark_of_the_web,
+            p,
+            window,
+            cx,
+        )
+        .help(Term::Motw)
     }
 
     /// An on/off setting of the engine's behaviour, as `app_switch`.
@@ -469,18 +506,15 @@ impl SettingsView {
     ) -> ui::Row {
         ui::switch_row(id, on, title, p, window, cx)
             .hint(hint)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.edit_engine_behaviour(cx, |b| {
-                    let f = flag(b);
-                    *f = !*f;
-                })
-            }))
-            .changed(
-                on != default,
-                cx.listener(move |this, _, _, cx| {
-                    this.edit_engine_behaviour(cx, |b| *flag(b) = default)
-                }),
-            )
+            .flips(on, default, cx, move |this, cx, to| this.edit_engine_behaviour(cx, |b| to(flag(b))))
+    }
+
+    /// The folder of the user's own translations; made now, if nobody needed it before.
+    fn open_own_languages(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = crate::i18n::own_folder() else { return };
+        let _ = std::fs::create_dir_all(folder);
+        let folder = folder.to_string_lossy().into_owned();
+        self.call(L("Couldn't open the folder", "Не удалось открыть папку"), cx, move |b| b.reveal(&folder));
     }
 
     /// The window's language; «Отменить» brings the old one back.
@@ -512,20 +546,16 @@ impl SettingsView {
                 cx,
             )
         });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.load_gen != gen_ {
-                    return;
-                }
-                this.assoc = Some(match got {
-                    Some(a) => Load::Ready(a),
-                    None => Load::Failed,
-                });
-                cx.notify();
+        cx.after(task, move |this, got, cx| {
+            if this.load_gen != gen_ {
+                return;
+            }
+            this.assoc = Some(match got {
+                Some(a) => Load::Ready(a),
+                None => Load::Failed,
             });
-        })
-        .detach();
+            cx.notify();
+        });
     }
 
     /// `FileAssociations`: two switches, shown at once and put back if Windows refuses; while

@@ -3,26 +3,28 @@
 //! changes (the engine's `ShareSettings::rotation`; `bolttorrent_core::rotation`).
 
 use bolttorrent_core::rotation::{MAX_MINS, RotationSettings};
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, StatefulInteractiveElement as _, Window};
 
-use super::{Key, Num, SettingsView, defaults, fmt_num, help::Term, ui};
+use super::{
+    Key, Num, SettingsView,
+    advice::{Advice, advices},
+    defaults, fmt_num,
+    help::Term,
+    ui,
+};
 use crate::{
     api::EngineSettings,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     theme::Palette,
 };
 
 /// The range of both boxes, and what to say outside it.
 pub(super) fn spec() -> (u32, u32, String) {
     let max = fmt_num(u64::from(MAX_MINS));
-    let text = match lang() {
-        Lang::En => format!(
-            "Enter whole minutes from 1 to {max} (a week), or leave it empty for the default."
-        ),
-        Lang::Ru => format!(
-            "Целое число минут от 1 до {max} (неделя), или пусто\u{a0}— по умолчанию"
-        ),
-    };
+    let text = Lf!(
+        "Enter whole minutes from 1 to {max} (a week), or leave it empty for the default.",
+        "Целое число минут от 1 до {max} (неделя). Пусто: по умолчанию",
+    );
     (1, MAX_MINS, text)
 }
 
@@ -46,17 +48,17 @@ impl SettingsView {
         let d = defaults::engine().share.rotation;
         let now = s.share.rotation;
         let capped = s.max_active_seeds.is_some() || s.share.max_active_torrents.is_some();
-        let hint = if capped {
-            L(
-                "Places go to finished downloads with the fewest seeds per downloading peer.",
-                "Места получают те готовые загрузки, где меньше всего сидов на\u{a0}каждого, кто качает",
-            )
-        } else {
-            L(
-                "Works once “Seed at once” has a number: without it every finished download seeds.",
+        // Without a limit every finished download seeds and there is nothing to choose from.
+        let waits = (!capped).then(|| {
+            let set = ui::button("set-rotation-cap", None, L("Set the number", "Указать число"), p).on_click(
+                cx.listener(|this, _, window, cx| this.focus_field(Key::Seeds, "set-num-Seeds", window, cx)),
+            );
+            Advice::calm(L(
+                "Works once “Seed at once” has a number: without it every finished download seeds",
                 "Заработает, когда в\u{a0}«Раздавать одновременно» будет число: без него раздаются все готовые загрузки",
-            )
-        };
+            ))
+            .act(set)
+        });
         let switch = ui::switch_row(
             "set-rotation",
             now.enabled,
@@ -65,18 +67,14 @@ impl SettingsView {
             window,
             cx,
         )
-        .hint(hint)
+        .hint(L(
+            "Places go to finished downloads with the fewest seeds per downloading peer.",
+            "Места получают те готовые загрузки, где меньше всего сидов на\u{a0}каждого, кто качает",
+        ))
+        .below_all(advices(waits.into_iter().collect(), p))
         .help(Term::Rotation)
         .keywords("rotation rare queue seeds scrape ротация редкие очередь сиды")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.save_share(cx, |x| x.rotation.enabled = !x.rotation.enabled)
-        }))
-        .changed(
-            now.enabled != d.enabled,
-            cx.listener(move |this, _, _, cx| {
-                this.save_share(cx, move |x| x.rotation.enabled = d.enabled)
-            }),
-        );
+        .flips(now.enabled, d.enabled, cx, |this, cx, to| this.save_share(cx, |x| to(&mut x.rotation.enabled)));
         let minutes = |key, label, value: u32, default: u32| {
             Num::new(key, label, Some(value))
                 .unit(L("min", "мин"))

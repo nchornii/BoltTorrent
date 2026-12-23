@@ -31,7 +31,7 @@ impl Rows {
         let viewport = if viewport > 0. {
             viewport
         } else {
-            window.viewport_size().height.as_f32()
+            crate::chrome::room(window).height.as_f32()
         };
         Self::layout(n, height, -scroll.offset().y.as_f32(), viewport)
     }
@@ -92,7 +92,7 @@ impl Steps {
     }
 
     /// The line at `y`.
-    fn at(&self, y: f32) -> usize {
+    pub fn at(&self, y: f32) -> usize {
         // Between the answers for rows alone and for headings alone.
         let (mut low, mut high) = (0, self.n);
         while low < high {
@@ -108,7 +108,7 @@ impl Steps {
         let viewport = if viewport > 0. {
             viewport
         } else {
-            window.viewport_size().height.as_f32()
+            crate::chrome::room(window).height.as_f32()
         };
         self.layout(-scroll.offset().y.as_f32(), viewport)
     }
@@ -118,6 +118,12 @@ impl Steps {
         let start = self.at(y).saturating_sub(OVERSCAN);
         let end = (self.at(y + viewport) + 1 + OVERSCAN).min(self.n);
         (start..end, self.top(start), self.height() - self.top(end))
+    }
+
+    /// Whether line `i` is in sight, all of it.
+    pub fn seen(&self, scroll: &ScrollHandle, i: usize) -> bool {
+        let y = -scroll.offset().y.as_f32();
+        self.top(i) >= y - 0.5 && self.top(i + 1) <= y + scroll.bounds().size.height.as_f32() + 0.5
     }
 
     /// Scrolls the least that brings line `i` in sight.
@@ -255,7 +261,7 @@ impl Lines {
         let viewport = if viewport > 0. {
             viewport
         } else {
-            window.viewport_size().height.as_f32()
+            crate::chrome::room(window).height.as_f32()
         };
         let odd = |i: usize| m.odd.get(&key(i)).copied();
         let mut part = Part::layout(
@@ -333,6 +339,31 @@ impl Lines {
                     }
                 }
             })
+    }
+
+    /// Scrolls the least that brings row `i` in sight (`key`, `guess`: as for `part`).
+    pub fn reveal(&self, scroll: &ScrollHandle, i: usize, guess: f32, key: impl Fn(usize) -> u64) {
+        let m = self.0.borrow();
+        let usual = m.usual.unwrap_or(guess);
+        let high = |i: usize| m.odd.get(&key(i)).copied().unwrap_or(usual);
+        // Every row above is as high as most, but for the few that were seen to differ.
+        let top = m.top + if m.odd.is_empty() { i as f32 * usual } else { (0..i).map(high).sum() };
+        let bottom = top + high(i);
+        let viewport = scroll.bounds().size.height.as_f32().max(high(i));
+        let mut offset = scroll.offset();
+        offset.y = px(-(-offset.y.as_f32()).clamp((bottom - viewport).max(0.), top));
+        scroll.set_offset(offset);
+    }
+
+    /// Under the start of row `i` as it is drawn now: where its menu opens from the keyboard.
+    pub fn under(&self, scroll: &ScrollHandle, i: usize, guess: f32, key: impl Fn(usize) -> u64) -> Point<Pixels> {
+        let m = self.0.borrow();
+        let usual = m.usual.unwrap_or(guess);
+        let high = |i: usize| m.odd.get(&key(i)).copied().unwrap_or(usual);
+        let bottom: f32 = m.top + (0..=i).map(high).sum::<f32>();
+        let b = scroll.bounds();
+        let y = b.top() + scroll.offset().y + px(bottom);
+        point(b.left() + px(40.), y.max(b.top()).min(b.bottom()))
     }
 }
 

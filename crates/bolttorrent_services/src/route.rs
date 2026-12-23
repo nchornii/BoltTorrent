@@ -5,9 +5,7 @@
 
 use std::sync::{Arc, Weak};
 
-use bolttorrent_core::HttpRoute;
-#[cfg(not(target_family = "wasm"))]
-use bolttorrent_core::Engine;
+use bolttorrent_core::{Engine, HttpRoute};
 use parking_lot::Mutex;
 
 /// Where the way is read.
@@ -16,7 +14,6 @@ pub struct Route(Arc<dyn Fn() -> HttpRoute + Send + Sync>);
 
 impl Route {
     /// The engine's word, as long as there is an engine.
-    #[cfg(not(target_family = "wasm"))]
     pub fn of(engine: &Arc<Engine>) -> Self {
         let engine: Weak<Engine> = Arc::downgrade(engine);
         Self(Arc::new(move || {
@@ -43,18 +40,15 @@ impl Default for Route {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 type Make = dyn Fn(&HttpRoute) -> reqwest::Client + Send + Sync;
 
 /// A client made for the way it goes, and made again when the way changes.
-#[cfg(not(target_family = "wasm"))]
 pub struct Client {
     route: Route,
     make: Box<Make>,
     made: Mutex<Option<(HttpRoute, reqwest::Client)>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Client {
     /// `make` gives a client the way (`HttpRoute::apply`) and everything else it needs.
     pub fn new(

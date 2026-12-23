@@ -1,0 +1,58 @@
+# BoltTorrent behind a VPN, all of it: it has no network of its own, only the one of the container gluetun. If the VPN
+# drops, gluetun lets nothing out, and BoltTorrent waits.
+#
+# gluetun knows most VPN services: https://github.com/qdm12/gluetun-wiki. Fill in what yours asks for, then:
+#
+#   mkdir -p config downloads gluetun
+#   docker compose -f compose.vpn.yaml up -d
+#   docker compose -f compose.vpn.yaml logs bolttorrent
+
+services:
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TZ: Etc/UTC
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      # From the .conf file of your VPN. Keep this file to yourself: whoever has the key has your VPN.
+      WIREGUARD_ENDPOINT_IP: ""
+      WIREGUARD_ENDPOINT_PORT: "51820"
+      WIREGUARD_PUBLIC_KEY: ""
+      WIREGUARD_PRIVATE_KEY: ""
+      WIREGUARD_ADDRESSES: "10.2.0.2/32"
+      # If your VPN forwards a port to you: the same number here and in BOLTTORRENT_PEER_PORT.
+      # FIREWALL_VPN_INPUT_PORTS: "51413"
+    volumes:
+      - ./gluetun:/gluetun
+    ports:
+      # BoltTorrent's Web UI. It is published here: the network is gluetun's.
+      - "8080:8080"
+    restart: unless-stopped
+
+  bolttorrent:
+    image: ghcr.io/piwqust/bolttorrent:latest
+    container_name: bolttorrent
+    # Everything BoltTorrent sends goes through gluetun. It has no "ports" of its own then.
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        # Started once the VPN is up. A new gluetun has a new network, so Compose starts BoltTorrent again with it. If
+        # gluetun was started again in another way: docker compose -f compose.vpn.yaml restart bolttorrent
+        condition: service_healthy
+        restart: true
+    user: "1000:1000"
+    environment:
+      TZ: Etc/UTC
+      BOLTTORRENT_UMASK: "022"
+      # BOLTTORRENT_PEER_PORT: "51413"
+    volumes:
+      - ./config:/config
+      - ./downloads:/downloads
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped

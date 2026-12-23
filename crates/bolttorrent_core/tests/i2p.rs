@@ -1,7 +1,6 @@
 //! End-to-end: a download over I2P between two engines' Intake sessions, through the
 //! in-process SAM bridge (`i2p_sam::fake`) and an I2P tracker reached over it. Air's adapter is
 //! down in these tests; Air never gets I2P anyway.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

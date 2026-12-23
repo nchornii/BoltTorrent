@@ -349,13 +349,7 @@ mod tests {
     async fn the_place_goes_to_the_download_the_swarm_needs_most() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let config = Config {
-            data_dir: Some(root.join("data")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        let engine =
-            Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap();
+        let engine = offline_in(&root.join("data"));
         let sh = engine.shared.clone();
         let sessions = Sessions {
             air: Some(session(root, "session").await),

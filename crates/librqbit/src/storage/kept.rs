@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+use serde_derive::{Deserialize, Serialize};
 
 /// The folder inside a torrent's folder the small files are in. Never a part of a torrent made
 /// of that folder.

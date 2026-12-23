@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- "Easier on hard disks" (2.6.0): the read cache answers many peers with one read. The pieces are a hard disk. It turns until the
+     piece somebody asked for is at the top, that piece is read once, and 32 peers get it while the disk rests. -->
+<meta charset="utf-8">
+<title>cache</title>
+<link rel="stylesheet" href="film.css">
+<style>
+  #say { left: 0; top: 208px; width: 1200px; text-align: center; font: 700 116px/116px Display; letter-spacing: -0.04em; color: var(--chalk); white-space: nowrap; }
+  #say div { height: 116px; }
+</style>
+<div id="stage"><canvas id="map"></canvas><div id="say"><div></div><div></div></div></div>
+<script src="film.js"></script>
+<script src="pieces.js"></script>
+<script>
+const FILM = { dur: 6600, still: 4600 };
+function START() {
+  const b = brush($("#map")), CX = 600, CY = 962, TURN = TAU / 6, PEERS = 32;
+  // every ring has six tiles more than the one inside it, so after a sixth of a turn the disk looks as it did
+  const disk = [];
+  for (let k = 0; k < 7; k++) { const n = 36 + 6 * k, R = n * 36 / TAU; for (let i = 0; i < n; i++) disk.push({ R, a: i / n * TAU - TAU / 4 - TURN, asked: k === 6 && i === 0 }); }
+  const TOP = CY - 72 * 36 / TAU, MID = 318;
+  const peers = Array.from({ length: PEERS }, (_, i) => { const u = TAU * (0.5 + 0.5 * (i + 0.5) / PEERS); return { x: CX + 545 * Math.cos(u), y: 508 + 452 * Math.sin(u), far: Math.abs(i - 15.5) / 15.5 }; });
+  const [l1, l2] = $$("#say div"), A = letters(l1, "One read."), B = letters(l2, "32 peers.");
+  const SPIN = 250, READ = 1750, SEND = 2450, SAY = 3250, OUT = 5500;
+
+  FILM.seek = (t) => {
+    b.look(FRONT);
+    const turn = TURN * seg(t, SPIN, READ - 80, E.io3), ask = seg(t, SPIN - 150, SPIN + 150) * (1 - seg(t, READ + 250, READ + 700));
+    for (const d of disk) {
+      const a = d.a + turn, y = CY + d.R * Math.sin(a);
+      if (y < 830) b.tile({ x: CX + d.R * Math.cos(a), y, turn: a + TAU / 4 }, { c: d.asked ? blend(LEMON, WHITE, ask) : LEMON });
+    }
+    // the arm with its head over the outer ring
+    b.line(1112, 712, 640, TOP + 1, "#0a0a0b", 26); b.line(1112, 712, 640, TOP + 1, "#8f8f99", 12);
+    b.dot(1112, 712, 34, { fill: [143, 143, 153] }); b.dot(1112, 712, 13, { fill: [10, 10, 11] });
+    // the piece on its way, then a copy of it for each peer
+    const rise1 = seg(t, READ, READ + 620, E.io3), fade = seg(t, SEND + 420, SEND + 760, E.io3);
+    for (const p of peers) {
+      const at = SEND + 380 * p.far, go = seg(t, at, at + 760, E.io3), got = seg(t, at + 700, at + 1000), off = seg(t, OUT + 300 * p.far, OUT + 300 * p.far + 420, E.io3);
+      b.dot(p.x, p.y, 16, { line: "#55555e" });
+      if (go > 0 && go < 1) b.tile({ x: mix(CX, p.x, go), y: mix(MID, p.y, go) }, { s: 0.8, c: WHITE });
+      if (go === 1 && off < 1) b.dot(p.x, p.y, 17.5 * (1 - off), { fill: blend(WHITE, LEMON, got) });
+    }
+    if (rise1 > 0 && fade < 1) b.tile({ x: CX, y: mix(TOP, MID, rise1) }, { s: (1 + 1.4 * rise1) * (1 - fade), c: WHITE });
+    rise(A, t, SAY, OUT - 40); rise(B, t, SAY + 260, OUT + 20);
+  };
+}
+</script>

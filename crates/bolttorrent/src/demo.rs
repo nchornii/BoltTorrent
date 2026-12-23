@@ -25,17 +25,22 @@ fn tracker(host: &str, seeders: u32, leechers: u32, ok: u64) -> TrackerRow {
         contacted: true,
         updating: false,
         warning: None,
+        sent_peers: None,
     }
 }
 
 fn row(name: &str, state: SeedState, total_gib: f64, uploaded_gib: f64) -> TorrentRow {
     TorrentRow {
-        info_hash: format!("{:040x}", name.len() * 7919),
-        name: name.to_owned(),
+        record: bolttorrent_core::TorrentRecord {
+            info_hash: format!("{:040x}", name.len() * 7919),
+            name: name.to_owned(),
+            folder: PathBuf::from(format!("D:\\Seeds\\{name}")),
+            ..Default::default()
+        }
+        .into(),
         state,
         total_bytes: (total_gib * 1024.0 * 1024.0 * 1024.0) as u64,
         uploaded_bytes: (uploaded_gib * 1024.0 * 1024.0 * 1024.0) as u64,
-        folder: PathBuf::from(format!("D:\\Seeds\\{name}")),
         ..TorrentRow::default()
     }
 }
@@ -112,6 +117,7 @@ pub fn snapshot(kind: &str) -> Snapshot {
         contacted: false,
         updating: false,
         warning: None,
+        sent_peers: None,
     }];
 
     let mut c = row("Лекции по астрономии, курс 2", SeedState::Error, 42.1, 0.0);
@@ -133,6 +139,7 @@ pub fn snapshot(kind: &str) -> Snapshot {
         contacted: true,
         updating: false,
         warning: None,
+        sent_peers: None,
     }];
 
     let e = row("Документальный фильм 2024", SeedState::Paused, 3.1, 12.7);

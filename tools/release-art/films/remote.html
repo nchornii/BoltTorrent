@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- "Remote qBittorrent" (2.6.0): a window on your server. The torrents of the other computer lie in the dark; where the window
+     looks, they are alive. It slides over them and then opens wide. Only the window moves, the server stays where it is. -->
+<meta charset="utf-8">
+<title>remote</title>
+<link rel="stylesheet" href="film.css">
+<div id="stage"><canvas id="map"></canvas></div>
+<script src="film.js"></script>
+<script src="pieces.js"></script>
+<script>
+const FILM = { dur: 7200, still: 5200 };
+function START() {
+  const b = brush($("#map")), HEAD = 66;
+  const files = table([["Debian 13 DVD", "↑ 1.8 MB/s", 84], ["Big Buck Bunny", "↑ 640 KB/s", 47], ["Wikipedia, all pictures", "↑ 3.1 MB/s", 112], ["Sintel 4K", "↑ 920 KB/s", 78]], 1);
+  for (const f of files) { f.y += HEAD - 12; for (const c of f.cells) c.y += HEAD - 12; }
+  // x, y, width, height, corner
+  const A = [516, 20, 660, 400, 28], B = [24, 350, 660, 426, 28], WIDE = [24, 20, 1152, 760, 28];
+
+  FILM.seek = (t) => {
+    b.look(FRONT);
+    for (const f of files) {
+      b.word(f.name, LEFT, f.y + 40, { c: "#26262b" });
+      b.word(f.size, LEFT + COLS * PITCH - 7, f.y + 40, { right: true, c: "#26262b" });
+      for (const c of f.cells) b.tile(c, { c: [27, 27, 31] });
+    }
+
+    const [x, y, w, h, r] = track(t, [[500, A], [2100, B, E.io3], [2700, B], [4000, WIDE, E.io3], [5900, WIDE], [7000, A, E.io3]]);
+    b.inside(x, y, w, h, r, () => {
+      b.bar(x, y, w, h, "#121214", 0);
+      const up = [];
+      for (const f of files) {
+        b.word(f.name, LEFT, f.y + 40);
+        b.word(f.size, LEFT + COLS * PITCH - 7, f.y + 40, { right: true, c: "#e4f21a" });
+        for (const c of f.cells) { const s = seeding(b, c, t, FILM.dur); if (s) up.push(s); }
+      }
+      for (const u of up) b.tile(u.p, u);
+      b.bar(x, y, w, HEAD, "#26262b", 0);
+      b.word("Seedbox", x + 30, y + 46, { size: 38 });
+      b.word("4 torrents", x + w - 30, y + 46, { size: 38, right: true, c: "#a3a3ab" });
+    });
+    b.frame(x, y, w, h, r, "#6b6b75", 3);
+  };
+}
+</script>

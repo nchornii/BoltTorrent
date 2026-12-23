@@ -16,8 +16,7 @@
 //! * The queue: "Maximum active torrents" counts downloads and seeds together, and a torrent
 //!   slower than the thresholds for a while does not count towards any queue limit.
 
-use std::{collections::HashMap};
-use web_time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,7 +96,7 @@ impl CategoryShare {
 }
 
 /// Where a limit in effect comes from, for the details ("from category serials").
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// The torrent's own setting.
     Torrent,
@@ -109,7 +108,7 @@ pub enum Origin {
 }
 
 /// The origin of each limit in effect (`Resolved::from`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Origins {
     pub ratio: Origin,
     pub seed_time: Origin,
@@ -137,7 +136,7 @@ impl<T: Copy> LimitChoice<T> {
 }
 
 /// A torrent's share limits as its Options show them.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeedLimits {
     pub ratio: LimitChoice<f32>,
     pub seed_time_mins: LimitChoice<u32>,
@@ -402,7 +401,7 @@ impl Hit {
 /// The share limits a torrent has reached (issue #39: the list names them with their numbers).
 /// None of them while the torrent is not due for its action: with "match all", until every
 /// limit that is set is reached.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Hits {
     pub ratio: bool,
     pub seed_time: bool,
@@ -478,12 +477,20 @@ pub(crate) fn stops_at_once(seed: &Seed, selected_bytes: u64, settings: &EngineS
 
 /// The global limits as they would be, for `Engine::would_remove`; with `categories`, the
 /// categories as they would be too (their limits and actions).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShareTry {
     pub share: ShareSettings,
     pub ratio: Option<f32>,
     pub seed_time_mins: Option<u32>,
     pub categories: Option<Vec<crate::store::Category>>,
+}
+
+/// One torrent's share limits and category as they would be, for `Engine::would_remove_these`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorrentTry {
+    pub info_hash: String,
+    pub limits: SeedLimits,
+    pub category: Option<String>,
 }
 
 /// The removing action a finished download is due for under `settings`, now or once its

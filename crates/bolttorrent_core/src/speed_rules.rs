@@ -27,7 +27,14 @@ pub struct PeerRules {
     /// "Maximum outstanding requests to a single peer": block requests a peer may have
     /// waiting with us. None = no cap.
     pub max_peer_requests: Option<u32>,
+    /// Issue #51: useful peers each torrent remembers, to call them back by itself. 0 = off.
+    pub remembered_peers: u32,
+    /// Issue #53: a download slower than its share of the channel looks for more peers (Intake).
+    pub search_when_slow: bool,
 }
+
+/// The most a torrent can remember.
+pub const MAX_REMEMBERED_PEERS: u32 = librqbit::MAX_REMEMBERED_PEERS as u32;
 
 impl Default for PeerRules {
     fn default() -> Self {
@@ -40,6 +47,8 @@ impl Default for PeerRules {
             upload_slots_per_torrent: None,
             seeding_outgoing: true,
             max_peer_requests: None,
+            remembered_peers: librqbit::REMEMBERED_PEERS as u32,
+            search_when_slow: true,
         }
     }
 }
@@ -56,11 +65,14 @@ impl PeerRules {
                 "The number of {what} must be at least 1. Leave it empty for no limit"
             );
         }
+        anyhow::ensure!(
+            self.remembered_peers <= MAX_REMEMBERED_PEERS,
+            "A torrent can remember at most {MAX_REMEMBERED_PEERS} peers"
+        );
         Ok(self)
     }
 
     /// The rules a session gets.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn for_session(&self, kind: Kind) -> librqbit::PeerRulesConfig {
         let n = |v: Option<u32>| v.map(|v| v as usize);
         librqbit::PeerRulesConfig {
@@ -73,6 +85,7 @@ impl PeerRules {
             upload_slots_per_torrent: n(self.upload_slots_per_torrent),
             seeding_outgoing: self.seeding_outgoing || kind == Kind::Air,
             max_peer_requests: n(self.max_peer_requests),
+            remembered_peers: self.remembered_peers as usize,
         }
     }
 }
@@ -168,5 +181,8 @@ mod tests {
             .validated()
             .is_err()
         );
+        let remember = |n| PeerRules { remembered_peers: n, ..PeerRules::default() }.validated();
+        assert!(remember(0).is_ok() && remember(MAX_REMEMBERED_PEERS).is_ok());
+        assert!(remember(MAX_REMEMBERED_PEERS + 1).is_err());
     }
 }

@@ -30,6 +30,8 @@ use crate::{
 
 use super::robust::{FakePeer, PIECE, session_with, wait_for};
 
+mod file_check;
+
 const SOON: Duration = Duration::from_secs(10);
 
 /// Files on the disk that say what was read and written, and can go away with their drive.

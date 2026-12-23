@@ -45,6 +45,8 @@ fn library(dir: &Path) -> Rss {
                 links: vec![format!("https://example.org/alternate/{key}.torrent")],
                 page_link: false,
                 read: n % 2 == 0,
+                info_hash: None,
+                got: None,
             });
         }
     }

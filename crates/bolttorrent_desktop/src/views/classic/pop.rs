@@ -17,10 +17,9 @@ use crate::{motion, theme};
 use super::ClassicView;
 
 /// Tags of the menus in the row menu's place: any menu, and those whose button opens and closes
-/// them (the speed limits, the table's view, the search box's conditions, the toolbar's rest).
+/// them (the speed limits, the search box's conditions, the toolbar's rest).
 pub(super) const MENU: usize = 0;
 pub(super) const LIMITS: usize = 1;
-pub(super) const VIEW: usize = 2;
 pub(super) const FIND: usize = 3;
 pub(super) const MORE: usize = 4;
 
@@ -33,6 +32,8 @@ pub(super) struct Shown {
     corner: Anchor,
     /// What it belongs to (in the menu bar: which menu).
     pub tag: usize,
+    /// The torrent whose row it is the menu of.
+    pub row: Option<String>,
     presence: motion::Presence,
     open: bool,
     /// The keys moved last in it: it goes at once.
@@ -54,6 +55,7 @@ impl Shown {
             at,
             corner,
             tag,
+            row: None,
             // Opened with the keys it is simply there.
             presence: if by_keys {
                 motion::Presence::shown()
@@ -179,7 +181,7 @@ pub(super) fn draw(
                 },
             ))
         })
-        .when(!leaving && !bar, |d| d.debug_selector(|| "row-menu".into()))
+        .when(!leaving, |d| d.debug_selector(move || if bar { "bar-menu" } else { "row-menu" }.into()))
         .child(watch)
         .child(s.menu.clone())
         // On its way out it takes no clicks.

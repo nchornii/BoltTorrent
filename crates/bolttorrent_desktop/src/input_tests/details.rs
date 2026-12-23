@@ -69,6 +69,39 @@ pub(super) fn column(w: &mut Win, tab: DetailsTab, like: impl Fn(&Torrent) -> bo
     t
 }
 
+/// A complete download whose files are gone offers to download them again, asks once more with
+/// the folder and the size, and only then does it. A mismatch of Air's files offers no such thing.
+#[gpui_kit::test]
+fn files_that_are_gone_download_again_only_when_told(cx: &mut TestAppContext) {
+    use crate::api::StateName;
+    for look in [Look::Tablo, Look::Classic] {
+        let mut w = open_with(cx, look, Scenario::Found, Prefs::default(), StartOptions::default());
+        let gone = |t: &Torrent| t.error.as_deref().is_some_and(crate::present::files_gone);
+        let t = match look {
+            Look::Tablo => column(&mut w, DetailsTab::Overview, gone),
+            _ => pane(&mut w, PaneTab::General, gone),
+        };
+        w.click_at("mend-again");
+        let (about, text) = w.read(|m| {
+            let c = m.win.confirm.as_ref().expect("it asks first");
+            (c.about.clone(), c.text.clone())
+        });
+        assert!(about.as_ref() == Some(&t.name) && text.contains(&t.folder), "{about:?} {text}");
+        assert_eq!(engine(&mut w, &t.info_hash).state, StateName::Error);
+        w.keys("escape");
+        assert_eq!(engine(&mut w, &t.info_hash).state, StateName::Error, "no is no");
+        w.click_at("mend-again");
+        w.keys("enter");
+        assert_eq!(engine(&mut w, &t.info_hash).state, StateName::Downloading);
+        let air = |t: &Torrent| t.state == StateName::Error && t.kind == Kind::Air;
+        match look {
+            Look::Tablo => column(&mut w, DetailsTab::Overview, air),
+            _ => pane(&mut w, PaneTab::General, air),
+        };
+        assert!(w.drawn("mend-check") && !w.drawn("mend-again"));
+    }
+}
+
 fn seeded_download(t: &Torrent) -> bool {
     t.kind == Kind::Intake && t.finished && t.uploaded_bytes > 0 && t.seeding_secs > 600
 }
@@ -281,14 +314,48 @@ fn removed_http_sources_do_not_return_by_themselves(cx: &mut TestAppContext) {
 fn the_tracker_box_empties_for_another_torrent(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
     let a = column(&mut w, DetailsTab::Trackers, |t| t.kind == Kind::Intake);
+    w.scroll_to("dt-new-trackers");
+    w.click_at("dt-new-trackers");
+    w.frames(1);
     let boxed = w.find(&["udp://tracker.example.org:1337/announce"]);
-    w.click(&boxed);
+    // The caret is in it already.
     w.type_text("udp://x.example:1/announce");
     assert!(boxed.value(&mut w.cx).contains("x.example"));
     column(&mut w, DetailsTab::Trackers, |t| {
         t.kind == Kind::Intake && t.info_hash != a.info_hash
     });
+    assert!(w.drawn("dt-new-trackers"), "the box is closed for another torrent");
     assert_eq!(boxed.value(&mut w.cx), "");
+}
+
+/// Issue #51: among all the known peers one that dropped off says when it is called back.
+#[gpui_kit::test]
+fn a_peer_that_dropped_off_says_when_it_is_called_back(cx: &mut TestAppContext) {
+    for look in [Look::Classic, Look::Tablo] {
+        let mut w = open(cx, look);
+        let b = w.read(|m| m.backend());
+        // Few enough to be seen without scrolling.
+        let waits = |t: &Torrent| {
+            let peers = block_on(b.peers(&t.info_hash)).unwrap_or_default();
+            peers.len() < 9 && peers.iter().any(|p| p.reconnect_in.is_some())
+        };
+        let (all, call) = match look {
+            Look::Classic => {
+                pane(&mut w, PaneTab::Peers, waits);
+                ("pane-peers-all", "pane-call-")
+            }
+            _ => {
+                column(&mut w, DetailsTab::Peers, waits);
+                ("panel-peers-all", "panel-call-")
+            }
+        };
+        let said = |w: &mut Win| (0..9).any(|i| w.drawn(format!("{call}{i}").leak()));
+        w.tick_until("the peers are drawn", |w| w.drawn(all));
+        assert!(!said(&mut w), "{look:?}: only those connected");
+        w.click_at(all);
+        w.frames(1);
+        assert!(said(&mut w), "{look:?}");
+    }
 }
 
 /// The peers are asked for again and again only while the pane is seen: not folded, not under
@@ -915,11 +982,11 @@ fn the_share_limits_words_keep_whole(cx: &mut TestAppContext) {
         let mut w = open(cx, Look::Tablo);
         w.cx.simulate_resize(gpui_kit::size(px(width), px(1000.)));
         column(&mut w, DetailsTab::Overview, |t| t.kind == Kind::Intake && !t.finished);
-        w.tick_until("the share limit is drawn", |w| w.drawn("dt-ratio-label"));
-        let words = w.cx.debug_bounds("dt-ratio-label").unwrap();
-        let seg = w.cx.debug_bounds("dt-ratio-seg").unwrap();
-        let label = L("After download, seed up to", "Раздавать после загрузки до");
-        let need = text_w(&mut w, label, 13., gpui_kit::FontWeight::NORMAL);
+        w.tick_until("the share limit is drawn", |w| w.drawn("panel-seed-label"));
+        let words = w.cx.debug_bounds("panel-seed-label").unwrap();
+        let seg = w.cx.debug_bounds("panel-seed-seg").unwrap();
+        let label = L("Seed up to", "Раздавать до");
+        let need = text_w(&mut w, label, 12.5, gpui_kit::FontWeight::NORMAL);
         assert!(
             words.size.width + px(0.5) >= need,
             "{at}: the words have {:?} of the {need:?} they take on one line",
@@ -961,7 +1028,8 @@ fn the_panels_status_line_is_not_cut(cx: &mut TestAppContext) {
         w4.frames(2);
         cases.push((&mut w4, downloading));
         for (w, like) in cases {
-            let t = column(w, DetailsTab::Overview, like);
+            // On the overview «Почему медленно?» says some of them in place of this line.
+            let t = column(w, DetailsTab::Peers, like);
             w.tick_until("the status line is drawn", |w| w.drawn("panel-status-rest"));
             let p = w.cx.update(|_, cx| crate::theme::colors(cx));
             let (word, rest) = crate::views::details::status_words(&t, &p);

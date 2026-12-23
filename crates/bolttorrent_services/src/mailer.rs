@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-#[cfg(not(target_family = "wasm"))]
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
@@ -94,14 +93,12 @@ pub fn server_and_port(text: &str, security: MailSecurity) -> anyhow::Result<(St
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn mailbox(addr: &str, what: &str) -> anyhow::Result<Mailbox> {
     addr.trim()
         .parse::<Mailbox>()
         .with_context(|| format!("\"{addr}\" is not a valid {what} address"))
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// How we greet the server: this computer's name, or its address when the name has letters that
 /// SMTP does not know (Cyrillic ones): some servers end the talk at them.
 fn greeting(own: ClientId) -> ClientId {
@@ -114,7 +111,6 @@ fn greeting(own: ClientId) -> ClientId {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// An id no other message has. Spam filters distrust mail without one.
 fn message_id(from: &Mailbox) -> String {
     let unique = [crate::files::new_id("mail"), crate::files::new_id("id")].join(".");
@@ -122,7 +118,6 @@ fn message_id(from: &Mailbox) -> String {
     format!("<{unique}@{}>", domain.unwrap_or("localhost"))
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Sends a plain text message; the error says what went wrong in plain words.
 pub async fn send(o: &Outgoing, subject: &str, body: &str) -> anyhow::Result<()> {
     if o.to.is_empty() {
@@ -167,7 +162,6 @@ pub async fn send(o: &Outgoing, subject: &str, body: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// lettre's error with its causes, on one line.
 fn plain_error(e: &lettre::transport::smtp::Error) -> String {
     let mut s = e.to_string();

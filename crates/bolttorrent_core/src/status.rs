@@ -1,12 +1,13 @@
 //! What the UI shows. Plain data, cheap to clone, no references into the engine.
 
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::SystemTime};
+
 use serde::{Deserialize, Serialize};
+
 use crate::{
     adapter::AdapterInfo,
     store::{AirHour, CopyMark, EngineSettings, FilePriority, Kind, PauseReason},
 };
-use web_time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub enum Link {
@@ -45,6 +46,15 @@ impl IntakeLink {
     }
 }
 
+/// A command of the user on a torrent that the engine has taken and not begun yet (issue #50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Pause,
+    Start,
+    /// Its files are to be checked again.
+    Check,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub enum SeedState {
     /// The adapter is not available, so the torrent is not running.
@@ -77,7 +87,7 @@ pub enum SeedState {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TrackerRow {
     /// Host only: tracker URLs carry a personal key which must not be shown.
     pub host: String,
@@ -94,6 +104,18 @@ pub struct TrackerRow {
     pub updating: bool,
     /// The tracker's warning message on its last successful answer.
     pub warning: Option<String>,
+    /// How many addresses of peers its last successful answer held (issue #56).
+    pub sent_peers: Option<u32>,
+}
+
+/// One number of a swarm (its seeds or its peers) as a tracker told it (issue #56).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    Number(u32),
+    /// The tracker answers, but does not say it.
+    Silent,
+    /// It was not asked, has not answered yet, or fails now.
+    Unknown,
 }
 
 /// Shared by the two desktop lists and the Web API. Sort errors first, so a click
@@ -118,6 +140,29 @@ impl TrackerRow {
         } else {
             TrackerState::NotContacted
         }
+    }
+
+    fn told(&self, number: Option<u32>) -> Told {
+        match number {
+            // What a failing tracker said before is not how it is now.
+            _ if self.error.is_some() => Told::Unknown,
+            Some(n) => Told::Number(n),
+            None if self.last_ok_secs.is_some() => Told::Silent,
+            None => Told::Unknown,
+        }
+    }
+
+    pub fn seeds_told(&self) -> Told {
+        self.told(self.seeders)
+    }
+
+    pub fn peers_told(&self) -> Told {
+        self.told(self.leechers)
+    }
+
+    /// The tracker answers and says neither how many seeds nor how many peers there are.
+    pub fn silent(&self) -> bool {
+        self.seeds_told() == Told::Silent && self.peers_told() == Told::Silent
     }
 }
 
@@ -205,6 +250,8 @@ pub struct PeerDetail {
     pub country: Option<String>,
     /// The peer's host name, when "resolve peer host names" is on (Intake only).
     pub host: Option<String>,
+    /// Issue #51: it dropped off and the torrent calls it back in this many seconds.
+    pub reconnect_in: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +276,7 @@ pub struct DhtStats {
 
 /// One session's DHT (issue #37). A lookup is one info hash in one address family: a torrent on
 /// a dual-stack session is two, a hybrid torrent four.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DhtPart {
     pub nodes_v4: u32,
     pub nodes_v6: u32,
@@ -283,23 +330,56 @@ pub struct SessionStats {
     /// Disk jobs that started, and how long they waited for a place in all.
     pub io_started_jobs: u64,
     pub io_wait_us_total: u64,
+    /// Those of them that wrote what was downloaded, and how long that took in all from the moment it
+    /// was here (issue #66). A download knows nothing of how long the reads for uploads wait.
+    pub io_written_jobs: u64,
+    pub io_write_us_total: u64,
     /// Tracker announces sent and not answered yet.
     pub announces_in_flight: u32,
     /// Issue #37: the read cache of both sessions together.
-    pub read_cache: crate::rq::ReadCacheStats,
+    pub read_cache: librqbit::ReadCacheStats,
     /// Everything sent and received since BoltTorrent kept its days (the daily totals).
     pub all_time_up: u64,
     pub all_time_down: u64,
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct TorrentRow {
+/// What a row says in words: it changes when somebody changes the torrent, not from one second to
+/// the next. Every snapshot shares it with the one before while it is the same, and whoever makes
+/// something of it can keep that as long (`Arc::ptr_eq`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TorrentRecord {
     pub info_hash: String,
     /// `display_name` if set, else the torrent's own name.
     pub name: String,
     /// The torrent's own name.
     pub original_name: String,
     pub display_name: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    /// The folder the files are read from.
+    pub folder: PathBuf,
+    /// The name of its root folder, the last part of `folder` (`Seed::root_name`): the
+    /// download's own folder or the one its files were found in. None when its files lie
+    /// straight in `folder`.
+    pub root: Option<String>,
+    pub copy_marks: Vec<CopyMark>,
+    pub up_hours: Vec<u64>,
+    /// Intake: downloading in the folder for incomplete downloads; moves here when finished.
+    pub final_folder: Option<PathBuf>,
+    /// Intake: the folder some of its files are in for a while, not `folder` (`Seed::split`).
+    pub apart_folder: Option<PathBuf>,
+    /// BEP 52: the v2 info hash (64 hex digits) of a v2 or hybrid torrent.
+    pub info_hash_v2: Option<String>,
+    /// Intake: only a part of its files was found in the folder pointed at by hand; it waits
+    /// for "Download the rest here" (`Seed::found_part`).
+    pub found_part: Option<FoundFiles>,
+}
+
+/// A torrent as it is now. Its record reads as fields of its own (`row.name`); writing to one
+/// gives this row a record of its own.
+#[derive(Debug, Default, Clone)]
+pub struct TorrentRow {
+    pub record: Arc<TorrentRecord>,
     pub up_limit_kib: Option<u32>,
     pub down_limit_kib: Option<u32>,
     pub peer_limit: Option<u32>,
@@ -308,9 +388,9 @@ pub struct TorrentRow {
     pub seeding_secs: u64,
     /// Ignores the queues until paused.
     pub forced: bool,
-    pub category: Option<String>,
-    pub tags: Vec<String>,
     pub state: SeedState,
+    /// What the user asked of it while the engine is still at something else (issue #50).
+    pub asked: Option<Asked>,
     pub total_bytes: u64,
     /// Everything uploaded since the torrent was added (kept across restarts).
     pub uploaded_bytes: u64,
@@ -321,12 +401,6 @@ pub struct TorrentRow {
     /// Peers connected right now.
     pub peers_connected: u32,
     pub peers: Vec<PeerRow>,
-    /// The folder the files are read from.
-    pub folder: PathBuf,
-    /// The name of its root folder, the last part of `folder` (`Seed::root_name`): the
-    /// download's own folder or the one its files were found in. None when its files lie
-    /// straight in `folder`.
-    pub root: Option<String>,
     pub error: Option<String>,
     pub trackers: Vec<TrackerRow>,
     pub kind: Kind,
@@ -346,8 +420,6 @@ pub struct TorrentRow {
     /// Paused by hand with "Pause all", not alone (`pause_reason` is `Manual`).
     pub paused_with_all: bool,
     pub first_copy_unix: Option<u64>,
-    pub copy_marks: Vec<CopyMark>,
-    pub up_hours: Vec<u64>,
     /// BEP 16 super seeding is switched on (it acts while every piece is here).
     pub super_seeding: bool,
     /// Web seeds (BEP 19) listed in the .torrent file; Intake downloads from them.
@@ -359,10 +431,6 @@ pub struct TorrentRow {
     pub sequential: bool,
     /// Intake: the first and last pieces of each file first.
     pub first_last_pieces: bool,
-    /// Intake: downloading in the folder for incomplete downloads; moves here when finished.
-    pub final_folder: Option<PathBuf>,
-    /// Intake: the folder some of its files are in for a while, not `folder` (`Seed::split`).
-    pub apart_folder: Option<PathBuf>,
     /// Something the user has to see to that does not stop the download: an original of a
     /// moved file that could not be deleted, where it is and why. In the events as well.
     pub note: Option<String>,
@@ -390,8 +458,6 @@ pub struct TorrentRow {
     pub limits_hit: crate::share::Hits,
     /// Automatic torrent management: the folder follows the category.
     pub auto_tmm: bool,
-    /// BEP 52: the v2 info hash (64 hex digits) of a v2 or hybrid torrent.
-    pub info_hash_v2: Option<String>,
     /// BEP 27: the .torrent says private; its peers come from its trackers alone.
     pub private: bool,
     /// While its files are checked (or wait for it): how far the check is and the file it reads
@@ -400,11 +466,28 @@ pub struct TorrentRow {
     pub check: Option<CheckRow>,
     /// Intake: it downloads what it knows to be missing, the rest is not checked yet.
     pub rest: Option<RestRow>,
+    /// Chosen files of it are checked, or wait for their turn (issue #42), whatever it does itself.
+    pub file_check: Option<crate::file_found::FilesCheckRow>,
     /// Intake: its folder was pointed at by hand (`Seed::folder_by_hand`): it stays there.
     pub folder_by_hand: bool,
-    /// Intake: only a part of its files was found in the folder pointed at by hand; it waits
-    /// for "Download the rest here" (`Seed::found_part`).
-    pub found_part: Option<FoundFiles>,
+    /// Issue #46: not a torrent but a file downloaded from an http(s) link. It is Intake's, has
+    /// one file (`name`, in `folder`), no peers, trackers or pieces, and never seeds: `Done` and
+    /// `finished` once it is here.
+    pub direct: Option<crate::direct::DirectRow>,
+}
+
+impl std::ops::Deref for TorrentRow {
+    type Target = TorrentRecord;
+
+    fn deref(&self) -> &TorrentRecord {
+        &self.record
+    }
+}
+
+impl std::ops::DerefMut for TorrentRow {
+    fn deref_mut(&mut self) -> &mut TorrentRecord {
+        Arc::make_mut(&mut self.record)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +495,7 @@ pub struct Snapshot {
     pub link: Link,
     pub intake_link: IntakeLink,
     pub air_reach: AirReach,
+    pub intake_reach: IntakeReach,
     pub torrents: Vec<TorrentRow>,
     pub total_up_speed_bps: u64,
     pub total_down_speed_bps: u64,
@@ -426,11 +510,39 @@ pub struct Snapshot {
     /// The download session's start with its list: its step and how far it got. None once the
     /// list is in and the checks the start found are over.
     pub startup: Option<Startup>,
+    /// Another VPN has the name of Air's adapter, and Air waits for the answer whether it is its own
+    /// (`Engine::allow_air_vpn`).
+    pub air_question: Option<crate::known_vpn::VpnQuestion>,
+    /// The folder for parts of files left out (issue #55) is not there: said once for every
+    /// download that has some in it.
+    pub parts_gone: Option<PartsGone>,
+}
+
+/// `Snapshot::parts_gone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartsGone {
+    pub folder: PathBuf,
+    /// Downloads with parts in it.
+    pub torrents: u32,
+    /// Pieces their chosen files share with those parts. Nobody is given them now, and they are
+    /// downloaded again if the folder does not come back.
+    pub pieces: u32,
+}
+
+impl Snapshot {
+    /// Itself, or a copy without the direct downloads when there are any.
+    pub fn torrents_only(&self) -> std::borrow::Cow<'_, Snapshot> {
+        if self.torrents.iter().all(|t| t.direct.is_none()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let torrents = self.torrents.iter().filter(|t| t.direct.is_none()).cloned().collect();
+        std::borrow::Cow::Owned(Snapshot { torrents, ..self.clone() })
+    }
 }
 
 /// A start of the download session with its list (issue #12). On thousands of torrents on hard
 /// disks it takes minutes, and without it the window only says "starting".
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Startup {
     pub step: StartupStep,
     /// Of the step: downloads in the session (loading) or checked (checking), of how many.
@@ -449,7 +561,7 @@ pub struct Startup {
     pub seeding: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StartupStep {
     /// The session opens its port and its network.
     #[default]
@@ -470,6 +582,7 @@ impl Snapshot {
                 reason: "Starting the download session".to_owned(),
             },
             air_reach: AirReach::default(),
+            intake_reach: IntakeReach::default(),
             torrents: Vec::new(),
             total_up_speed_bps: 0,
             total_down_speed_bps: 0,
@@ -480,6 +593,8 @@ impl Snapshot {
             notice: None,
             blocklist_count: 0,
             startup: None,
+            air_question: None,
+            parts_gone: None,
         }
     }
 }
@@ -492,6 +607,17 @@ pub struct AirReach {
     /// The last 24 clock hours, oldest first; the last is the current one so far. None: before
     /// BoltTorrent counted them.
     pub hours: [Option<AirHour>; 24],
+    /// What the system answers by itself from the adapter's address, to a peer that knocks at a
+    /// closed port, leaves past the adapter: its routes say so. Linux only.
+    pub answers_past: bool,
+}
+
+/// Whether peers can reach the download session: the incoming connections since it came up.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IntakeReach {
+    pub incoming: u64,
+    /// None while the session does not run.
+    pub up_since_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,7 +632,7 @@ pub struct Sample {
 }
 
 /// Bytes moved, a value a step, oldest first; the last step is the one `end_unix` is in.
-#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct History {
     pub end_unix: u64,
     /// Seconds in a step (`ChartSpan::step`): 1 in the half hour.
@@ -525,7 +651,7 @@ pub struct History {
     pub peak_down: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WindowShare {
     pub info_hash: String,
     pub name: String,
@@ -595,11 +721,13 @@ pub struct FileRow {
     pub check: Option<FileCheck>,
     /// Deleted from the disk while the rest is seeded (issue #34). Chosen again it downloads anew.
     pub deleted: bool,
+    /// What a check of chosen files found of this one (issue #42), as long as it is so.
+    pub found: Option<crate::file_found::FileFound>,
 }
 
 /// A file in a check of the torrent's files (issue #9). The check reads the files in their
 /// order, one after another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCheck {
     /// The check has not come to it yet (or waits for its turn and will read it again).
     Waiting,
@@ -614,7 +742,7 @@ pub enum FileCheck {
 /// Issue #32: a download that started with the pieces known to be missing, while the files that
 /// were on the disk wait for their check or are read. Until that is over none of them counts as
 /// here, and the download is not finished.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RestRow {
     /// Bytes not read yet.
     pub bytes: u64,
@@ -623,7 +751,7 @@ pub struct RestRow {
 }
 
 /// What the check of a torrent's files is doing (issue #9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckPhase {
     /// Nothing is read: the check waits for its turn, or it was paused.
     Waiting,
@@ -725,7 +853,7 @@ impl FoundFiles {
 }
 
 /// The check of a torrent's files, while it is on (issue #9).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRow {
     pub phase: CheckPhase,
     /// The file it reads now; None while nothing is read.
@@ -733,7 +861,7 @@ pub struct CheckRow {
 }
 
 /// The file a check reads now.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckingFile {
     pub index: usize,
     /// Its path in the torrent.
@@ -757,7 +885,7 @@ pub struct TrackerListRow {
 
 /// A tracker taken off a torrent, with its place in the list (`Engine::restore_tracker`). The
 /// address is whole, personal key and all: it is never shown or logged.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct RemovedTracker {
     pub entry: crate::store::TrackerEntry,
     pub at: usize,
@@ -765,7 +893,7 @@ pub struct RemovedTracker {
 
 /// What a bulk change of tracker addresses did (`Engine::replace_tracker_prefix`). Nothing in it
 /// holds a personal key: the addresses in its errors are masked.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TrackerReplace {
     /// Torrents whose list changed.
     pub torrents: usize,
@@ -775,7 +903,7 @@ pub struct TrackerReplace {
     pub failed: Vec<TrackerReplaceFailure>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrackerReplaceFailure {
     pub hash: String,
     pub name: String,
@@ -867,15 +995,84 @@ fn looks_like_key(part: &str) -> bool {
 }
 
 pub fn host_of(url: &str) -> String {
+    if let Some(host) = plain_host(url) {
+        return host.to_owned();
+    }
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_else(|| sanitize(url))
 }
 
+/// The host of a URL that has it in the form a browser would show: small Latin letters, digits, dots
+/// and hyphens, no number for an address, a port that is one. Nearly every tracker's is like that,
+/// and each is read in every snapshot. None: the URL has to be parsed.
+fn plain_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https" | "udp" | "ws" | "wss") {
+        return None;
+    }
+    let authority = &rest[..rest.find('/')?];
+    let (host, port) = authority.split_once(':').unwrap_or((authority, "0"));
+    let plain = |label: &str| {
+        let ends = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+        let bytes = label.as_bytes();
+        ends(bytes.first())
+            && ends(bytes.last())
+            && !label.contains("--")
+            && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    };
+    let last = host.rsplit('.').next()?;
+    (host.split('.').all(plain)
+        && last.as_bytes()[0].is_ascii_lowercase()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok())
+    .then_some(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The short way says what the parser says, or nothing.
+    #[test]
+    fn a_plain_host_is_the_parsers() {
+        for plain in [
+            "http://t.example/announce",
+            "https://bt.t-example.org:2710/ann?uk=KEY",
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "http://localhost:6969/announce",
+            "wss://a1.b2-c3.co.uk/x@y:z/",
+        ] {
+            let parsed = url::Url::parse(plain).unwrap();
+            assert_eq!(plain_host(plain), parsed.host_str(), "{plain}");
+        }
+        for other in [
+            "http://127.0.0.1:80/announce",
+            "http://127.1/announce",
+            "http://0x7f.0x1/announce",
+            "http://[::1]:80/announce",
+            "http://T.Example/announce",
+            "http://münchen.example/announce",
+            "http://xn--mnchen-3ya.example/announce",
+            "http://user:pass@t.example/announce",
+            "http://t.example:99999/announce",
+            "http://t.example:/announce",
+            "http://t.example",
+            "http://a..b/announce",
+            "http://-a.example/announce",
+            "http://a_b.example/announce",
+            "http://t.example\\x/announce",
+            "ftp://t.example/announce",
+            "nothing at all",
+            "://",
+        ] {
+            assert_eq!(plain_host(other), None, "{other}");
+            let host = url::Url::parse(other).ok().and_then(|u| u.host_str().map(str::to_owned));
+            assert_eq!(host_of(other), host.unwrap_or_else(|| sanitize(other)), "{other}");
+        }
+    }
 
     #[test]
     fn personal_key_is_removed_from_errors() {

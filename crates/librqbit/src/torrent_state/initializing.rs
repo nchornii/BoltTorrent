@@ -8,18 +8,19 @@ use std::{
 use anyhow::Context;
 
 use bitvec::{order::Msb0, slice::BitSlice, vec::BitVec};
+use librqbit_core::lengths::ValidPieceIndex;
 use parking_lot::{Mutex, RwLock};
 use rand::{RngExt, seq::IteratorRandom};
-use size_format::SizeFormatterBinary as SF;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     api::TorrentIdOrHash,
     bitv::BitV,
     bitv_factory::BitVFactory,
-    chunk_tracker::{ChunkTracker, compute_selected_pieces},
-    file_info::FileInfo,
+    chunk_tracker::{ChunkTracker, Vouched, compute_selected_pieces, no_pieces},
+    file_info::{FileInfo, files_of_pieces},
     file_ops::FileOps,
+    size_text::SizeText,
     type_aliases::{BF, FileStorage},
 };
 
@@ -28,8 +29,10 @@ const MAX_FASTRESUME_CHECKS: usize = 64;
 use super::{
     ManagedTorrentShared, TorrentMetadata,
     check_progress::CheckProgress,
-    known_first::{Look, NothingKnown},
+    known_first::{FullCheckWaits, Look, NothingKnown},
+    left_out::{LeftOut, SavedBorders},
     on_disk,
+    part_sums::{self, PartSums},
     paused::{TorrentStatePaused, size_chosen_files},
     stats::{CheckFiles, CheckPhase, CheckStats},
 };
@@ -63,6 +66,10 @@ pub struct TorrentStateInitializing {
     verify_on_upload: AtomicBool,
     /// `AddTorrentOptions::saved_bitfield_unchecked` (issue #29).
     unchecked: AtomicBool,
+    /// `AddTorrentOptions::full_check_waits` (issue #62).
+    full_check_waits: AtomicBool,
+    /// A check has found that every piece is to be read, and ended there: the next one does it.
+    needs_full: AtomicBool,
     /// `ManagedTorrent::download_before_check` (issue #32).
     pub(super) look: Mutex<Look>,
 }
@@ -123,6 +130,8 @@ impl TorrentStateInitializing {
             nothing_expected: AtomicBool::new(false),
             verify_on_upload: AtomicBool::new(false),
             unchecked: AtomicBool::new(false),
+            full_check_waits: AtomicBool::new(false),
+            needs_full: AtomicBool::new(false),
             look: Mutex::default(),
         }
     }
@@ -143,6 +152,15 @@ impl TorrentStateInitializing {
 
     pub(crate) fn saved_bitfield_unchecked(&self) {
         self.unchecked.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn full_check_waits(&self) {
+        self.full_check_waits.store(true, Ordering::Release);
+    }
+
+    /// `ManagedTorrent::needs_full_check`.
+    pub(crate) fn needs_full_check(&self) -> bool {
+        self.needs_full.load(Ordering::Acquire)
     }
 
     /// The files chosen: with these the check runs.
@@ -220,14 +238,100 @@ impl TorrentStateInitializing {
 
     /// Issue #21: whether `have` can be taken for this run with its pieces hashed before upload
     /// (`upload_gate::trustworthy_bitfield`). Asks the disk for file lengths only.
-    async fn trustworthy(&self, have: &dyn BitV) -> anyhow::Result<()> {
+    async fn trustworthy(&self, have: &dyn BitV, chosen: Option<&[usize]>) -> anyhow::Result<()> {
         let bytes = have.as_bytes().to_vec();
         self.shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                super::upload_gate::trustworthy_bitfield(&self.metadata, &*self.files, &bytes)
+                super::upload_gate::trustworthy_bitfield(&self.metadata, &*self.files, &bytes, chosen)
             })
             .await
+    }
+
+    /// Issue #54: `saved` goes to the disk before the map that has these pieces no more. A failure
+    /// costs a download, not the check.
+    async fn save_borders(&self, bitv_factory: &dyn BitVFactory, saved: &SavedBorders) {
+        if let Err(e) = bitv_factory.store_borders(self.shared.info_hash.into(), saved).await {
+            warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error saving border pieces: {e:#}");
+        }
+    }
+
+    /// The saved map is wrong and goes, and with it what it claims of border pieces (issue #54).
+    async fn drop_map(&self, bitv_factory: &dyn BitVFactory, borders: &mut SavedBorders) {
+        let is_gone = |e: &anyhow::Error| {
+            let e = e.downcast_ref::<std::io::Error>();
+            e.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        if let Err(e) = bitv_factory.clear(self.shared.info_hash.into()).await
+            && !is_gone(&e)
+        {
+            warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
+        }
+        borders.doubt();
+    }
+
+    /// Issue #54: which of `parts` (by piece, files that have their part of it on the disk) are the
+    /// ones their sums were made of, and which are not. One without a sum, or that cannot be read, is
+    /// in neither.
+    async fn by_sums(&self, sums: &PartSums, parts: &Vouched) -> (Vouched, Vouched) {
+        let read = || {
+            let (mut right, mut wrong) = (Vouched::new(), Vouched::new());
+            for (piece, files) in parts {
+                let known = sums.get(piece);
+                let Some(id) = self.metadata.lengths().validate_piece_index(*piece) else { continue };
+                for index in files {
+                    let Some(sum) = known.and_then(|k| k.get(index)) else { continue };
+                    match part_sums::matches(&self.metadata, &*self.files, id, *index, sum) {
+                        Ok(true) => right.entry(*piece).or_default().push(*index),
+                        Ok(false) => wrong.entry(*piece).or_default().push(*index),
+                        Err(e) => debug!(%id, index, "could not be read: {e:#}"),
+                    }
+                }
+            }
+            (right, wrong)
+        };
+        self.shared.spawner.block_in_place_with_semaphore(read).await
+    }
+
+    /// Issue #54: `have` without the pieces that lie in a file left out that is gone or too short
+    /// for them, which `borders` remembers for the files they were whole in. None: it has pieces
+    /// of a chosen file that is not there, and says nothing true of the others.
+    async fn without_lost_borders(
+        &self,
+        bitv_factory: &dyn BitVFactory,
+        mut have: Box<dyn BitV>,
+        left_out: &LeftOut<'_>,
+        borders: &mut SavedBorders,
+    ) -> Option<Box<dyn BitV>> {
+        let Some(lost) = left_out.lost(have.as_slice()) else {
+            borders.lacking.extend(left_out.claims(have.as_slice()));
+            return None;
+        };
+        if lost.pieces.is_empty() {
+            return Some(have);
+        }
+        info!(
+            id = ?self.shared.id,
+            info_hash = ?self.shared.info_hash,
+            pieces = lost.pieces.len(),
+            "parts of files left out are not on the disk: only the pieces they lie in are missing"
+        );
+        // The map had them whole; where a part has a sum, that is asked, and knows better.
+        let (_, wrong) = self.by_sums(&borders.sums, &lost.vouched).await;
+        for (piece, mut files) in lost.vouched {
+            files.retain(|f| !wrong.get(&piece).is_some_and(|w| w.contains(f)));
+            if !files.is_empty() {
+                borders.lacking.insert(piece, files);
+            }
+        }
+        self.save_borders(bitv_factory, borders).await;
+        for piece in lost.pieces {
+            have.as_slice_mut().set(piece as usize, false);
+        }
+        if let Err(e) = have.flush(false) {
+            warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error flushing bitfield: {e:#}");
+        }
+        Some(have)
     }
 
     /// The usual way for a saved bitfield that is not taken as it is: a sample of its pieces, or
@@ -238,6 +342,7 @@ impl TorrentStateInitializing {
         bitv_factory: &dyn BitVFactory,
         have_pieces: Option<Box<dyn BitV>>,
         misfit: bool,
+        left_out: &LeftOut<'_>,
     ) -> Option<Box<dyn BitV>> {
         if have_pieces.is_some() && (misfit || self.unchecked.load(Ordering::Acquire)) {
             warn!(
@@ -250,7 +355,7 @@ impl TorrentStateInitializing {
             }
             return None;
         }
-        self.validate_fastresume(bitv_factory, have_pieces).await
+        self.validate_fastresume(bitv_factory, have_pieces, left_out).await
     }
 
     pub fn get_checked_bytes(&self) -> u64 {
@@ -299,8 +404,9 @@ impl TorrentStateInitializing {
         &self,
         bitv_factory: &dyn BitVFactory,
         have_pieces: Option<Box<dyn BitV>>,
+        left_out: &LeftOut<'_>,
     ) -> Option<Box<dyn BitV>> {
-        let hp = have_pieces?;
+        let mut hp = have_pieces?;
         let actual = hp.as_bytes().len();
         let expected = self.metadata.lengths().piece_bitfield_bytes();
         if actual != expected {
@@ -316,6 +422,10 @@ impl TorrentStateInitializing {
         let file_infos = &self.metadata.file_infos;
         self.progress.claim(lengths, file_infos, hp.as_slice());
         self.progress.set_phase(CheckPhase::Sample);
+        // Issue #54: a file left out is there in part and may be anything by now. A piece it lies
+        // in that is not whole says nothing of the pieces that lie in chosen files alone.
+        let borders = left_out.claimed_borders(hp.as_slice());
+        let mut bad_borders = Vec::new();
         let is_broken = self
             .shared
             .spawner
@@ -345,7 +455,10 @@ impl TorrentStateInitializing {
                     // A piece that reads but does not match its hash is broken too, not only
                     // one that cannot be read (`check_piece` gives Ok(false) for it).
                     if !matches!(fo.check_piece(piece_id), Ok(true)) {
-                        return true;
+                        if !borders[piece_id.get_usize()] {
+                            return true;
+                        }
+                        bad_borders.push(piece_id);
                     }
 
                     // The sample's own share of its pieces, as bytes: it reads only these.
@@ -357,8 +470,10 @@ impl TorrentStateInitializing {
                     self.progress.set_bytes(progress);
                     self.progress.sample_at(done + 1, count, lengths.piece_offset(piece_id));
                 }
-
-                false
+                if bad_borders.is_empty() {
+                    return false;
+                }
+                self.bad_borders(&fo, hp.as_slice(), &borders, &mut bad_borders)
             })
             .await;
 
@@ -375,8 +490,54 @@ impl TorrentStateInitializing {
             self.progress.restart();
             return None;
         }
+        if !bad_borders.is_empty() {
+            info!(
+                id = ?self.shared.id,
+                info_hash = ?self.shared.info_hash,
+                pieces = bad_borders.len(),
+                "pieces with parts of files left out are damaged: only those are missing"
+            );
+            for piece in bad_borders {
+                hp.as_slice_mut().set(piece.get_usize(), false);
+            }
+            if let Err(e) = hp.flush(false) {
+                warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error flushing bitfield: {e:#}");
+            }
+        }
 
         Some(hp)
+    }
+
+    /// Issue #54: a sample found the pieces `bad`, all of `borders` (the claimed ones that files
+    /// left out lie in), not whole. The files beside them are the ones they were when another
+    /// piece of theirs is whole: true when one is not. Then every other piece of `borders` is read,
+    /// and `bad` has all that are not whole.
+    fn bad_borders(
+        &self,
+        ops: &FileOps<'_>,
+        have: &BitSlice<u8, Msb0>,
+        borders: &BF,
+        bad: &mut Vec<ValidPieceIndex>,
+    ) -> bool {
+        let lengths = self.metadata.lengths();
+        let whole = |id: usize| {
+            let piece = id.try_into().ok().and_then(|id| lengths.validate_piece_index(id));
+            piece.is_some_and(|p| matches!(ops.check_piece(p), Ok(true)))
+        };
+        let beside = files_of_pieces(&self.metadata.file_infos, bad.iter().map(|p| p.get()));
+        for index in beside {
+            let mut own = self.metadata.file_infos[index].piece_range_usize();
+            if let Some(piece) = own.find(|p| have[*p] && !borders[*p])
+                && !whole(piece)
+            {
+                return true;
+            }
+        }
+        let known: Vec<usize> = bad.iter().map(|p| p.get_usize()).collect();
+        for id in borders.iter_ones().filter(|id| !known.contains(id) && !whole(*id)) {
+            bad.extend(id.try_into().ok().and_then(|id| lengths.validate_piece_index(id)));
+        }
+        false
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -387,16 +548,14 @@ impl TorrentStateInitializing {
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let session = self.shared.session.upgrade().context("session is dead")?;
         let bitv_factory = session.bitv_factory.clone();
+        let have_pieces = bitv_factory
+            .load(id)
+            .await
+            .context("error loading have_pieces");
         let have_pieces = if self.previously_errored {
-            if let Err(e) = bitv_factory.clear(id).await {
-                warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
-            }
-            None
+            have_pieces.unwrap_or_default()
         } else {
-            bitv_factory
-                .load(id)
-                .await
-                .context("error loading have_pieces")?
+            have_pieces?
         };
 
         // Started without a check slot (`trusts_fastresume`): a check that has to read after all
@@ -428,17 +587,41 @@ impl TorrentStateInitializing {
             }
         };
         mark_short();
+        // Issue #54: what is known of the pieces that chosen files share with files left out.
+        let left_out = LeftOut {
+            lengths,
+            files: &self.metadata.file_infos,
+            chosen: only_files.as_deref(),
+            on_disk: &on_disk,
+        };
+        let mut borders = bitv_factory.load_borders(id).await.unwrap_or_else(|e| {
+            warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error loading border pieces: {e:#}");
+            SavedBorders::default()
+        });
+        let saved_borders = borders.clone();
+        let have_pieces = if self.previously_errored {
+            drop(have_pieces);
+            self.drop_map(&*bitv_factory, &mut borders).await;
+            None
+        } else {
+            have_pieces
+        };
         let have_pieces = match have_pieces {
-            Some(hp) if on_disk::claims_missing(hp.as_slice(), &missing) => {
-                // Saved for files that are not there now: it says nothing true of the others.
-                info!(
-                    id = ?self.shared.id,
-                    "the saved bitfield has pieces of files that are not on the disk, ignoring it"
-                );
-                if let Err(e) = bitv_factory.clear(id).await {
-                    warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
+            Some(hp)
+                if hp.as_bytes().len() == expected
+                    && (on_disk::claims_missing(hp.as_slice(), &missing) || left_out.has_longer()) =>
+            {
+                let fits =
+                    self.without_lost_borders(&*bitv_factory, hp, &left_out, &mut borders).await;
+                if fits.is_none() {
+                    // Saved for files that are not there now: it says nothing true of the others.
+                    info!(
+                        id = ?self.shared.id,
+                        "the saved bitfield has pieces of files that are not on the disk, ignoring it"
+                    );
+                    self.drop_map(&*bitv_factory, &mut borders).await;
                 }
-                None
+                fits
             }
             have_pieces => have_pieces,
         };
@@ -454,6 +637,29 @@ impl TorrentStateInitializing {
             &self.metadata.file_infos,
         );
 
+        // Issue #54: those that are missing and that no chosen file lacks anything of are no reason
+        // to start before the check, nor are those that may be here (issue #62).
+        let wanted_first = {
+            let none = no_pieces(lengths);
+            let have = have_pieces.as_ref().map_or(none.as_bitslice(), |hp| hp.as_slice());
+            let mut wanted = selected_pieces.clone();
+            if have.len() == wanted.len() {
+                for (piece, files) in left_out.still_vouched(&borders.lacking, have) {
+                    if left_out.covers_chosen(piece, &files) {
+                        wanted.set(piece as usize, false);
+                    }
+                }
+                for piece in left_out.maybe_here(have).difference(&borders.read) {
+                    wanted.set(*piece as usize, false);
+                }
+            }
+            wanted
+        };
+        let mut read_all = false;
+        // It starts without a map: no piece of it is known to have been here or not.
+        let mut no_map = false;
+        // Issue #62: it was started as a check that reads little or nothing.
+        let mut was_short = without_slot;
         // Issue #32: the pieces that wait for their check while the others are downloaded.
         let mut unread = None;
         // Issue #21: the pieces this run takes on trust, hashed before their first upload.
@@ -483,7 +689,7 @@ impl TorrentStateInitializing {
                 }
                 // Only one whose files fit: a bitfield with pieces of absent files is gone
                 // already (issue #32).
-                Some(hp) if verify_on_upload => match self.trustworthy(&*hp).await {
+                Some(hp) if verify_on_upload => match self.trustworthy(&*hp, only_files.as_deref()).await {
                     Ok(()) => {
                         info!(
                             id = ?self.shared.id,
@@ -518,7 +724,7 @@ impl TorrentStateInitializing {
                                 &mut have_pieces,
                                 doubtful,
                                 missing_now,
-                                &selected_pieces,
+                                &wanted_first,
                             )
                             .await?;
                         if let Some(known) = known {
@@ -541,7 +747,13 @@ impl TorrentStateInitializing {
                                 .context("bug: concurrent init semaphore was closed")?,
                         );
                     }
-                    let have_pieces = self.not_trusted(&*bitv_factory, have_pieces, misfit).await;
+                    let had = have_pieces.is_some();
+                    let have_pieces =
+                        self.not_trusted(&*bitv_factory, have_pieces, misfit, &left_out).await;
+                    if had && have_pieces.is_none() {
+                        self.drop_map(&*bitv_factory, &mut borders).await;
+                        was_short = true;
+                    }
                     if have_pieces.is_none() && look == Look::BeforeFull {
                         // Every piece would be read now, for hours maybe.
                         let known = self
@@ -550,11 +762,12 @@ impl TorrentStateInitializing {
                                 &mut None,
                                 true,
                                 missing_now,
-                                &selected_pieces,
+                                &wanted_first,
                             )
                             .await?;
                         if let Some(known) = known {
                             unread = Some(known.unread);
+                            no_map = true;
                             break 'read Some(known.have);
                         }
                     }
@@ -564,8 +777,23 @@ impl TorrentStateInitializing {
             match have_pieces {
                 Some(h) => h,
                 None => {
+                    if was_short
+                        && self.full_check_waits.load(Ordering::Acquire)
+                        && !self.needs_full.swap(true, Ordering::AcqRel)
+                    {
+                        info!(
+                            id = ?self.shared.id,
+                            info_hash = ?self.shared.info_hash,
+                            "every piece is to be read: the check waits for its turn"
+                        );
+                        if borders != saved_borders {
+                            self.save_borders(&*bitv_factory, &borders).await;
+                        }
+                        return Err(FullCheckWaits.into());
+                    }
                     info!("Doing initial checksum validation, this might take a while...");
                     self.progress.set_phase(CheckPhase::Full);
+                    read_all = true;
                     mark_short();
                     let have_pieces = self
                         .shared
@@ -595,6 +823,52 @@ impl TorrentStateInitializing {
             have_pieces.flush_data_first(flusher);
         }
 
+        // Every file was read: what was claimed of them before counts for nothing. Else it stands, and
+        // the sums may know of more (the files were found in another folder, say).
+        let mut vouched = if read_all {
+            Vouched::new()
+        } else {
+            left_out.still_vouched(&borders.lacking, have_pieces.as_slice())
+        };
+        let mut unproven = left_out.still_vouched(&borders.unproven, have_pieces.as_slice());
+        let mut said_unproven = 0;
+        if unread.is_none() {
+            let mut lacking = left_out.lacking(have_pieces.as_slice());
+            lacking.retain(|piece, _| !vouched.contains_key(piece));
+            let (sure, wrong) = self.by_sums(&borders.sums, &lacking).await;
+            vouched.extend(left_out.still_vouched(&sure, have_pieces.as_slice()));
+            if std::mem::take(&mut borders.by_hand) {
+                // What is known better than by somebody's word.
+                let (_, wrong) = self.by_sums(&borders.sums, &vouched).await;
+                vouched.retain(|piece, _| !wrong.contains_key(piece));
+            }
+            if read_all {
+                let now = left_out.unproven(have_pieces.as_slice(), &sure, &wrong);
+                said_unproven = u32::try_from(now.len()).unwrap_or(u32::MAX);
+                unproven.extend(now);
+            }
+        } else if no_map {
+            let now = left_out.unproven(have_pieces.as_slice(), &vouched, &Vouched::new());
+            unproven.extend(now);
+        }
+        unproven.retain(|piece, _| !vouched.contains_key(piece));
+        borders.lacking.clone_from(&vouched);
+        borders.unproven.clone_from(&unproven);
+        // Issue #62: a piece the map does not have may be on the disk all the same. It is read before
+        // anybody is asked for it, once (`live/border_reads.rs`).
+        let mut maybe_here = left_out.maybe_here(have_pieces.as_slice());
+        if read_all {
+            borders.read = std::mem::take(&mut maybe_here);
+        } else {
+            borders.read.retain(|p| maybe_here.contains(p));
+            maybe_here.retain(|p| {
+                !borders.read.contains(p) && !unread.as_ref().is_some_and(|u| u.has(*p as usize))
+            });
+        }
+        if borders != saved_borders {
+            self.save_borders(&*bitv_factory, &borders).await;
+        }
+
         if let Some(unread) = &unread {
             have_pieces.set_unread(Some(unread));
         }
@@ -608,16 +882,35 @@ impl TorrentStateInitializing {
         if let Some(unread) = unread {
             chunk_tracker.hold_unread(unread);
         }
+        if !self.shared.options.no_place_for.is_empty() {
+            let mut barred = no_pieces(lengths);
+            for index in &self.shared.options.no_place_for {
+                if let Some(file) = self.metadata.file_infos.get(*index) {
+                    barred[file.piece_range_usize()].fill(true);
+                }
+            }
+            chunk_tracker.bar(barred);
+        }
+        chunk_tracker.set_borders(vouched, &self.metadata.file_infos, |i| left_out.is_chosen(i));
+        chunk_tracker.set_unproven(unproven);
+        chunk_tracker.read_borders_first(maybe_here, borders.read);
+        chunk_tracker.set_part_sums(borders.sums);
+        // Worth a word only when nothing else is missing: an unfinished download lacks such pieces
+        // like any other.
+        let is_all = chunk_tracker.pieces_needed() == said_unproven;
+        self.shared.unproven.store(if is_all { said_unproven } else { 0 }, Ordering::Release);
         let waits = chunk_tracker.unread().is_some();
 
         let hns = chunk_tracker.get_hns();
 
         info!(
             torrent=?self.shared.id,
+            border_pieces = chunk_tracker.border_pieces(),
+            unproven = said_unproven,
             "Initial check results: have {}, needed {}, total selected {}",
-            SF::new(hns.have_bytes),
-            SF::new(hns.needed_bytes),
-            SF::new(hns.selected_bytes)
+            SizeText(hns.have_bytes),
+            SizeText(hns.needed_bytes),
+            SizeText(hns.selected_bytes)
         );
 
         // Ensure file lengths are correct. While pieces wait for their check only the files with

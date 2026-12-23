@@ -297,6 +297,23 @@ fn the_most_it_can_take_is_small() {
 }
 
 #[test]
+fn the_last_upload_is_told_to_the_quarter_of_a_day() {
+    let mut t = Trend::default();
+    let day = Local.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap().timestamp() as u64;
+    let now = day + 13 * 3600;
+    t.count_day("now", now - 60, 1);
+    t.count_day("old", day - 40 * 86_400 + 3 * 3600, 1);
+    t.count_day("old", day - 2 * 86_400 + 20 * 3600, 1);
+    let last = saved(&t).last_uploads(now);
+    assert_eq!(last.at_unix["now"], now, "never in the future");
+    assert_eq!(last.at_unix["old"], day - 86_400 - 1, "the end of that evening");
+    assert_eq!(last.at_unix.len(), 2);
+    assert_eq!(last.since_unix, t.upload_days("old", now).since_unix);
+    t.take("old");
+    assert!(!t.last_uploads(now).at_unix.contains_key("old"));
+}
+
+#[test]
 fn a_torrents_days_are_quarters_of_the_local_day() {
     let mut t = Trend::default();
     // Local midnight of some day.
@@ -313,13 +330,145 @@ fn a_torrents_days_are_quarters_of_the_local_day() {
     assert_eq!(d.since_unix, Some(day + 60));
     assert_eq!(saved(&t).upload_days("a", now), d);
     // Removed and added again, it begins anew.
-    t.forget("a");
+    t.take("a");
     assert_eq!(t.upload_days("a", now).quarters, [0; QUARTERS_KEPT]);
     // A hundred quarters on, the oldest go one by one.
     for q in 0..200 {
         t.count_day("a", day + q * QUARTER, 1);
     }
     assert_eq!(t.days["a"].len(), QUARTERS_KEPT);
+}
+
+/// The chart of one download: its hours and its days come out of the steps the chart keeps.
+#[test]
+fn what_a_download_received_is_read_from_the_steps() {
+    let mut t = Trend::default();
+    let add = |t: &mut Trend, at: u64, parts: &[(&str, u64)]| {
+        let down = parts.iter().map(|p| p.1).sum();
+        let parts = parts.iter().map(|&(h, down)| part(h, false, 0, down));
+        t.add(at, Moved { down, ..Moved::default() }, parts);
+    };
+    let hour = NOON / 3600 * 3600;
+    add(&mut t, hour - 2 * 3600 + 10, &[("a", 5), ("b", 100)]);
+    add(&mut t, hour - 3600 + 10, &[("a", 7)]);
+    // The step that runs now has everyone in it.
+    add(&mut t, hour + 30, &[("a", 1), ("b", 2)]);
+    let r = t.received("a", 0, hour + 30);
+    assert_eq!(r.hours.len(), 24);
+    assert_eq!(r.hours[21..], [5, 7, 1]);
+    assert_eq!(r.days.quarters.iter().sum::<u64>(), 13);
+    assert_eq!(r.days.quarters.len(), QUARTERS_KEPT);
+    assert!(!r.at_least);
+    // What the same torrent received before it was added again is another life of it.
+    let again = t.received("a", hour - 1800, hour + 30);
+    assert_eq!((again.hours[21], again.hours[23]), (0, 1));
+    assert_eq!(t.received("nobody", 0, hour + 30).hours, [0; 24]);
+    // The same after a restart.
+    assert_eq!(saved(&t).received("a", 0, hour + 30), r);
+}
+
+/// A finished step names the five that got the most. One that is not among them got something
+/// that is not known, and the answer says so.
+#[test]
+fn a_download_left_out_of_a_step_is_not_called_idle() {
+    let mut t = Trend::default();
+    let names: Vec<String> = (0..7).map(|i| i.to_string()).collect();
+    let add = |t: &mut Trend, at: u64, n: usize| {
+        let parts = names[..n].iter().enumerate();
+        t.add(at, Moved::default(), parts.map(|(i, h)| part(h, false, 0, 10 + i as u64)));
+    };
+    add(&mut t, NOON, 7);
+    assert_eq!(t.received("0", 0, NOON).hours[23], 10, "everyone while it runs");
+    add(&mut t, NOON + 3600, 4);
+    let slow = t.received("0", 0, NOON + 3600);
+    assert!(slow.at_least);
+    assert_eq!(slow.hours[22..], [0, 10]);
+    let fast = t.received("6", 0, NOON + 3600);
+    assert_eq!((fast.hours[22], fast.at_least), (16, false), "four others in a step leave it room");
+}
+
+/// The local noon of a day.
+fn noon(y: i32, m: u32, d: u32) -> u64 {
+    Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp() as u64
+}
+
+#[test]
+fn a_month_keeps_its_best_after_its_days_are_gone() {
+    let mut t = Trend::default();
+    for i in 0..30u64 {
+        let hash = format!("{i:040x}");
+        t.count_month(&hash, &format!("t{i}"), 7, noon(2026, 9, 3), (i + 1) * 1024);
+        t.count_month(&hash, &format!("t{i}"), 7, noon(2026, 11, 30), (30 - i) * 1024);
+    }
+    t.count_month("late", "late", 9, noon(2026, 12, 1), 5 * 1024);
+    // The torrent is removed: what it gave stays told.
+    t.take(&format!("{:040x}", 29));
+    let t = saved(&saved(&t));
+    let all = t.months();
+    let named = |m: &MonthGiven| m.best.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    assert_eq!(all.iter().map(|m| (m.year, m.month)).collect::<Vec<_>>(), [(2026, 9), (2026, 11), (2026, 12)]);
+    assert_eq!(named(&all[0]), ["t29", "t28", "t27", "t26", "t25"]);
+    assert_eq!(named(&all[1]), ["t0", "t1", "t2", "t3", "t4"]);
+    assert_eq!(all[0].up, 465 * 1024, "the sum is of all of them");
+    assert_eq!((all[0].best[0].up, all[0].best[0].size), (30 * 1024, 7));
+    assert_eq!(t.months.clone().doc()[0]["rest"], serde_json::json!({}), "only the best are left");
+
+    // The last of the month before is still counted: a clock that was set back finds it whole,
+    // and one that was not among the best yet can come to be.
+    let mut t = t;
+    let last = format!("{:040x}", 29);
+    t.count_month(&last, "t29", 7, noon(2026, 11, 30), 40 * 1024);
+    assert_eq!(t.months()[1].best[0].name, "t29");
+    assert_eq!(t.months()[1].best[0].up, 41 * 1024);
+}
+
+#[test]
+fn three_years_of_months_are_kept() {
+    let mut t = Trend::default();
+    for i in 0..40u32 {
+        t.count_month("a", "a", 1, noon(2023 + (i / 12) as i32, i % 12 + 1, 1), 1);
+    }
+    let all = saved(&t).months();
+    assert_eq!(all.len(), 36);
+    assert_eq!((all[0].year, all[0].month), (2023, 5));
+}
+
+/// A file of an older build has the days and no months: they are made of the days, once.
+#[test]
+fn the_first_months_are_made_of_the_days() {
+    let seed: Seed = serde_json::from_str(
+        r#"{"info_hash":"abcd","name":"Release","total_bytes":10,"folder":"Rel","torrent_file":"x","added_unix":1,"uploaded_total":5,"paused":false}"#,
+    )
+    .unwrap();
+    let mut t = Trend::default();
+    t.count_day("abcd", noon(2026, 11, 29), 3 * 1024);
+    t.count_day("abcd", noon(2026, 12, 2), 4 * 1024);
+    t.keep_only(std::slice::from_ref(&seed));
+    let months = t.months();
+    assert_eq!(months.iter().map(|m| (m.month, m.up)).collect::<Vec<_>>(), [(11, 3 * 1024), (12, 4 * 1024)]);
+    assert_eq!(months[0].best[0].name, "Release");
+    let mut again = saved(&t);
+    again.keep_only(&[seed]);
+    assert_eq!(again.months(), months, "not a second time");
+}
+
+#[test]
+fn what_was_given_in_the_last_days_counts_from_midnight() {
+    let mut t = Trend::default();
+    let now = noon(2026, 12, 22);
+    t.count_day("a", now, 1);
+    t.count_day("a", noon(2026, 12, 16), 2);
+    t.count_day("a", noon(2026, 12, 15), 4);
+    t.count_day("b", noon(2026, 11, 23), 8);
+    t.count_day("b", noon(2026, 11, 22), 16);
+    let of = |days: u64| {
+        let mut v: Vec<_> = t.given(days, now).by.into_iter().collect();
+        v.sort();
+        v
+    };
+    assert_eq!(of(1), [("a".to_owned(), 1)]);
+    assert_eq!(of(7), [("a".to_owned(), 3)]);
+    assert_eq!(of(30), [("a".to_owned(), 7), ("b".to_owned(), 8)]);
 }
 
 /// The first start with a history: the hours counted before fill the week and the month.

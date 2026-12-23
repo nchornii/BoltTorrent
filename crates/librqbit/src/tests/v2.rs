@@ -235,3 +235,33 @@ async fn v2_check_finds_a_corrupted_block() {
     assert_eq!(stats.total_bytes - stats.progress_bytes, 32768);
     session.stop().await;
 }
+
+/// Issue #61: the torrent an encrypted connection is for is looked up, by either hash of a hybrid
+/// one. Nothing is hashed for it, not for a hash nobody has either: before, every such connection
+/// had all torrents hashed anew.
+#[tokio::test]
+async fn an_encrypted_connection_finds_its_torrent_without_hashing_the_others() {
+    use crate::mse::{REQ2_HASHES, req2_hash};
+    let dir = tempfile::tempdir().unwrap();
+    let (session, hybrid, ..) = seed(dir.path(), TorrentFormat::Hybrid).await;
+    let (own, alt) = (hybrid.info_hash(), hybrid.alt_info_hash().unwrap());
+    assert_ne!(own, alt);
+    let other = dir.path().join("other.bin");
+    create_new_file_with_random_content(&other, 40_000);
+    let (_, plain) = session
+        .create_and_serve_torrent(&other, CreateTorrentOptions::default())
+        .await
+        .unwrap();
+    let asked = [own, alt, plain.info_hash(), librqbit_core::hash_id::Id20::new([9; 20])];
+    let req2 = asked.map(|hash| req2_hash(&hash));
+    let find = || {
+        let before = REQ2_HASHES.get();
+        let found = req2.map(|r| session.find_torrent_by_req2(&r));
+        assert_eq!(REQ2_HASHES.get(), before);
+        found
+    };
+    assert_eq!(find(), [Some(own), Some(alt), Some(plain.info_hash()), None]);
+    session.delete(crate::api::TorrentIdOrHash::Hash(own), false).await.unwrap();
+    assert_eq!(find(), [None, None, Some(plain.info_hash()), None]);
+    session.stop().await;
+}

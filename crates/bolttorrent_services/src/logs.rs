@@ -5,8 +5,8 @@ use std::{
     collections::VecDeque,
     fmt::Write as _,
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -35,6 +35,8 @@ pub struct LogBuffer {
     dropped: std::sync::atomic::AtomicU64,
     /// The log file, when it is on (`log_file`).
     pub file: crate::log_file::Sink,
+    /// Every line goes to stdout as well (`--server`: the console, `docker logs`).
+    echo: std::sync::atomic::AtomicBool,
 }
 
 impl LogBuffer {
@@ -59,6 +61,16 @@ impl LogBuffer {
 
     fn push(&self, line: LogLine) {
         self.file.write(&line);
+        if self.echo.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write as _;
+            let at = chrono::DateTime::from_timestamp_millis(line.at_ms as i64)
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
+                .unwrap_or_default();
+            // The console may be gone by now: no reason to stop for that.
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{at} {:5} {}", line.level, line.text);
+            let _ = out.flush();
+        }
         let mut lines = self.lines.lock();
         if lines.len() >= KEEP {
             lines.pop_front();
@@ -92,11 +104,7 @@ impl tracing::field::Visit for Text {
     }
 }
 
-struct Capture {
-    buffer: Arc<LogBuffer>,
-    /// Every line goes to the standard output too (the server: `docker logs`).
-    print: bool,
-}
+struct Capture(Arc<LogBuffer>);
 
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
@@ -114,20 +122,13 @@ impl<S: Subscriber> Layer<S> for Capture {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or_default();
-        let line = LogLine {
+        self.0.push(LogLine {
             at_ms,
             level,
             target: meta.target().to_owned(),
             // the same masking the engine uses for tracker keys in URLs
             text: bolttorrent_core::status::sanitize(&text.0),
-        };
-        if self.print {
-            use std::io::Write as _;
-            let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            // Nobody reads it any more: not a reason to stop.
-            let _ = writeln!(std::io::stdout(), "{at} {level:<5} {}", line.text);
-        }
-        self.buffer.push(line);
+        });
     }
 }
 
@@ -150,25 +151,23 @@ fn filter_for(level: &str) -> EnvFilter {
 impl Logging {
     /// Installs the global subscriber. Call once, before anything logs.
     pub fn install(level: &str) -> Self {
-        Self::install_with(level, false)
-    }
-
-    /// [`Logging::install`], with every line on the standard output as well.
-    pub fn install_printing(level: &str) -> Self {
-        Self::install_with(level, true)
-    }
-
-    fn install_with(level: &str, print: bool) -> Self {
         let buffer = Arc::new(LogBuffer::default());
         let (filter, handle) = reload::Layer::new(filter_for(level));
         let _ = tracing_subscriber::registry()
             .with(filter)
-            .with(Capture { buffer: buffer.clone(), print })
+            .with(Capture(buffer.clone()))
             .try_init();
         Self {
             buffer,
             filter: handle,
         }
+    }
+
+    /// Writes every line to stdout too, from now on.
+    pub fn echo_to_stdout(&self) {
+        self.buffer
+            .echo
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_level(&self, level: &str) -> anyhow::Result<()> {

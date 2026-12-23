@@ -5,7 +5,6 @@ use std::net::IpAddr;
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_family = "wasm"))]
 use crate::state::AppState;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -216,18 +215,12 @@ impl WebUiSettings {
                 !tests_dpapi::FAILS.get(),
                 "DPAPI is not available (test)"
             );
-            #[cfg(target_family = "wasm")]
-            bail!("Passwords are kept by the server");
-            #[cfg(not(target_family = "wasm"))]
-            {
-                self.dyndns_password_dpapi = crate::dpapi::protect(&self.dyndns_password)?;
-            }
+            self.dyndns_password_dpapi = crate::dpapi::protect(&self.dyndns_password)?;
             self.dyndns_password.clear();
         }
         Ok(())
     }
 
-    #[cfg(not(target_family = "wasm"))]
     /// The DynDNS password to send to the service. An old file's plain password that DPAPI
     /// could not encrypt yet is still in `dyndns_password`.
     pub fn dyndns_password_plain(&self) -> anyhow::Result<String> {
@@ -291,7 +284,7 @@ pub fn every_address(address: &str) -> bool {
 }
 
 /// What the Web UI is doing now.
-#[derive(Serialize, Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct WebUiStatus {
     /// Addresses it listens on.
     pub listening: Vec<std::net::SocketAddr>,
@@ -305,7 +298,7 @@ pub struct WebUiStatus {
 }
 
 /// An address the Web UI can listen on.
-#[derive(Serialize, Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct AddressChoice {
     pub address: String,
     /// The adapter's name.
@@ -315,7 +308,7 @@ pub struct AddressChoice {
 }
 
 /// Settings and status for the window (the password hash is never sent).
-#[derive(Serialize, Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct WebUiView {
     pub settings: WebUiSettings,
     pub has_password: bool,
@@ -357,7 +350,6 @@ impl WebUiView {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// "*", the loopback addresses and every adapter's IPv4 address, Air's marked.
 pub(crate) fn address_choices(state: &AppState, air: &[IpAddr]) -> Vec<AddressChoice> {
     let mut out = vec![

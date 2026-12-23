@@ -12,15 +12,17 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use crate::views::after::After as _;
+use crate::theme::Words as _;
 use crate::{
     api::{RemoteAdd, RemoteAdded, RemoteFault},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::ToastTone,
     theme::{self, Palette},
     views::{
         classic::ui::quoted,
         dialogs::{
-            At, Btn, Frame, Size, btn, check, dialog, field, field_err, hint,
+            At, Btn, Frame, Size, btn, check, dialog, enter, field, field_err, hint,
             input_frame, links::parse_links, select, svg_btn,
         },
         list::ui::quiet_icon,
@@ -136,13 +138,12 @@ impl RemoteScreen {
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let files = PathPromptOptions {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: None,
-        };
-        let rx = crate::pick::own_torrents(files, cx);
+        });
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
             Ok(Ok(Some(paths))) => {
@@ -175,11 +176,11 @@ impl RemoteScreen {
         }
         let (links, bad) = links_in(&b.links.read(cx).value());
         if !bad.is_empty() {
-            let few = bad.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            self.add.bad = Some(match lang() {
-                Lang::En => format!("Not a link: {few}. It has to begin with magnet:? or http(s)://."),
-                Lang::Ru => format!("Не ссылка: {few}. Она начинается с magnet:? или http(s)://."),
-            });
+            let few = bad.iter().take(3).cloned().collect::<Vec<_>>().join(crate::i18n::comma());
+            self.add.bad = Some(Lf!(
+                "Not a link: {few}. It has to begin with magnet:? or http(s)://.",
+                "Не ссылка: {few}. Она начинается с magnet:? или http(s)://.",
+            ));
             cx.notify();
             return;
         }
@@ -207,41 +208,38 @@ impl RemoteScreen {
         self.add.busy = true;
         self.add.fault = None;
         let (run, call) = (self.run, self.api.add(server.id, req));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |this, cx| {
-                this.add.busy = false;
-                if this.run != run {
-                    return;
-                }
-                match got {
-                    Ok(n) => {
-                        if matches!(this.ask, Some(Ask::Add)) {
-                            this.close_ask(cx);
-                        }
-                        this.add.files.clear();
-                        this.said_added(n, &server.name, cx);
-                        this.refresh_now(cx);
+        cx.after(call, move |this, got, cx| {
+            this.add.busy = false;
+            if this.run != run {
+                return;
+            }
+            match got {
+                Ok(n) => {
+                    if matches!(this.ask, Some(Ask::Add)) {
+                        this.close_ask(cx);
                     }
-                    Err(f) if f.ends_session() => this.thrown_out(f, cx),
-                    // Closed meanwhile: the word goes to a note.
-                    Err(f) if !matches!(this.ask, Some(Ask::Add)) => this.failed(f, cx),
-                    Err(f) => this.add.fault = Some(f),
+                    this.add.files.clear();
+                    this.said_added(n, &server.name, cx);
+                    this.refresh_now(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(f) if f.ends_session() => this.thrown_out(f, cx),
+                // Closed meanwhile: the word goes to a note.
+                Err(f) if !matches!(this.ask, Some(Ask::Add)) => this.failed(f, cx),
+                Err(f) => this.add.fault = Some(f),
+            }
+            cx.notify();
+        });
         cx.notify();
     }
 
     fn said_added(&mut self, n: RemoteAdded, server: &str, cx: &mut Context<Self>) {
         let (some, to) = (torrents(n.added as usize), quoted(server));
-        let text = match (lang(), n.failed) {
-            (Lang::En, 0) => format!("Sent to {to}: {some}"),
-            (Lang::Ru, 0) => format!("Отправлено на {to}: {some}"),
-            (Lang::En, f) => format!("Sent to {to}: {some}. Not taken: {f}, maybe they are there already"),
-            (Lang::Ru, f) => format!("Отправлено на {to}: {some}. Не принято: {f}, возможно, они там уже есть"),
+        let text = match n.failed {
+            0 => Lf!("Sent to {to}: {some}", "Отправлено на {to}: {some}"),
+            f => Lf!(
+                "Sent to {to}: {some}. Not taken: {f}, maybe they are there already",
+                "Отправлено на {to}: {some}. Не принято: {f}, возможно, они там уже есть",
+            ),
         };
         let tone = if n.failed == 0 { ToastTone::Ok } else { ToastTone::Info };
         self.toast(text, tone, cx);
@@ -279,11 +277,10 @@ impl RemoteScreen {
                     .appearance(false)
                     .bordered(false)
                     .font_family(theme::font_mono())
-                    .text_size(theme::fs(12.5))
-                    .line_height(theme::fs(19.))
+                    .text(12.5, 19.)
                     .h(px(4. * 19. + 16.)),
             );
-        let mut files = div().mt(px(10.)).flex().flex_col().gap(px(4.));
+        let mut files = div().mt(px(10.)).col().gap(px(4.));
         for (i, f) in self.add.files.iter().enumerate().take(40) {
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             files = files.child(
@@ -291,14 +288,12 @@ impl RemoteScreen {
                     .h(px(30.))
                     .pl(px(10.))
                     .pr(px(2.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .row(8.)
                     .rounded(theme::r(8.))
                     .bg(p.raise_2)
                     .text_size(theme::fs(12.5))
                     .child(theme::svg_icon("file", 16., p.text_3))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().rest().truncate().child(name))
                     .child(
                         quiet_icon(SharedString::from(format!("rq-file-out-{i}")), theme::glyph::CLOSE, p)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -313,10 +308,7 @@ impl RemoteScreen {
         if self.add.files.len() > 40 {
             let n = self.add.files.len() - 40;
             files = files.child(hint(
-                match lang() {
-                    Lang::En => format!("and {n} more"),
-                    Lang::Ru => format!("и ещё {n}"),
-                },
+                Lf!("and {n} more", "и ещё {n}"),
                 p,
             ));
         }
@@ -364,8 +356,12 @@ impl RemoteScreen {
         };
         let half = || div().flex_1().min_w(px(200.));
         let body = div()
-            .flex()
-            .flex_col()
+            .on_action(cx.listener(|this, _: &enter::PressMain, _, cx| {
+                if !this.add.busy {
+                    this.submit_add(cx);
+                }
+            }))
+            .col()
             .pb(px(12.))
             .child(field(L("Links, one per line", "Ссылки, по одной в строке"), paper, p))
             .when_some(self.add.bad.clone(), |d, e| d.child(field_err(e, p)))
@@ -395,8 +391,7 @@ impl RemoteScreen {
             .child(
                 div()
                     .mt(px(14.))
-                    .flex()
-                    .flex_col()
+                    .col()
                     .items_start()
                     .gap(px(8.))
                     .child(tick(
@@ -434,14 +429,15 @@ impl RemoteScreen {
                 .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.submit_add(cx))))
                 .into_any_element(),
         ];
-        let sub = match lang() {
-            Lang::En => format!("{} downloads them, not this computer", quoted(&v.server.name)),
-            Lang::Ru => format!("Качать будет {}, а не этот компьютер", quoted(&v.server.name)),
-        };
+        let sub = Lf!(
+            "{server} downloads them, not this computer",
+            "Качать будет {server}, а не этот компьютер",
+            server = quoted(&v.server.name),
+        );
         dialog(
             Frame {
                 id: "rq-add",
-                width: 560.,
+                width: crate::views::dialogs::FORM_W,
                 title: L("Add to the server", "Добавить на сервер").into(),
                 sub: Some(sub.into()),
                 body: body.into_any_element(),

@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    api::{Kind, StateName, Torrent},
+    api::{Asked, Kind, StateName, Torrent},
     i18n::L,
     layout::{Column, GroupBy},
     model::{Filter, Order, SortKey},
@@ -58,13 +58,28 @@ pub fn have_of(t: &Torrent) -> f64 {
 
 /// Paused or done: the play button resumes it (`pausedNow`).
 pub fn paused_now(t: &Torrent) -> bool {
-    matches!(t.state, StateName::Paused | StateName::Done)
+    matches!(t.state, StateName::Paused | StateName::Done) && !rests(t)
+}
+
+/// A file from a link (issue #46) that is here: there is nothing left to start or to pause.
+pub fn rests(t: &Torrent) -> bool {
+    t.direct.is_some() && t.finished
+}
+
+/// Pausing it does something.
+pub fn pauses(t: &Torrent) -> bool {
+    !starts(t) && !rests(t)
 }
 
 /// What the pause button and Space do to it: they start one that is paused, done or in error
-/// (it tries again), and pause any other.
+/// (it tries again), and pause any other. One whose pause or start waits for its turn takes that
+/// back (issue #50).
 pub fn starts(t: &Torrent) -> bool {
-    paused_now(t) || t.state == StateName::Error
+    match t.asked {
+        Some(Asked::Pause) => true,
+        Some(Asked::Start) => false,
+        Some(Asked::Check) | None => paused_now(t) || t.state == StateName::Error,
+    }
 }
 
 /// Compare runs without allocating a vector or a string per run. A byte boundary
@@ -227,7 +242,7 @@ pub fn filter_label(kind: Kind, f: Filter) -> &'static str {
         (Kind::Air, Filter::Active) => L("Seeding", "Отдают"),
         (Kind::Air, Filter::Waiting) => L("Stopped", "Стоят"),
         (Kind::Intake, Filter::Active) => L("Downloading", "Качаются"),
-        (Kind::Intake, Filter::Waiting) => L("Waiting", "Ждут"),
+        (Kind::Intake, Filter::Waiting) => L("Stopped", "Стоят"),
         (_, Filter::Done) => L("Completed", "Завершены"),
         (_, Filter::Attention) => L("Errors", "Ошибки"),
     }
@@ -298,7 +313,7 @@ pub fn sort_label(k: SortKey) -> &'static str {
             Column::Peers => L("By peers", "по пирам"),
             Column::Seeds => L("By seeds", "по сидам"),
             Column::Uploaded => L("By bytes sent", "по объёму отданного"),
-            Column::Downloaded => L("By bytes received", "по принятому"),
+            Column::Downloaded => L("By bytes received", "по скачанному"),
             Column::Left => L("By bytes left", "по остатку"),
             Column::Eta => L("By time left", "по времени до конца"),
             Column::Category => L("By category", "по категории"),
@@ -312,6 +327,14 @@ pub fn sort_label(k: SortKey) -> &'static str {
             Column::Availability => L("By availability", "по доступности"),
             c => c.label(),
         },
+    }
+}
+
+/// The same in a list of `scope`: where downloads are, the order by state is the queue's.
+pub fn sort_label_in(scope: Option<Kind>, k: SortKey) -> &'static str {
+    match k {
+        SortKey::State if scope != Some(Kind::Air) => L("By state and queue", "по состоянию и очереди"),
+        k => sort_label(k),
     }
 }
 
@@ -369,7 +392,7 @@ pub fn gathered<'a>(
     }
     groups::gather_by(sorted, |t| {
         let (place, name) = state_group(t);
-        (if turned { 4 - place } else { place }, name.to_owned())
+        (if turned { 5 - place } else { place }, name.to_owned())
     })
 }
 
@@ -377,6 +400,8 @@ pub fn gathered<'a>(
 pub fn state_group(t: &Torrent) -> (u8, &'static str) {
     match t.state {
         StateName::Error => (0, errors_heading()),
+        // Nobody stopped it: a file from a link (issue #46) is here, and that is all.
+        _ if rests(t) => (5, L("Downloaded files", "Скачанные файлы")),
         StateName::Paused | StateName::Done => (4, L("Stopped", "Остановлены")),
         StateName::WaitingAdapter | StateName::WaitingNetwork => {
             (3, L("Waiting for network", "Ждут сеть"))
@@ -464,7 +489,7 @@ pub fn filter_label_in(scope: Option<Kind>, f: Filter) -> &'static str {
     match (scope, f) {
         (Some(k), f) => filter_label(k, f),
         (None, Filter::Active) => L("Active", "Активные"),
-        (None, Filter::Waiting) => L("Waiting", "Ждут"),
+        (None, Filter::Waiting) => L("Stopped", "Стоят"),
         (None, f) => filter_label(Kind::Intake, f),
     }
 }
@@ -491,21 +516,30 @@ pub fn queue_numbers(all: &[&Torrent]) -> Vec<(String, u32)> {
         .filter(|t| t.state == StateName::Queued)
         .collect();
     q.sort_by_key(|t| t.queue_pos.unwrap_or(0));
-    q.iter()
-        .enumerate()
-        .map(|(i, t)| (t.info_hash.clone(), i as u32 + 1))
-        .collect()
+    // Files from links (issue #46) wait in a line of their own.
+    let (mut torrents, mut files) = (0, 0);
+    let mut number = |t: &Torrent| {
+        let line = if t.direct.is_some() { &mut files } else { &mut torrents };
+        *line += 1;
+        *line
+    };
+    q.iter().map(|t| (t.info_hash.clone(), number(t))).collect()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::api::ContentHint;
 
     pub fn torrent(name: &str, kind: Kind, state: StateName) -> Torrent {
         Torrent {
-            info_hash: name.to_lowercase().replace(' ', "-"),
-            name: name.to_owned(),
+            record: Arc::new(crate::api::TorrentRecord {
+                info_hash: name.to_lowercase().replace(' ', "-"),
+                name: name.to_owned(),
+                original_name: name.to_owned(),
+                ..Default::default()
+            }),
             kind,
             state,
             check_fraction: None,
@@ -521,8 +555,6 @@ pub(crate) mod tests {
             leechers: None,
             peers_connected: 0,
             peers: Vec::new(),
-            folder: String::new(),
-            root: None,
             error: None,
             trackers: Vec::new(),
             added_unix: 0,
@@ -533,25 +565,17 @@ pub(crate) mod tests {
             pause_reason: None,
             paused_with_all: false,
             first_copy_unix: None,
-            content: ContentHint::Other,
             up_limit_kib: None,
             down_limit_kib: None,
             peer_limit: None,
             seed_time_limit_mins: None,
             seeding_secs: 0,
             forced: false,
-            category: None,
-            tags: Vec::new(),
-            display_name: None,
-            original_name: name.to_owned(),
             super_seeding: false,
             web_seeds: 0,
-            copy_marks: Vec::new(),
-            up_hours: Vec::new(),
             availability: None,
             sequential: false,
             first_last_pieces: false,
-            final_folder: None,
             note: None,
             share: crate::api::SeedLimits::default(),
             inactive_limit_mins: None,
@@ -562,13 +586,14 @@ pub(crate) mod tests {
             share_action: crate::api::ShareAction::Stop,
             share_from: Default::default(),
             limits_hit: Default::default(),
+            asked: None,
             auto_tmm: false,
             folder_by_hand: false,
-            found_part: None,
-            info_hash_v2: None,
             private: false,
             check: None,
             rest: None,
+            file_check: None,
+            direct: None,
         }
     }
 

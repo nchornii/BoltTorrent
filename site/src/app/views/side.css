@@ -1,0 +1,46 @@
+/* The tabs Files, Peers and Log of the details (details/files.rs, peers.rs, journal.rs) */
+.si-i { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--text-2); }
+.si-top { display: flex; align-items: center; justify-content: space-between; }
+.app .si-seg > * { padding: 5px 8px; font-size: 14.5px; line-height: 19.5px; }
+.si-seg > .si-on { background: var(--seg-on); color: var(--text); box-shadow: var(--lift); }
+
+.fi-side .body { padding: 9.6px 0 0; font-feature-settings: "tnum"; }
+.fi-bar { display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 16px; font-size: 13px; color: var(--text-2); font-feature-settings: normal; }
+.fi-bar .n { flex: 1; }
+.fi-bar .fi-up { width: 26px; margin: 0 -2px 0 -4px; }
+.fi-sort { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 0 4px 0 6px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--raise); font-size: 13px; color: var(--text-2); }
+.fi-file { display: flex; align-items: center; gap: 8px; height: 57.6px; padding: 0 17.4px 0 16px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.fi-file.is-hot { background: var(--raise); }
+.fi-file .n { flex: 1; min-width: 0; color: var(--text-3); }
+.fi-name { display: flex; align-items: center; gap: 5px; height: 23.5px; }
+.fi-name .si-i { width: 25.6px; height: 25.6px; } .fi-name .i { width: 13px; height: 13px; }
+.fi-file .fi-pen { background: var(--raise-2); }
+.fi-file .n b { font-size: 14.5px; line-height: 23.5px; font-weight: 400; color: var(--text); font-feature-settings: normal; }
+.fi-file .n > span + span { display: block; margin-top: 1.4px; line-height: 21px; }
+.fi-file .a-tick { align-self: flex-start; margin-top: 10px; }
+.fi-file .a-meter { flex: none; width: 34px; margin-top: 25.6px; }
+.fi-file .p { width: 40px; margin-top: 25.6px; text-align: right; color: var(--text-2); }
+.fi-do { display: flex; align-items: center; gap: 4px; margin: 25.6px -1.4px 0 0; }
+
+.pe-side .body { padding: 12px 16px 0; font-feature-settings: "tnum"; }
+.pe-head, .pe-peer { display: flex; align-items: center; gap: 8px; }
+.pe-head { margin-top: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--text-3); font-feature-settings: normal; }
+.pe-side .n { flex: 1; min-width: 0; }
+.pe-side .has { width: 40px; text-align: right; }
+.pe-side .v { width: 76px; text-align: right; }
+.pe-peer { height: 48px; border-bottom: 1px solid var(--line); font-size: 14px; line-height: 17.5px; }
+.pe-peer .none { color: var(--text-3); }
+.pe-peer small { display: flex; align-items: center; gap: 4px; font: 12px/19.4px "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace; color: var(--text-3); }
+.pe-peer small b { font-weight: 400; color: var(--text-2); }
+.pe-peer small i { width: 12px; color: var(--green); }
+.pe-peer small i:empty { width: 9.5px; }
+.pe-peer .has { align-self: flex-start; margin-top: 7.2px; font-size: 12.5px; color: var(--text-2); }
+.pe-peer .v small { position: relative; top: -1.2px; display: block; font-family: inherit; }
+
+.jo-side .body { padding: 10px 16px 0; }
+.jo-day { margin: 20px 0 2.6px; font-size: 12.5px; font-weight: 600; color: var(--text-3); }
+.jo-line { display: flex; gap: 8px; padding: 5px 0; font-size: 14px; line-height: 19px; }
+.jo-line .at { width: 40px; padding-top: 5px; text-align: right; font-size: 12.5px; color: var(--text-3); font-feature-settings: "tnum"; }
+.jo-line i { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--raise-2); color: var(--text-2); }
+.jo-line i + span { padding-top: 3.2px; }
+.jo-note { margin-top: 7px; font-size: 13px; line-height: 18.5px; color: var(--text-3); }

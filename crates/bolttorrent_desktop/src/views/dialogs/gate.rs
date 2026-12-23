@@ -4,42 +4,50 @@
 //! opens the next waiting file (`AppModel::open_gate(None)`).
 
 use crate::theme::KeyStop as _;
-use std::{
-    cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet},
-    rc::Rc,
-};
+use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Div, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Stateful, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
-    api::{AddRequest, Kind, Link, Preview, Source},
+    api::{AddRequest, Kind, Link, Source},
     format::bytes,
-    i18n::{L, Lang, count, lang},
+    i18n::{L, Lf, count},
     model::{AppModel, Gate, ToastTone},
     theme::{self, Palette, glyph},
     views::{
         dialogs::{
-            self, Btn, DialogFocus, Frame, Menus, Shown, Size, btn, check, dialog, field_err,
-            folder_box, glyph_el, input_frame, note, rich, scroll_thumb, select, tinted, tip, wait,
+            self, Btn, DialogFocus, Frame, Menus, Shown, Size, btn, field_err,
+            folder_box, glyph_el, note, scroll_thumb, tinted, tip,
         },
         explain::{Explain, Term},
-        list::viewport::{Lines, line_key},
-        tree::{Node, TreeFile, build as build_tree, build_whole},
+        list::{actions::RenameTorrent, viewport::Lines},
+        tree::TreeFile,
     },
 };
 
+/// The files: the tree with its ticks, and the box that finds among them.
+mod files;
 /// qBittorrent's add options of the dialog (layout, stop condition, automatic management…).
 pub(super) mod opts;
 /// The names of the files and folders in the tree, changed before the start (issue #40).
 mod names;
-/// «Имя папки»: the name of the download's own folder.
+/// One torrent of the dialog: its files, what was chosen of them, the search for them.
+mod one;
+/// Several at once: the list, and one press for all of them.
+mod several;
+/// The folder it goes into, and what the disk says of it.
+pub(crate) mod folder;
+/// The folders it offers: the last ones, the categories' («Недавние папки»).
+mod folder_menu;
+/// A torrent that is in the list already.
+pub(super) mod here;
+/// The download's own folder and its name.
 mod root;
 
 /// A magnet or an http(s) link to a .torrent, as typed or pasted (`linkSource` of Gate.tsx).
@@ -60,15 +68,8 @@ pub fn link_source(s: &str) -> Option<Source> {
     }
 }
 
-/// Two links or more and nothing else in the link box: one a line, for «Add links».
-pub fn several_links(text: &str) -> Option<String> {
-    let (links, words) = super::links::parse_links(text);
-    (links.len() > 1 && words.is_empty())
-        .then(|| links.iter().map(|s| s.key()).collect::<Vec<_>>().join("\n"))
-}
-
-/// "*.mkv, episode 0?" as globs, "/…/flags" as a regular expression; matches a file's path
-/// joined with "/" (`applyMask` of Gate.tsx). Err: the regular expression does not parse.
+/// "s02" as a part of the name, "*.mkv, episode 0?" as globs, "/…/flags" as a regular expression;
+/// matches a file's path joined with "/". Err: the regular expression does not parse.
 pub fn mask_matcher(mask: &str) -> Result<regex::Regex, regex::Error> {
     let m = mask.trim();
     let last = m.rfind('/');
@@ -98,165 +99,84 @@ pub fn mask_matcher(mask: &str) -> Result<regex::Regex, regex::Error> {
                     c => out.push(c),
                 }
             }
-            format!("(^|/){out}$")
+            // A plain word is looked for anywhere; with a star or a question mark it is the whole.
+            if g.contains(['*', '?']) { format!("(^|/){out}$") } else { out }
         })
+        .filter(|g| !g.is_empty())
         .collect();
     regex::RegexBuilder::new(&alts.join("|"))
         .case_insensitive(true)
         .build()
 }
 
-/// Before adding to Air: is the file on disk with the right size.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Ok,
-    Missing,
-    Size,
-}
-
 struct Inputs {
     link: Entity<InputState>,
+    /// Finds among the files (`files.rs`).
     mask: Entity<InputState>,
-    /// «Имя папки» (`root.rs`).
-    root: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
 
-/// An add waiting for the files of its link (`GateView::early`): what to add, the toast that
-/// says the search goes on, and the folder to remember once the torrent is in.
-type Early = (AddRequest, u64, Option<String>);
-
 pub struct GateView {
     model: Entity<AppModel>,
+    /// This one is in a window of its own (`views::add_window`), and the main window has another:
+    /// `AppModel::gate_apart` says which of the two is open.
+    apart: bool,
+    /// The user made that window as big as they want it: the files fill it.
+    pub roomy: bool,
+    /// What went wrong, said in the dialog: in a window of its own there are no toasts.
+    trouble: Option<String>,
     focus: DialogFocus,
     shown: Shown<()>,
     inputs: Option<Inputs>,
     /// The gate this state was set up for: a new one starts over.
     seen: Option<Gate>,
     kind: Kind,
-    source: Option<Source>,
-    preview: Option<Rc<Preview>>,
-    /// The files of `preview`, worked out once: a torrent may have thousands.
-    listed: Rc<Listed>,
-    loading: bool,
-    /// What to add once the files the dialog looks for now are found: «Скачать» was pressed
-    /// before that (`start_early`), the toast that said so, and the folder to remember if it was
-    /// chosen by hand. The search takes it along, so a new one has its own.
-    early: Rc<RefCell<Option<Early>>>,
-    error: Option<String>,
+    /// The torrent whose page is on screen: the only one, or one of the list (`at`).
+    one: one::One,
+    /// Several at once (`several.rs`); empty: only `one`. The open one's place in it is kept by a
+    /// blank.
+    all: Vec<one::One>,
+    at: Option<usize>,
+    last_id: u64,
     /// The link box's complaint.
     src_error: Option<String>,
+    /// How long its text was: one pasted whole is opened at once.
+    link_len: usize,
     folder: String,
     /// The folder was chosen with «Изменить…»: a category does not move it any more.
     by_hand: bool,
     air_folder: Option<String>,
-    sel: BTreeSet<u32>,
     start_now: bool,
     ratio: Option<f32>,
     category: String,
     /// The category was chosen in the dialog ("None" included): the names and files the
     /// categories take (issue #19) do not change it any more.
     cat_by_hand: bool,
-    free: Option<u64>,
+    /// What the disk says of `folder`.
+    place: folder::Place,
+    folders: folder_menu::FolderMenu,
     busy: bool,
-    /// The torrent whose files are on screen: switching Air/Intake keeps the choice.
-    last_hash: Option<String>,
-    /// Counters that drop late answers to an older preview or free-space question, and a
-    /// generation counter so closing/reopening the dialog drops in-flight add completion side
-    /// effects.
-    req: u64,
-    free_req: u64,
+    /// Another number for each opening: what an add started in one that is gone brings about is
+    /// not for the next.
     gate_gen: u64,
-    /// Folders opened or closed by hand (the default: open down to the second level).
-    toggled: HashSet<String>,
     menus: Menus,
     /// qBittorrent's add options (Intake), set from Settings → Downloads for each new gate.
     adding: opts::Choice,
-    /// Files the excluded names of the settings left out (shown as such in the tree).
-    excluded: BTreeSet<u32>,
     body_scroll: ScrollHandle,
     files_scroll: ScrollHandle,
     file_lines: Lines,
-    /// «Ещё параметры» opened or closed by hand; `None` follows the window (open only when it
-    /// is tall, `OPTS_OPEN_H`).
-    opts_open: Option<bool>,
-    /// The name «Имя папки» was last given (`root.rs`); None: fill it afresh.
-    root_said: Option<String>,
-    /// The names of the files and folders (`names.rs`).
-    names: names::Names,
+    /// «Ещё параметры» is open. It stays as it was left: who sets them each time opens them once.
+    opts_open: bool,
 }
 
-/// From this window height the options under «Ещё параметры» start open.
-const OPTS_OPEN_H: f32 = 900.;
-/// Up to this many rows the file list grows with the body, which alone scrolls; a longer one
-/// keeps a box of its own and draws only the rows in sight.
-const ROWS_GROW: usize = 200;
+/// Text longer than this that came into the link's box at once was pasted.
+const PASTED: usize = 12;
 
-/// The files of a preview as the dialog shows them.
-#[derive(Default)]
-struct Listed {
-    files: Vec<TreeFile>,
-    /// The files by folders; a lone top folder has a line of its own where it can be renamed.
-    top: Option<Node>,
-    /// For Air: what the check of the folder said of each.
-    statuses: HashMap<u32, Status>,
-}
+/// The air under the last thing in the body.
+const BODY_END: f32 = 14.;
 
-impl Listed {
-    /// `names`: what the files are called now; None for Air, which never renames them.
-    fn of(preview: &Preview, names: Option<&names::Names>) -> Self {
-        let files: Vec<TreeFile> = preview
-            .files
-            .iter()
-            .map(|f| TreeFile {
-                index: f.index,
-                path: names
-                    .and_then(|n| n.path(f.index))
-                    .map_or_else(|| f.path.clone(), <[String]>::to_vec),
-                length: f.length,
-                have: None,
-            })
-            .collect();
-        let mut statuses = HashMap::new();
-        if let Some(c) = &preview.air {
-            let missing: HashSet<&str> = c.missing.iter().map(String::as_str).collect();
-            let wrong_size: HashSet<&str> = c.wrong_size.iter().map(String::as_str).collect();
-            for f in &files {
-                let rel = f.path.join(std::path::MAIN_SEPARATOR_STR);
-                let status = if missing.contains(rel.as_str()) {
-                    Status::Missing
-                } else if wrong_size.contains(rel.as_str()) {
-                    Status::Size
-                } else {
-                    Status::Ok
-                };
-                statuses.insert(f.index, status);
-            }
-        }
-        let build = if names.is_some() { build_whole } else { build_tree };
-        Self {
-            top: Some(build(files.clone())),
-            files,
-            statuses,
-        }
-    }
-}
-
-/// One row of the file tree as it is unfolded now.
-#[derive(Clone, Copy)]
-enum Line<'a> {
-    Dir(&'a Node, usize),
-    File(&'a TreeFile, usize),
-}
-
-impl Line<'_> {
-    fn key(&self) -> u64 {
-        match self {
-            Line::Dir(d, _) => line_key(&d.id),
-            Line::File(f, _) => line_key(f.index),
-        }
-    }
-}
+/// The height held for a link's files while they are looked for.
+const WAIT_H: f32 = 150.;
 
 const RATIOS: [Option<f32>; 5] = [Some(1.0), Some(1.5), Some(2.0), Some(3.0), None];
 
@@ -277,13 +197,9 @@ fn ratio_choices(now: Option<f32>) -> Vec<Option<f32>> {
 fn ratio_label(r: Option<f32>) -> String {
     match r {
         None => L("no limit", "без предела").to_owned(),
+        Some(r) if r < 0.005 => L("don't seed", "не раздавать").to_owned(),
         Some(r) if (r * 10.0).fract().abs() < 0.001 => {
-            let s = format!("{r:.1}×");
-            if lang() == Lang::Ru {
-                s.replace('.', ",")
-            } else {
-                s
-            }
+            crate::format::decimal(format!("{r:.1}×"))
         }
         Some(r) => crate::format::ratio(f64::from(r)),
     }
@@ -294,43 +210,112 @@ impl GateView {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         Self {
             model,
+            apart: false,
+            roomy: false,
+            trouble: None,
             focus: DialogFocus::new(cx),
             shown: Shown::default(),
             inputs: None,
             seen: None,
             kind: Kind::Intake,
-            source: None,
-            preview: None,
-            listed: Rc::default(),
-            loading: false,
-            early: Rc::default(),
-            error: None,
+            one: one::One::new(Default::default(), None, cx),
+            all: Vec::new(),
+            at: None,
+            last_id: 0,
             src_error: None,
+            link_len: 0,
             folder: String::new(),
             by_hand: false,
             air_folder: None,
-            sel: BTreeSet::new(),
             start_now: true,
             ratio: Some(2.0),
             category: String::new(),
             cat_by_hand: false,
-            free: None,
+            place: Default::default(),
+            folders: Default::default(),
             busy: false,
-            last_hash: None,
-            req: 0,
-            free_req: 0,
             gate_gen: 0,
-            toggled: HashSet::new(),
             menus: Menus::default(),
             adding: Default::default(),
-            excluded: BTreeSet::new(),
             body_scroll: ScrollHandle::new(),
             files_scroll: ScrollHandle::new(),
             file_lines: Lines::default(),
-            opts_open: None,
-            root_said: None,
-            names: names::Names::new(cx),
+            opts_open: false,
         }
+    }
+
+    /// The dialog for a window of its own.
+    pub fn apart(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
+        Self { apart: true, ..Self::new(model, cx) }
+    }
+
+    /// What the dialog is open for, if this is the one that is.
+    fn gate<'m>(&self, m: &'m AppModel) -> Option<&'m Gate> {
+        m.gate.as_ref().filter(|_| m.gate_apart == self.apart)
+    }
+
+    /// By how much its window is too low for the dialog, or, below zero, too high. None before it
+    /// was drawn.
+    pub fn lacks(&self) -> Option<gpui_kit::Pixels> {
+        let body = &self.body_scroll;
+        let over = body.max_offset().y;
+        if over > px(0.) {
+            return Some(over);
+        }
+        let parts = (0..).map_while(|i| body.bounds_for_item(i));
+        let end = parts.map(|b| b.bottom()).reduce(|a, b| a.max(b))?;
+        Some(end + px(BODY_END) - body.bounds().bottom())
+    }
+
+    /// The files of a link are looked for: when they come, the button stays under the pointer.
+    pub fn holds_its_foot(&self) -> bool {
+        !self.is_list() && self.one.is_link()
+    }
+
+    /// Nothing that comes in a moment would change its height: a file has been read.
+    pub fn settled(&self) -> bool {
+        self.ones().all(|one| !one.loading || one.is_link())
+    }
+
+    /// Runs `call` and says in the dialog what went wrong, or in a toast where there are some.
+    fn act<T: Send + 'static>(
+        &mut self,
+        what: &'static str,
+        call: crate::api::Call<T>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<Option<T>> {
+        self.trouble = None;
+        if !self.apart {
+            return self.model.update(cx, |m, cx| m.act(what, call, cx));
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match call.await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let _ = this.update(cx, |this, cx| this.say_trouble(what, &e, cx));
+                None
+            }
+        })
+    }
+
+    fn say_trouble(&mut self, what: &str, e: &anyhow::Error, cx: &mut Context<Self>) {
+        if !self.apart {
+            return self.model.update(cx, |m, cx| m.failed(what, e, cx));
+        }
+        self.trouble = Some(crate::model::failed_text(what, e));
+        // The dialog went meanwhile.
+        if self.gate(self.model.read(cx)).is_none() {
+            self.model.update(cx, |m, cx| {
+                m.tell_unseen(&crate::model::failed_text(what, e));
+                m.failed(what, e, cx);
+            });
+        }
+        self.body_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// The card of the dialog: where its keys are.
+    pub fn card(&self) -> gpui_kit::FocusHandle {
+        self.focus.handle.clone()
     }
 
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,59 +324,59 @@ impl GateView {
         }
         let link = cx.new(|cx| {
             InputState::new(window, cx).placeholder(L(
-                "magnet:?… or https://….torrent",
-                "magnet:?… или https://….torrent",
+                "magnet:?… or any https:// link",
+                "magnet:?… или ссылка https://",
             ))
         });
         let mask = cx.new(|cx| {
             InputState::new(window, cx).placeholder(L(
-                "mask: *.mkv, episode 0?, or /regex/",
-                "маска: *.mkv, серия 0? или /regex/",
+                "part of a name, *.mkv or /regex/",
+                "часть имени, *.mkv или /regex/",
             ))
         });
-        let root = cx.new(|cx| InputState::new(window, cx));
         let subs = vec![
             cx.subscribe(&link, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Change => {
-                    if this.src_error.take().is_some() {
-                        cx.notify();
-                    }
-                }
+                InputEvent::Change => this.link_typed(cx),
                 InputEvent::PressEnter { .. } => this.open_link(cx),
                 _ => {}
             }),
             cx.subscribe(&mask, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.apply_mask(cx),
+                InputEvent::Change => {
+                    this.find_again(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.tick_found(cx),
                 _ => {}
             }),
-            cx.subscribe(&root, |_, _, ev: &InputEvent, cx| {
-                if let InputEvent::Change = ev {
-                    cx.notify();
+            // Back from Explorer, where something may have been deleted to make room.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.gate(this.model.read(cx)).is_some() {
+                    this.look_at_folder(cx);
                 }
             }),
         ];
         self.inputs = Some(Inputs {
             link,
             mask,
-            root,
             _subs: subs,
         });
     }
 
-    /// A new gate: everything from what it was opened with.
-    fn reset(&mut self, g: Gate, window: &mut Window, cx: &mut Context<Self>) {
+    /// A new opening: everything the dialog itself keeps starts over. Its torrents come after
+    /// (`several::sort_out`).
+    fn reset(&mut self, g: &Gate, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let settings = m.snap.as_deref().map(|s| &s.settings);
         let ratio = settings.map(|s| s.default_ratio_limit).unwrap_or(Some(2.0));
         let adding = settings.map(|s| s.adding.clone()).unwrap_or_default();
         let dir = m.add_folder(adding.auto_tmm);
         self.kind = g.kind;
-        self.source = g.source;
-        self.preview = None;
-        self.loading = false;
-        self.error = None;
+        self.one = self.blank(cx);
+        self.all.clear();
+        self.at = None;
         self.src_error = None;
+        self.trouble = None;
+        self.link_len = 0;
         self.air_folder = None;
         // `--folder`: chosen already, for pictures.
         let given = self.model.update(cx, |m, _| m.gate_folder.take());
@@ -401,171 +386,67 @@ impl GateView {
         self.cat_by_hand = false;
         self.start_now = !adding.start_paused;
         self.adding = opts::Choice::from_settings(&adding);
-        self.excluded.clear();
         self.ratio = ratio;
         self.busy = false;
-        self.last_hash = None;
         self.gate_gen += 1;
-        self.toggled.clear();
         self.menus = Menus::default();
-        self.opts_open = None;
-        self.root_said = None;
-        self.names.reset(None, "");
         if let Some(i) = &self.inputs {
             i.link.update(cx, |s, cx| s.set_value("", window, cx));
             i.mask.update(cx, |s, cx| s.set_value("", window, cx));
-            i.root.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        self.load(cx);
-        self.load_free(cx);
+        self.body_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        self.files_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        self.forget_folders();
+        self.look_at_folder(cx);
     }
 
-    /// Asks for the list of files (and, for Air, checks the chosen folder).
-    fn load(&mut self, cx: &mut Context<Self>) {
-        self.preview = None;
-        let Some(source) = self.source.clone() else {
+    /// The only torrent of the dialog takes the category whose names or files it matches (issue
+    /// #19), unless one was chosen here; its folder follows, unless that was chosen too.
+    fn file_alone_by_masks(&mut self, cx: &mut Context<Self>) {
+        if self.cat_by_hand || self.kind != Kind::Intake || self.category == self.one.filed {
             return;
-        };
-        self.req += 1;
-        let req = self.req;
-        self.loading = true;
-        self.error = None;
-        let air = self.kind == Kind::Air;
-        let call = self.model.read(cx).backend().preview(
-            source,
-            if air { self.air_folder.clone() } else { None },
-            self.kind,
+        }
+        self.category.clone_from(&self.one.filed);
+        self.usual_folder(cx);
+    }
+
+    /// The folder nobody chose: the category's, or the usual one.
+    fn usual_folder(&mut self, cx: &mut Context<Self>) {
+        if self.by_hand {
+            return;
+        }
+        let m = self.model.read(cx);
+        let auto = self.adding.auto_tmm;
+        let categories = m.snap.as_deref().map(|s| s.settings.categories.as_slice());
+        self.folder = opts::folder_of(
+            auto,
+            categories.unwrap_or_default(),
+            &self.category,
+            &m.add_folder(auto),
         );
-        let model = self.model.clone();
-        self.early = Rc::default();
-        let early = self.early.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let r = call.await;
-            let order = early.borrow_mut().take();
-            if let Some((req, said, keep)) = order {
-                // The folder chosen by hand is kept once the torrent is in.
-                if super::links::add_found(&model, (req, said), r, cx).await
-                    && let Some(folder) = keep
-                {
-                    model.update(cx, |m, cx| m.remember_add_folder(&folder, cx));
-                }
-                return;
-            }
-            let _ = this.update(cx, |this, cx| {
-                if this.req != req {
-                    return;
-                }
-                match r {
-                    Ok(p) => {
-                        let same = this.last_hash.as_deref() == Some(p.info_hash.as_str());
-                        this.last_hash = Some(p.info_hash.clone());
-                        if !same {
-                            // Another torrent: «Имя папки» takes its name, the files theirs.
-                            this.root_said = None;
-                            let ending = this.ending(cx);
-                            this.names.reset(Some(&p), &ending);
-                        } else {
-                            this.names.look_again();
-                        }
-                        // The excluded names of Settings → Downloads leave files unticked.
-                        this.excluded = match this.model.read(cx).snap.as_deref() {
-                            Some(s) => opts::excluded(&p, &s.settings.adding),
-                            None => BTreeSet::new(),
-                        };
-                        if !(same && !this.sel.is_empty()) {
-                            // A magnet's `so=` ticks only the files it names.
-                            let offered: BTreeSet<u32> = match &p.select_only {
-                                Some(so) => so.iter().copied().collect(),
-                                None => p.files.iter().map(|f| f.index).collect(),
-                            };
-                            this.sel = offered
-                                .iter()
-                                .copied()
-                                .filter(|i| !this.excluded.contains(i))
-                                .collect();
-                            if this.sel.is_empty() {
-                                // Every file excluded: all offered ticked, the owner decides.
-                                this.sel = offered.into_iter().collect();
-                            }
-                        }
-                        this.list_files(&p);
-                        this.preview = Some(Rc::new(p));
-                        this.file_by_masks(cx);
-                    }
-                    Err(e) => this.error = Some(format!("{e:#}")),
-                }
-                this.loading = false;
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// A torrent whose files are known takes the category whose names or files it matches
-    /// (issue #19), unless one was chosen here; its folder follows, unless that was chosen too.
-    fn file_by_masks(&mut self, cx: &mut Context<Self>) {
-        if self.cat_by_hand || self.kind != Kind::Intake {
-            return;
-        }
-        let (Some(p), Some(snap)) = (self.preview.clone(), self.model.read(cx).snap.clone()) else {
-            return;
-        };
-        let cats = &snap.settings.categories;
-        let picked = opts::auto_category(cats, &p, &self.sel).unwrap_or_default();
-        if picked == self.category {
-            return;
-        }
-        self.category = picked;
-        if !self.by_hand {
-            let auto = self.adding.auto_tmm;
-            let dir = self.model.read(cx).add_folder(auto);
-            self.folder = opts::folder_of(auto, cats, &self.category, &dir);
-            self.load_free(cx);
-        }
-    }
-
-    /// Free space in Intake's folder.
-    fn load_free(&mut self, cx: &mut Context<Self>) {
-        self.free_req += 1;
-        let req = self.free_req;
-        if self.folder.is_empty() || self.kind == Kind::Air {
-            self.free = None;
-            return;
-        }
-        let call = self.model.read(cx).backend().free_space(&self.folder);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let r = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.free_req == req {
-                    this.free = r.ok().flatten();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.look_at_folder(cx);
     }
 
     fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if self.kind == kind {
             return;
         }
-        self.kind = kind;
-        // The two show a lone folder differently: what was opened by hand is not the same line.
-        self.toggled.clear();
-        self.load(cx);
-        self.load_free(cx);
-        cx.notify();
-    }
-
-    /// A .torrent dropped on the window while the dialog asks for one: it takes it. False when
-    /// it already has one (what was dropped then waits its turn).
-    pub fn take_drop(&mut self, s: &Source, cx: &mut Context<Self>) -> bool {
-        if self.source.is_some() || self.model.read(cx).gate.is_none() {
-            return false;
+        if self.model.read(cx).inbox.iter().any(|(k, _)| *k == self.kind) {
+            // Those that came with it go the same way: a list, or one after another.
+            return self.send_all(kind, cx);
         }
-        self.set_source(s.clone(), cx);
-        true
+        self.kind = kind;
+        self.model.update(cx, |m, cx| {
+            if let Some(gate) = &mut m.gate {
+                gate.kind = kind;
+            }
+            cx.notify();
+        });
+        // The two show a lone folder differently: what was opened by hand is not the same line.
+        self.one.toggled.clear();
+        self.load(self.one.id, cx);
+        self.look_at_folder(cx);
+        cx.notify();
     }
 
     /// What unfinished files end in (Settings → Downloads): no file can be named so.
@@ -574,22 +455,69 @@ impl GateView {
         snap.map(|s| s.settings.incomplete_suffix.clone()).unwrap_or_default()
     }
 
-    fn set_source(&mut self, s: Source, cx: &mut Context<Self>) {
-        self.source = Some(s);
-        self.sel.clear();
-        self.last_hash = None;
-        self.names.reset(None, "");
-        self.toggled.clear();
-        self.load(cx);
+    /// The torrents asked for on the first page, or more of them.
+    fn take_sources(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
+        let kind = self.kind;
+        self.model.update(cx, |m, cx| m.ask_about(kind, sources, cx));
+    }
+
+    /// Another file in place of the one that is no torrent.
+    fn replace_source(&mut self, s: Source, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.ask_again(cx));
+        self.take_sources(vec![s], cx);
+    }
+
+    /// Back to the first page with the link in its box: one letter of it may be all that is wrong.
+    fn edit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.one.source.clone() else {
+            return;
+        };
+        self.model.update(cx, |m, cx| m.ask_again(cx));
+        if let Some(i) = &self.inputs {
+            // Not a paste: it waits to be put right.
+            self.link_len = link.key().len();
+            i.link.update(cx, |s, cx| s.set_value(link.key().to_owned(), window, cx));
+            dialogs::focus_later(i.link.focus_handle(cx), window, cx);
+        }
         cx.notify();
     }
 
+    /// A link pasted whole is opened at once: what else would be done with it. One being typed
+    /// waits for Enter.
+    fn link_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = &self.inputs else { return };
+        let text = i.link.read(cx).value();
+        let grew = text.len().saturating_sub(self.link_len);
+        self.link_len = text.len();
+        self.src_error = None;
+        if grew > PASTED && self.on_first_page() {
+            let (links, words) = super::links::parse_links(&text);
+            if !links.is_empty() && words.is_empty() {
+                return self.take_sources(links, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Nothing is chosen yet: the page that asks for a file or a link.
+    fn on_first_page(&self) -> bool {
+        self.one.source.is_none() && !self.is_list()
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folders.close(cx) {
+            return;
+        }
         if self.menus.close() {
             cx.notify();
             return;
         }
-        if self.close_names(window, cx) {
+        if self.close_names(window, cx) || self.close_finder(window, cx) {
+            return;
+        }
+        if self.at.is_some() {
+            // Out of one torrent, back to the list of them.
+            self.leave_page(cx);
             return;
         }
         self.model.update(cx, |m, cx| m.open_gate(None, cx));
@@ -598,63 +526,69 @@ impl GateView {
     fn open_link(&mut self, cx: &mut Context<Self>) {
         let Some(i) = &self.inputs else { return };
         let text = i.link.read(cx).value().to_string();
-        // Several links pasted at once (the box keeps one line, so they come joined by
-        // spaces): read as one they made a broken magnet. They go to «Add links», as Ctrl+V
-        // with several links does outside a text box.
-        if let Some(lines) = several_links(&text) {
-            self.model.update(cx, |m, cx| {
-                m.gate = None;
-                m.open_links(Some(lines), cx);
-            });
-            return;
+        // Several pasted at once come joined by spaces: the box keeps one line.
+        let (links, words) = super::links::parse_links(&text);
+        if !links.is_empty() && words.is_empty() {
+            return self.take_sources(links, cx);
         }
-        match link_source(&text) {
-            Some(s) => self.set_source(s, cx),
-            None => {
-                self.src_error = Some(
-                    L(
-                        "Paste a link that starts with magnet:? or with http:// / https:// and points to a .torrent.",
-                        "Вставьте ссылку, которая начинается с magnet:? или с http:// / https:// и ведёт на .torrent.",
-                    )
-                    .to_owned(),
-                );
-                cx.notify();
-            }
+        self.src_error = Some(
+            L(
+                "Paste a link that starts with magnet:? or with http:// / https:// and points to a .torrent.",
+                "Вставьте ссылку, которая начинается с magnet:? или с http:// / https:// и ведёт на .torrent.",
+            )
+            .to_owned(),
+        );
+        cx.notify();
+    }
+
+    /// The system's picker of .torrent files, several at once.
+    fn pick_torrents(&mut self, cx: &mut Context<Self>) {
+        self.pick_paths(false, true, cx, |this, files, cx| {
+            this.take_sources(files.into_iter().map(Source::File).collect(), cx)
+        });
+    }
+
+    /// Ctrl+V outside a box: the links on the clipboard join what is here.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let (links, _) = super::links::parse_links(&text);
+        if !links.is_empty() && self.kind == Kind::Intake && !self.busy {
+            self.take_sources(links, cx);
         }
     }
 
-    /// A picker of a .torrent or a folder; `then` gets the chosen path.
+    /// A file or folder picker; `then` gets the chosen path.
     fn pick(
         &mut self,
         folder: bool,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
-        let ask = if folder { crate::pick::paths } else { crate::pick::own_torrents };
-        let rx = ask(PathPromptOptions {
+        self.pick_paths(folder, false, cx, |this, paths, cx| {
+            if let Some(path) = paths.into_iter().next() {
+                then(this, path, cx);
+            }
+        });
+    }
+
+    fn pick_paths(
+        &mut self,
+        folder: bool,
+        multiple: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<String>, &mut Context<Self>) + 'static,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
             directories: folder,
-            multiple: false,
+            multiple,
             prompt: None,
-        }, cx);
-        let model = self.model.clone();
+        });
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
                 Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        if !folder && !crate::pick::is_torrent(&path) {
-                            let _ = this.update(cx, |this, cx| {
-                                this.toast(
-                                    L("Choose a .torrent file", "Выберите файл .torrent"),
-                                    ToastTone::Error,
-                                    cx,
-                                );
-                            });
-                            return;
-                        }
-                        let path = path.to_string_lossy().into_owned();
-                        let _ = this.update(cx, |this, cx| then(this, path, cx));
-                    }
+                    let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let _ = this.update(cx, |this, cx| then(this, paths, cx));
                 }
                 Ok(Err(e)) => {
                     let what = if folder {
@@ -668,7 +602,7 @@ impl GateView {
                             "Не удалось открыть выбор файла",
                         )
                     };
-                    model.update(cx, |m, cx| m.failed(what, &e, cx));
+                    let _ = this.update(cx, |this, cx| this.say_trouble(what, &e, cx));
                 }
                 _ => {}
             },
@@ -676,58 +610,8 @@ impl GateView {
         .detach();
     }
 
-    fn toast(&self, text: impl Into<String>, tone: ToastTone, cx: &mut Context<Self>) {
-        let text = text.into();
-        self.model.update(cx, |m, cx| {
-            m.toast(text, tone, None, None, cx);
-        });
-    }
-
-    fn apply_mask(&mut self, cx: &mut Context<Self>) {
-        let Some(i) = &self.inputs else { return };
-        let m = i.mask.read(cx).value().trim().to_owned();
-        if m.is_empty() {
-            return;
-        }
-        if self.preview.is_none() {
-            return;
-        }
-        let re = match mask_matcher(&m) {
-            Ok(re) => re,
-            Err(_) => {
-                self.toast(
-                    L(
-                        "Couldn't read the mask: check the brackets in the regular expression",
-                        "Маска не разобралась: проверьте скобки в регулярном выражении",
-                    ),
-                    ToastTone::Error,
-                    cx,
-                );
-                return;
-            }
-        };
-        // By the names in the tree, those given here too.
-        let hit: BTreeSet<u32> = self
-            .listed
-            .files
-            .iter()
-            .filter(|f| re.is_match(&f.path.join("/")))
-            .map(|f| f.index)
-            .collect();
-        if hit.is_empty() {
-            let text = match lang() {
-                Lang::En => format!("No files match “{m}”"),
-                Lang::Ru => format!("По маске «{m}» ни одного файла"),
-            };
-            self.toast(text, ToastTone::Info, cx);
-        } else {
-            self.sel = hit;
-            cx.notify();
-        }
-    }
-
     fn save_torrent(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = &self.preview else { return };
+        let Some(p) = &self.one.preview else { return };
         dialogs::save_torrent_dialog(
             self.model.clone(),
             p.info_hash.clone(),
@@ -739,120 +623,58 @@ impl GateView {
     }
 
     /// The files of a link are sought right now: it can be downloaded whole without waiting
-    /// for them. Not into Air, which has to know where its files lie.
+    /// for them. Not into Air, which has to know where its files lie, and not from an address
+    /// that may be a page.
     fn can_start_early(&self) -> bool {
-        self.loading
-            && self.kind == Kind::Intake
-            && !matches!(self.source, None | Some(Source::File(_)))
-    }
-
-    /// «Скачать» before the files were found: the dialog goes, the search goes on, and all the
-    /// files are added to the folder and the category chosen here.
-    fn start_early(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.source.clone() else {
-            return;
-        };
-        let name = super::links::short(source.key());
-        let text = match (lang(), self.start_now) {
-            (Lang::En, true) => {
-                format!("Looking for the files of “{name}”. The download starts once they are found")
-            }
-            (Lang::En, false) => {
-                format!("Looking for the files of “{name}”. It is added once they are found")
-            }
-            (Lang::Ru, true) => format!("Ищем файлы: «{name}». Начнём, как найдутся"),
-            (Lang::Ru, false) => format!("Ищем файлы: «{name}». Добавим, как найдутся"),
-        };
-        let mut opts = self.add_options(cx);
-        // Nobody ticked them: the excluded names of the settings hold.
-        opts.files_chosen = false;
-        let req = AddRequest {
-            source,
-            kind: Kind::Intake,
-            folder: self.folder.clone(),
-            only_files: None,
-            start_paused: !self.start_now,
-            ratio_limit: self.ratio,
-            opts,
-        };
-        let said = self.model.update(cx, |m, cx| {
-            m.open_gate(None, cx);
-            m.toast(text, ToastTone::Info, Some(6), None, cx)
-        });
-        // A later dialog can turn remembering back on before this magnet resolves.
-        let keep = (self.by_hand && self.model.read(cx).prefs.remembers_download_folder())
-            .then(|| req.folder.clone());
-        *self.early.borrow_mut() = Some((req, said, keep));
-    }
-
-    fn add_options(&self, cx: &App) -> crate::api::AddOptions {
-        // Chosen here, or by the files the dialog showed: that holds ("" is none). Before the
-        // files are known, and for Air, whose dialog offers none, the engine files it by them
-        // (issue #19).
-        let chosen = self.cat_by_hand || (self.preview.is_some() && self.kind == Kind::Intake);
-        let mut opts = self.adding.options(
-            (chosen || !self.category.is_empty()).then(|| self.category.clone()),
-        );
-        opts.folder_name = self.folder_name(cx);
-        opts.renames = self.names.chosen();
-        opts
+        self.one.sought() && self.one.is_sure_link() && self.kind == Kind::Intake
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
+        if self.is_list() {
+            return self.start_all(cx);
+        }
+        if self.one.preview.as_ref().is_some_and(|p| p.already.is_some()) {
+            return self.show_twin(cx);
+        }
         if self.can_start_early() {
-            return self.start_early(cx);
+            // The dialog goes, the search goes on.
+            self.start_early(&[self.one.id], cx);
+            let done: Vec<Source> = self.one.source.iter().cloned().collect();
+            self.model.update(cx, |m, cx| m.leave_gate(&done, cx));
+            return;
         }
         // A name still in its box counts; one that cannot be holds the start back.
         if !self.take_name(cx) {
             return;
         }
-        let (Some(p), Some(source)) = (self.preview.clone(), self.source.clone()) else {
+        let (Some(p), Some(source)) = (self.one.preview.clone(), self.one.source.clone()) else {
             return;
         };
         let air = self.kind == Kind::Air;
         let kind = self.kind;
         let gate_gen = self.gate_gen;
-        let req = AddRequest {
-            source,
+        let own_files = || AddRequest {
+            source: source.clone(),
             kind,
-            folder: if air {
-                p.air
-                    .as_ref()
-                    .map(|c| c.folder.clone())
-                    .or_else(|| self.air_folder.clone())
-                    .unwrap_or_default()
-            } else {
-                self.folder.clone()
-            },
-            only_files: (!air && self.sel.len() != p.files.len())
-                .then(|| self.sel.iter().copied().collect()),
-            start_paused: !air && !self.start_now,
-            ratio_limit: if air { None } else { self.ratio },
-            opts: if air {
-                Default::default()
-            } else {
-                self.add_options(cx)
-            },
+            folder: (p.air.as_ref().map(|c| c.folder.clone()))
+                .or_else(|| self.air_folder.clone())
+                .unwrap_or_default(),
+            only_files: None,
+            start_paused: false,
+            ratio_limit: None,
+            opts: Default::default(),
         };
-        // Already here, with "merge trackers" on: the add only merges the trackers.
-        let merging = p.already.is_some();
+        let req = if air { Some(own_files()) } else { self.request(&self.one, cx) };
+        let Some(req) = req else { return };
+        let from = req.source.clone();
         // A folder chosen by hand is kept for the next time once the torrent is in.
-        let keep = (!air
-            && !merging
-            && self.by_hand
-            && self.model.read(cx).prefs.remembers_download_folder())
-        .then(|| req.folder.clone());
+        let keep = (!air && self.keeps_folder(cx)).then(|| req.folder.clone());
         self.busy = true;
         cx.notify();
         let model = self.model.clone();
-        let task = model.update(cx, |m, cx| {
-            let call = m.backend().add(req);
-            m.act(
-                L("Couldn't add the torrent", "Не удалось добавить"),
-                call,
-                cx,
-            )
-        });
+        let call = model.read(cx).backend().add(req);
+        let task = self.act(L("Couldn't add the torrent", "Не удалось добавить"), call, cx);
+        let apart = self.apart;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let hash = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -862,36 +684,56 @@ impl GateView {
                 }
             });
             let Some(hash) = hash else { return };
-            let text = match (lang(), air) {
-                _ if merging => match lang() {
-                    Lang::En => format!("“{}” is already here — its trackers were merged", p.name),
-                    Lang::Ru => format!("«{}» уже есть — трекеры объединены", p.name),
-                },
-                (Lang::En, true) => {
-                    format!("“{}” — checking the files, then seeding through the VPN", p.name)
-                }
-                (Lang::Ru, true) => {
-                    format!("«{}» — проверяем файлы и раздаём через VPN", p.name)
-                }
-                (Lang::En, false) => format!("“{}” — added", p.name),
-                (Lang::Ru, false) => format!("«{}» — торрент добавлен", p.name),
+            let text = match air {
+                true => Lf!(
+                    "“{name}” — checking the files, then seeding through the VPN",
+                    "«{name}» — проверяем файлы и раздаём через VPN",
+                    name = p.name,
+                ),
+                false => String::new(),
             };
             let same_gate = this
                 .update(cx, |this, _| this.gate_gen == gate_gen)
                 .unwrap_or(false);
             model.update(cx, |m, cx| {
+                crate::views::have::added(m, &from, &hash);
                 if let Some(folder) = &keep {
                     m.remember_add_folder(folder, cx);
                 }
                 if same_gate {
-                    m.open_gate(None, cx);
+                    m.leave_gate(&[source], cx);
                     m.set_mode(kind, cx);
-                    m.select(Some(hash), cx);
+                    m.select(Some(hash.clone()), cx);
                 }
-                m.toast(text, ToastTone::Ok, None, None, cx);
+                if apart && !m.shown {
+                    return;
+                }
+                let show = crate::views::have::show_action(m, &hash);
+                if air {
+                    m.toast(text, ToastTone::Ok, None, show, cx);
+                } else {
+                    let words = crate::model_toasts::added_words;
+                    m.toast_joined("added", p.name.clone(), ToastTone::Ok, None, show, words, cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// Whether this key is the Enter that downloads.
+    fn enters(&self, e: &KeyDownEvent, window: &Window, cx: &App) -> bool {
+        dialogs::enter::presses(e, &self.focus.handle, self.typing(window, cx), window)
+            && self.menus.open.is_none()
+            && !self.folders.is_open()
+            && !self.one.names.menu_open()
+    }
+
+    /// The caret is in one of the dialog's boxes.
+    fn typing(&self, window: &Window, cx: &App) -> bool {
+        let inputs = self.inputs.iter().flat_map(|i| [&i.link, &i.mask]);
+        inputs
+            .chain(self.one.names.input())
+            .any(|i| i.focus_handle(cx).contains_focused(window, cx))
     }
 
     // ---- drawing ------------------------------------------------------------------------------
@@ -948,11 +790,7 @@ impl GateView {
                     false,
                     p,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pick(false, cx, |this, f, cx| {
-                        this.set_source(Source::File(f), cx)
-                    })
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.pick_torrents(cx))),
             );
         let magnet = div()
             .flex()
@@ -1033,13 +871,17 @@ impl GateView {
             .active(move |s| s.bg(own_press))
             .child(glyph_el(glyph::CREATE, 16.))
             .child(L(
-                "Share your own folder or file…",
-                "Раздать свою папку или файл…",
+                "Share a folder or file…",
+                "Поделиться папкой или файлом…",
             ))
             .on_click(cx.listener(|this, _, _, cx| {
+                let apart = this.apart;
                 this.model.update(cx, |m, cx| {
                     m.open_gate(None, cx);
                     m.open_create(true, cx);
+                    if apart {
+                        cx.defer(crate::views::mini::show_main);
+                    }
                 })
             }));
         div()
@@ -1063,263 +905,168 @@ impl GateView {
             .into_any_element()
     }
 
-    /// `.g-n`: a numbered circular badge and the step's label, and an optional note after it.
-    /// The label is words, in the text face (12, semibold, as written): mono is for hashes,
-    /// addresses and paths, and Cyrillic in bold mono capitals read foreign.
-    fn step(label: &str, aside: Option<String>, p: &Palette) -> Div {
-        let (badge, title) = label
-            .split_once(" · ")
-            .map(|(n, r)| (Some(n), r))
-            .unwrap_or((None, label));
-        div()
-            .mt(px(16.))
-            .mb(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .when_some(badge, |this, n| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(20.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(p.line_2)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(theme::fs(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_features(theme::tnum())
-                        .text_color(p.text_2)
-                        .child(n.to_owned()),
-                )
-            })
-            .child(
-                div()
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(title.to_owned()),
-            )
-            .when_some(aside, |this, a| {
-                this.child(
-                    div()
-                        .text_size(theme::fs(12.))
-                        .line_height(theme::fs(12.))
-                        .text_color(p.text_3)
-                        .child(a),
-                )
-            })
-    }
-
-    /// `.gc`: one of the two choices of step 1. `compact` (a short window): the glyph beside the
-    /// title and the line under it in a tooltip, so the file list keeps room for its rows.
-    fn choice(
-        &self,
-        kind: Kind,
-        compact: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Stateful<Div> {
+    /// One of the two ways a torrent can go while seeding through a VPN is on: over the regular
+    /// internet as a download, or one's own files through the adapter.
+    fn way(&self, kind: Kind, adapter: &str, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.kind == kind;
         let (c, _) = p.accent(kind);
-        let (hover, press) = (p.raise_2, p.raise_3);
-        let (g, title, text) = match kind {
+        let (hover, press, picked) = (p.raise_2, p.raise_3, theme::picked_bg(p));
+        let (id, g, title, text) = match kind {
             Kind::Intake => (
+                "gc-intake",
                 glyph::INTAKE,
                 L("Download", "Скачать"),
-                L(
-                    "you don't have the files yet — download them, then seed up to the ratio limit",
-                    "файлов ещё нет — скачаем, потом раздадим до предела",
-                ),
+                L("over the regular internet, not the VPN", "через обычный интернет, не через VPN").to_owned(),
             ),
             Kind::Air => (
+                "gc-air",
                 glyph::AIR,
-                L("Seed your own files through the VPN", "Раздать свои файлы через VPN"),
-                L(
-                    "Air: only what's already on disk; nothing is written",
-                    "Эфир: только то, что уже лежит на диске; ничего не пишем",
-                ),
+                L("Seed your own files", "Раздать свои файлы"),
+                Lf!("only through {adapter}", "только через {adapter}"),
             ),
-        };
-        let id = match kind {
-            Kind::Intake => "gc-intake",
-            Kind::Air => "gc-air",
         };
         div()
             .id(id)
             .debug_selector(move || id.into())
+            .key_stop()
             .flex_1()
             .min_w_0()
             .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(4.))
-            .p(px(14.))
-            .rounded(theme::r(16.))
+            .items_center()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(theme::r(8.))
             .border_1()
-            .text_color(p.text_2)
             .cursor_pointer()
-            .map(|this| {
-                let picked = theme::picked_bg(p);
+            .map(|d| {
                 if on {
-                    this.bg(picked).border_color(picked)
+                    d.bg(picked).border_color(picked)
                 } else {
-                    this.border_color(p.line_2)
-                        .hover(move |s| s.bg(hover))
-                        .active(move |s| s.bg(press))
+                    d.border_color(p.line_2).hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
                 }
             })
-            .map(|this| {
-                let ring = div()
-                    .flex_shrink_0()
-                    .size(px(34.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if on { p.line_2 } else { p.line })
-                    .text_color(if on { p.text } else { p.text_2 })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // The chosen way's glyph is filled.
-                    .child(theme::icon_inherit_as(g, 16., on));
-                let name = div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text)
-                    .child(title);
-                if compact {
-                    this.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(ring)
-                            .child(name.flex_1().min_w_0())
-                            .when(on, |this| {
-                                this.child(theme::svg_icon_as("circle-check", 16., c, true))
-                            }),
-                    )
-                    .tooltip(tip(text))
-                } else {
-                    this.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .mb(px(4.))
-                            .child(ring)
-                            .when(on, |this| {
-                                this.child(theme::svg_icon_as("circle-check", 16., c, true))
-                            }),
-                    )
-                    .child(name)
+            // The chosen way's glyph is filled.
+            .child(theme::icon_inherit_as(g, 20., on).text_color(if on { c } else { p.text_2 }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
                     .child(
                         div()
                             .text_size(theme::fs(12.))
                             .line_height(theme::fs(16.))
+                            .text_color(p.text_3)
                             .child(text),
-                    )
-                }
-            })
+                    ),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)))
     }
 
-    /// Which network it goes through. Without Air (`choice` false) there is one, so only its
-    /// not being up yet is told.
-    fn render_net(
-        &self,
-        link_up: bool,
-        choice: bool,
-        adapter: Option<String>,
-        p: &Palette,
-    ) -> Div {
+    /// The head of the dialog: what the torrent is called, and how big it is under it.
+    fn head(&self, at_now: usize, all: usize) -> (SharedString, Option<SharedString>) {
+        let Some(source) = &self.one.source else {
+            return (L("Add a torrent", "Добавить торрент").into(), None);
+        };
+        let (title, sub) = match &self.one.preview {
+            Some(p) if p.name.is_empty() => (p.info_hash.clone(), files::size_words(p)),
+            Some(p) => (p.name.clone(), files::size_words(p)),
+            None => (
+                match source {
+                    // What is wrong is wrong with this file.
+                    Source::File(path) if self.one.error.is_some() => dialogs::leaf(path).to_owned(),
+                    _ => super::links::name_of(source),
+                },
+                if self.one.loading && !matches!(source, Source::File(_)) {
+                    L("The size is known once the files are found", "Размер узнаем, когда найдутся файлы")
+                } else {
+                    "\u{a0}"
+                }
+                .to_owned(),
+            ),
+        };
+        // Several were opened together: which of them this is.
+        let sub = if all < 2 { sub } else { Lf!("{at_now} of {all} · {sub}", "{at_now} из {all} · {sub}") };
+        (title.into(), Some(sub.into()))
+    }
+
+    /// The place of the files while they are read or looked for.
+    fn render_wait(&self, p: &Palette) -> Div {
         let air = self.kind == Kind::Air;
-        let (c, bg) = if !link_up {
-            (p.amber, p.amber.opacity(0.12))
-        } else {
-            (p.text_2, p.bg)
+        let (text, more) = match &self.one.source {
+            Some(Source::File(_)) | None => (L("Reading the .torrent…", "Читаем .torrent…"), None),
+            Some(link) if !super::links::surely_torrent(link) => (
+                L("Looking at what this address gives…", "Смотрим, что по этому адресу…"),
+                None,
+            ),
+            _ if air => (
+                L("Asking the link's trackers through the adapter…", "Спрашиваем трекеры из ссылки через адаптер…"),
+                None,
+            ),
+            _ => (
+                L("Looking for the files…", "Ищем файлы…"),
+                Some(L(
+                    "No need to wait: press Download, and all files are added as soon as they are found",
+                    "Ждать не нужно: нажмите «Скачать», и загрузка начнётся, как только найдутся файлы",
+                )),
+            ),
         };
-        let g = if !air {
-            glyph::GLOBE
-        } else if link_up {
-            glyph::SHIELD
-        } else {
-            glyph::UNPLUG
-        };
-        let adapter = adapter.unwrap_or_else(|| L("the adapter", "адаптер").to_owned());
-        let text = if !choice {
-            rich(
-                &[(
-                    L(
-                        "The network is starting; the torrent waits for it",
-                        "Сеть запускается, торрент подождёт её",
-                    ),
-                    None,
-                )],
-                p.text_2,
-            )
-        } else if !air {
-            let tail = if link_up {
-                L(
-                    " · keeps working when the adapter is gone",
-                    " · работает и без адаптера",
+        div().flex_shrink_0().child(files::heading(L("Files", "Файлы"), p)).child(
+            div()
+                .min_h(px(self.one.held_h.max(54.)))
+                .rounded(theme::r(8.))
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .p(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .text_color(p.text_2)
+                        .child(dialogs::spinner("g-spin", 16., p))
+                        .child(text),
                 )
-            } else {
-                L(
-                    " · it is starting; the torrent waits for it",
-                    " · сеть запускается, торрент подождёт её",
-                )
-            };
-            rich(
-                &[
-                    (
-                        L(
-                            "Regular internet connection, not the VPN",
-                            "Обычный интернет, не VPN",
-                        ),
-                        None,
-                    ),
-                    (tail, None),
-                ],
-                p.text_2,
-            )
-        } else if link_up {
-            rich(
-                &[
-                    (L("Only through ", "Только через "), None),
-                    (adapter.as_str(), Some((c, FontWeight::BOLD))),
-                    (
-                        L(
-                            ": if the adapter goes away, traffic stops at once",
-                            ": если адаптер пропадёт, обмен сразу остановится",
-                        ),
-                        None,
-                    ),
-                ],
-                p.text_2,
+                .children(more.map(|more| {
+                    div()
+                        .text_center()
+                        .text_size(theme::fs(12.))
+                        .line_height(theme::fs(17.))
+                        .text_color(p.text_3)
+                        .child(more)
+                })),
+        )
+    }
+
+    /// The network the torrent goes through is not up yet: it waits in the list.
+    fn render_net(&self, p: &Palette) -> Div {
+        let air = self.kind == Kind::Air;
+        let g = if air { glyph::UNPLUG } else { glyph::GLOBE };
+        let text = if air {
+            L(
+                "The adapter isn't up right now. The torrent goes on the list, and traffic starts when the adapter appears.",
+                "Адаптера сейчас нет. Добавим в список, а обмен начнётся, когда он появится.",
             )
         } else {
-            rich(
-                &[(
-                    L(
-                        "The adapter isn't up right now. The torrent goes on the list, and traffic starts when the adapter appears.",
-                        "Адаптера сейчас нет. Добавим в список, а обмен начнётся, когда он появится.",
-                    ),
-                    None,
-                )],
-                p.text_2,
+            L(
+                "The network is starting; the torrent waits for it",
+                "Сеть запускается, торрент подождёт её",
             )
         };
+        let (c, bg) = (p.amber, p.amber.opacity(0.12));
         div()
             .flex()
             .items_center()
             .gap(px(10.))
             .px(px(12.))
             .py(px(10.))
+            .mb(px(8.))
             .rounded(theme::r(8.))
             .bg(bg)
             .text_size(theme::fs(13.))
@@ -1331,304 +1078,25 @@ impl GateView {
                     .flex_1()
                     .min_w_0()
                     .text_size(theme::fs(13.))
+                    .text_color(p.text_2)
                     .child(text),
             )
     }
 
-    fn is_open(&self, d: &Node, depth: usize) -> bool {
-        (depth < 2) != self.toggled.contains(&d.id)
-    }
-
-    /// The rows of the file tree (FileTree.tsx), flattened.
-    fn unfold<'a>(&self, node: &'a Node, depth: usize, out: &mut Vec<Line<'a>>) {
-        for d in &node.dirs {
-            out.push(Line::Dir(d, depth));
-            if self.is_open(d, depth) {
-                self.unfold(d, depth + 1, out);
-            }
-        }
-        out.extend(node.files.iter().map(|f| Line::File(f, depth)));
-    }
-
-    fn tree_row(
-        &self,
-        line: Line,
-        editable: bool,
-        statuses: &HashMap<u32, Status>,
-        p: &Palette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let hover = p.raise;
-        match line {
-            Line::Dir(d, depth) => {
-                let files: Vec<u32> = d.all().iter().map(|f| f.index).collect();
-                let size_all: u64 = d.all().iter().map(|f| f.length).sum();
-                let on: Vec<u32> = if editable {
-                    files
-                        .iter()
-                        .copied()
-                        .filter(|i| self.sel.contains(i))
-                        .collect()
-                } else {
-                    files.clone()
-                };
-                let size: u64 = if editable {
-                    d.all()
-                        .iter()
-                        .filter(|f| self.sel.contains(&f.index))
-                        .map(|f| f.length)
-                        .sum()
-                } else {
-                    size_all
-                };
-                let open = self.is_open(d, depth);
-                let id = d.id.clone();
-                let path = names::folder_path(d);
-                let under = path.clone();
-                let naming = self.name_field(&path, window, p, cx);
-                let label = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .min_w_0()
-                    .child(
-                        crate::theme::svg_icon(
-                            if open { "folder-open" } else { "folder" },
-                            16.,
-                            p.text_3,
-                        )
-                        .mr(px(2.)),
-                    )
-                    .child(div().min_w_0().truncate().child(d.name.clone()))
-                    .children(self.name_buttons(&path, None, p, cx));
-                let all_on = on.len() == files.len();
-                let twisty_hover = p.raise_2;
-                let row = div()
-                    .id(SharedString::from(format!("ft-{}", d.id)))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(depth as f32 * 18.))
-                    .pr(px(12.))
-                    .py(px(3.))
-                    .min_h(px(30.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(theme::fs(13.))
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ft-tw-{}", d.id)))
-                            .flex_shrink_0()
-                            .size(px(24.))
-                            .ml(px(-4.))
-                            .rounded(theme::r(4.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(p.text_3)
-                            .cursor_pointer()
-                            .key_stop()
-                            .hover(move |s| s.bg(twisty_hover))
-                            .child(glyph_el(
-                                if open {
-                                    glyph::CHEVRON_DOWN
-                                } else {
-                                    glyph::CHEVRON_RIGHT
-                                },
-                                12.,
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.leave_names(&under);
-                                if !this.toggled.remove(&id) {
-                                    this.toggled.insert(id.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .map(|this| {
-                        if let Some(field) = naming {
-                            this.child(named(theme::check_box(all_on, !on.is_empty(), p), field))
-                        } else if editable {
-                            let files = files.clone();
-                            let tick = check(
-                                SharedString::from(format!("ft-ck-{}", d.id)),
-                                all_on,
-                                !on.is_empty(),
-                                label,
-                                p,
-                            );
-                            this.child(
-                                self.name_focus(tick, &path)
-                                    .flex_1()
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            for f in &files {
-                                                if all_on {
-                                                    this.sel.remove(f);
-                                                } else {
-                                                    this.sel.insert(*f);
-                                                }
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                            )
-                        } else {
-                            this.child(label.flex_1())
-                        }
-                    })
-                    .child(size_cell(bytes(size), p));
-                let selector = format!("g-dir-{}", path.join("/"));
-                self.name_line(row, path, cx)
-                    .debug_selector(move || selector)
-                    .into_any_element()
-            }
-            Line::File(f, depth) => {
-                let name = f.path.last().cloned().unwrap_or_default();
-                let on = !editable || self.sel.contains(&f.index);
-                let index = f.index;
-                let naming = self.name_field(&f.path, window, p, cx);
-                let row = div()
-                    .id(SharedString::from(format!("ft-f-{}", f.index)))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(depth as f32 * 18. + 24.))
-                    .pr(px(12.))
-                    .py(px(3.))
-                    .min_h(px(30.))
-                    .text_size(theme::fs(13.))
-                    .hover(move |s| s.bg(hover))
-                    .map(|this| {
-                        if let Some(field) = naming {
-                            this.child(named(theme::check_box(on, false, p), field))
-                        } else if editable {
-                            let label = div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_color(if on { p.text } else { p.text_3 })
-                                        .child(name.clone()),
-                                )
-                                .children(self.name_buttons(&f.path, Some(index), p, cx));
-                            let tick = check(
-                                SharedString::from(format!("ft-fc-{}", f.index)),
-                                on,
-                                false,
-                                label,
-                                p,
-                            );
-                            this.child(
-                                self.name_focus(tick, &f.path)
-                                    .flex_1()
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if !this.sel.remove(&index) {
-                                                this.sel.insert(index);
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                            )
-                        } else {
-                            this.child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        }
-                    })
-                    .when_some(
-                        statuses.get(&f.index).copied().filter(|s| *s != Status::Ok),
-                        |this, s| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(theme::fs(11.))
-                                    .whitespace_nowrap()
-                                    .text_color(p.red)
-                                    .child(if s == Status::Missing {
-                                        L("missing on disk", "нет на диске")
-                                    } else {
-                                        L("size differs", "другой размер")
-                                    }),
-                            )
-                        },
-                    )
-                    // Left out by the excluded names of Settings → Downloads.
-                    .when(
-                        editable && !on && self.excluded.contains(&f.index),
-                        |this| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(theme::fs(11.))
-                                    .whitespace_nowrap()
-                                    .text_color(p.text_3)
-                                    .child(L("excluded by name", "исключён по имени")),
-                            )
-                        },
-                    )
-                    .children(self.there_tag(index, f.length, p))
-                    .child(size_cell(bytes(f.length), p));
-                self.name_line(row, f.path.clone(), cx)
-                    .debug_selector(move || format!("g-file-{index}"))
-                    .into_any_element()
-            }
-        }
-    }
-}
-
-/// A line whose name is being changed: its tick, still to be seen, and the box.
-fn named(tick: Div, field: Div) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(tick)
-        .child(field)
-}
-
-/// `.ft-sz`.
-fn size_cell(text: String, p: &Palette) -> Div {
-    div()
-        .ml_auto()
-        .w(px(64.))
-        .flex_shrink_0()
-        .flex()
-        .justify_end()
-        .whitespace_nowrap()
-        .text_size(theme::fs(12.))
-        .font_weight(FontWeight::NORMAL)
-        .font_features(theme::tnum())
-        .text_color(p.text_3)
-        .child(text)
 }
 
 impl Render for GateView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let gate = self.model.read(cx).gate.clone();
-        let opened = self.focus.sync(gate.is_some(), window, cx);
+        let gate = self.gate(self.model.read(cx)).cloned();
+        // Come under a question, it takes the keys once that is answered.
+        let covered = !self.apart && self.model.read(cx).gate_covered();
+        let has_keys = gate.is_some() && (self.focus.open || !covered);
+        let opened = self.focus.sync(has_keys, window, cx);
         self.ensure_inputs(window, cx);
-        self.sync_root(window, cx);
+        let fresh = self.follow(window, cx) || opened;
+        self.after_space(cx);
         self.names_for_pictures(window, cx);
         self.look_there(cx);
-        let mut fresh = opened;
-        if gate != self.seen {
-            self.seen = gate.clone();
-            if let Some(g) = gate.clone() {
-                self.body_scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
-                self.files_scroll
-                    .set_offset(gpui_kit::point(px(0.), px(0.)));
-                self.reset(g, window, cx);
-                fresh = true;
-            } else {
-                self.gate_gen += 1;
-            }
-        }
         // Opened to ask for a link: the cursor waits in its box, so Ctrl+V pastes at once.
         // Once a source is chosen the box is gone: the focus goes back to the card, where Esc
         // and Tab still work.
@@ -1636,30 +1104,29 @@ impl Render for GateView {
             && let Some(i) = &self.inputs
         {
             let link = i.link.focus_handle(cx);
-            if self.source.is_none() && fresh {
+            if self.on_first_page() && fresh {
                 dialogs::focus_later(link, window, cx);
-            } else if self.source.is_some() && link.is_focused(window) {
+            } else if !self.on_first_page() && link.is_focused(window) {
                 dialogs::focus_later(self.focus.handle.clone(), window, cx);
             }
         }
         if gate.is_none() {
             self.menus.close();
+            self.folders.close(cx);
         }
-        // The view keeps what it shows: on its way out it looks as it was.
-        let Some(at) = self.shown.tick_open(gate.is_some(), window, cx) else {
+        // The view keeps what it shows: on its way out it looks as it was. A window of its own comes
+        // and goes with it.
+        let at = if self.apart {
+            gate.is_some().then_some(dialogs::At { v: 1., leaving: false })
+        } else {
+            self.shown.tick_open(gate.is_some(), window, cx)
+        };
+        let Some(at) = at else {
             return div().into_any_element();
         };
         let p = tinted(&theme::colors(cx), self.kind);
         let air = self.kind == Kind::Air;
 
-        // "Merge trackers": a torrent already here can be added again for its trackers (not a
-        // private one, as in qBittorrent).
-        let merge_on = self
-            .model
-            .read(cx)
-            .snap
-            .as_deref()
-            .is_some_and(|s| s.settings.adding.merge_trackers);
         let choice = self.model.read(cx).air_on();
         let (link_up, adapter, categories) = {
             let m = self.model.read(cx);
@@ -1681,16 +1148,16 @@ impl Render for GateView {
             (up, adapter, cats)
         };
 
-        let preview = self.preview.clone();
+        let preview = self.one.preview.clone();
         let check_res = preview.as_ref().and_then(|p| p.air.as_ref());
-        let listed = self.listed.clone();
+        let listed = self.one.listed.clone();
         let files = &listed.files;
         let chosen: Vec<&TreeFile> = if air {
             files.iter().collect()
         } else {
             files
                 .iter()
-                .filter(|f| self.sel.contains(&f.index))
+                .filter(|f| self.one.sel.contains(&f.index))
                 .collect()
         };
         let size: u64 = chosen.iter().map(|f| f.length).sum();
@@ -1698,59 +1165,65 @@ impl Render for GateView {
             && check_res
                 .as_ref()
                 .is_some_and(|c| c.files_found == c.files_total);
+        // Of the only torrent, or of the one whose page is open.
+        let list = self.is_list();
         let already = preview.as_ref().and_then(|p| p.already);
-        // The engine merges only into a download of Intake, never across the two networks.
-        let merging = already == Some(Kind::Intake)
-            && !air
-            && merge_on
-            && !preview.as_ref().is_some_and(|p| p.private);
-        let early = self.can_start_early() && !self.folder.is_empty();
-        let ready = early
+        let gives_trackers = !air && {
+            let link = self.one.source.as_ref().map_or("", |s| s.key());
+            let twin = self.twin(self.model.read(cx));
+            twin.zip(preview.as_ref()).is_some_and(|(t, p)| here::brings_trackers(p, link, t))
+        };
+        let refused = self.folder_refuses();
+        let early = self.can_start_early() && !self.folder.is_empty() && !refused;
+        let (going, going_size) = if list { self.going(cx) } else { (0, 0) };
+        let ready = if list {
+            going > 0 && !self.busy && !refused && !self.folder.is_empty()
+        } else {
+            early
             || preview.is_some()
-            && !self.loading
+            && !self.one.loading
             && !self.busy
             && if already.is_some() {
-                merging
+                // It leads to the one that is there.
+                true
             } else if air {
                 air_ready
             } else {
-                !self.sel.is_empty()
+                !self.one.sel.is_empty()
                     && !self.folder.is_empty()
-                    && self.root_problem(cx).is_none()
-                    && !self.names.refused()
-            };
+                    && !refused
+                    && !self.one.names.refused()
+            }
+        };
 
-        let n_files = |n: usize| count(n as u64, ["file", "files"], ["файл", "файла", "файлов"]);
-        let mut summary = String::new();
-        if early {
-            summary = L(
-                "All the files, once they are found",
-                "Скачаем все файлы, как найдутся",
-            )
-            .to_owned();
-        }
-        if let Some(pv) = &preview {
+        // Beside the button only what the head of the dialog has not said: that not all of it is
+        // downloaded, that something stands in the way.
+        let mut summary = if list { self.list_summary(going, going_size) } else { String::new() };
+        if !list && preview.is_some() && already.is_none() {
             if !air {
-                let n = n_files(chosen.len());
-                let b = bytes(size);
-                summary = match lang() {
-                    Lang::En => format!("Will download {n}, {b}"),
-                    Lang::Ru => format!("Скачаем {n}, {b}"),
+                let (n, all) = (chosen.len(), files.len());
+                summary = if n == all {
+                    String::new()
+                } else if n == 0 {
+                    L("Tick at least one file", "Отметьте хотя бы один файл").to_owned()
+                } else {
+                    Lf!(
+                        "{n} of {files}, {size}",
+                        "{n} из {files}, {size}",
+                        files = count(all as u64, ["file", "files"], ["файла", "файлов", "файлов"]),
+                        size = bytes(size),
+                    )
                 };
             } else if let Some(c) = &check_res {
                 summary = if air_ready {
-                    let n = n_files(files.len());
-                    let b = bytes(pv.total_bytes);
-                    match lang() {
-                        Lang::En => format!("Will seed {n}, {b} — read-only"),
-                        Lang::Ru => format!("Раздадим {n}, {b} — только чтение"),
-                    }
+                    String::new()
                 } else {
                     let miss = c.files_total - c.files_found;
-                    match lang() {
-                        Lang::En => format!("Missing {miss} of {}", c.files_total),
-                        Lang::Ru => format!("Не хватает {miss} из {}", c.files_total),
-                    }
+                    Lf!(
+                        "Missing {miss} of {files_total}",
+                        "Не хватает {miss} из {files_total}",
+                        files_total = c.files_total,
+                    )
                 };
             } else {
                 summary = L(
@@ -1761,206 +1234,88 @@ impl Render for GateView {
             }
         }
 
+        // In sight whatever the list shows: the folder's card may have scrolled away.
+        let missing = self.missing_room(cx).filter(|_| !air && (list || already.is_none()));
+        if let Some(b) = missing {
+            summary = Lf!("{size} short", "Не хватает {size}", size = bytes(b));
+        }
+
+        // Air's others wait for their turn.
         let (at_now, waiting) = {
             let m = self.model.read(cx);
-            (m.gate_at, m.inbox.len())
+            (m.gate_at, if air { m.inbox.len() } else { 0 })
         };
-        let sub = match &preview {
-            Some(pv) => pv.name.clone(),
-            // A magnet may say its name itself.
-            None => (self.source.as_ref())
-                .and_then(|s| super::links::name_in(s.key()))
-                .unwrap_or_else(|| {
-                    L("Getting the file list…", "получаем список файлов…").to_owned()
-                }),
-        };
-        // Several were opened together: which of them this is.
-        let all = at_now + waiting;
-        let sub: SharedString = match lang() {
-            _ if all < 2 => sub.into(),
-            Lang::En => format!("{at_now} of {all} · {sub}").into(),
-            Lang::Ru => format!("{at_now} из {all} · {sub}").into(),
-        };
-        // With nothing chosen yet the title says it all.
-        let (title, sub) = if self.source.is_some() {
-            (L("Before you start", "Перед запуском"), Some(sub))
+        let (title, sub) = if self.on_list() {
+            self.list_head()
         } else {
-            (L("Add a torrent", "Добавить торрент"), None)
+            self.head(at_now, at_now + waiting)
         };
 
         // The body scrolls by itself (`Frame::body_scrolls`): a column the height of the room
         // the window leaves, the file list in it as tall as its rows, and the body the one thing
         // that scrolls (a list of more than `ROWS_GROW` rows keeps a box of its own).
+        let scroll = self.body_scroll.clone();
         let scroll_body = || {
             div()
                 .id("g-body")
-                .track_scroll(&self.body_scroll)
-                .key_scroll(&self.body_scroll)
+                .track_scroll(&scroll)
+                .key_scroll(&scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .px(px(24.))
-                .py(px(8.))
+                .pt(px(14.))
+                .pb(px(BODY_END))
         };
-        // The file list: up to six rows, down to three when the room is short.
-        let mut files_list = None;
-        let mut with_opts = false;
-        let mut opts = None;
-        let inner_body = if self.source.is_none() {
+        let inner_body = if self.on_first_page() {
             scroll_body().child(self.render_source(&p, window, cx))
+        } else if self.at.is_some() {
+            // One of the list: what it is made of. Where and how it goes is said for all of them.
+            let b = div().flex_shrink_0().children(self.render_back(&p, cx));
+            let files = self.render_files(true, &p, window, cx);
+            scroll_body().child(b).children(files)
         } else {
-            let source = self.source.clone();
-            // Below the default window's height the two choices give up their second line (it
-            // stays in a tooltip): the first thing to go, before the file list loses rows.
-            let compact = window.viewport_size().height < px(800.);
             let mut b = div().flex_shrink_0().flex().flex_col();
-            if choice {
-                b = b
-                    .child(Self::step(L("1 · What to do", "1 · Что делаем"), None, &p))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(self.choice(Kind::Intake, compact, &p, cx))
-                            .child(self.choice(Kind::Air, compact, &p, cx)),
-                    )
-                    .child(Self::step(L("2 · Network", "2 · Сеть"), None, &p))
-                    .child(self.render_net(link_up, choice, adapter, &p));
-            } else if !link_up {
-                b = b.child(self.render_net(link_up, choice, adapter, &p));
-            }
-            let files_step = if choice {
-                L("3 · Files", "3 · Файлы")
-            } else {
-                L("Files", "Файлы")
-            };
-            let aside = preview.as_ref().map(|pv| {
-                let mut s = format!("{}, {}", n_files(pv.files.len()), bytes(pv.total_bytes));
-                if pv.private {
-                    s.push_str(L(" · private tracker", " · закрытый трекер"));
-                }
-                s
-            });
-            // BEP 52: a v2 or hybrid torrent says so in a small chip after the step's line; its
-            // hashes are in the chip's tooltip, not in the way of the folder (a newcomer's first
-            // look at the files block).
-            let format_chip = preview.as_ref().and_then(|pv| {
-                let v2 = pv.info_hash_v2.as_ref()?;
-                let (chip, full) = if v2.starts_with(&pv.info_hash) {
-                    ("v2", format!("BitTorrent v2\nv2 {v2}"))
-                } else {
-                    (
-                        "v1 + v2",
-                        format!(
-                            "{}\nv1 {}\nv2 {v2}",
-                            L("Hybrid v1 + v2 (BEP 52)", "Гибрид v1 и v2 (BEP 52)"),
-                            pv.info_hash
-                        ),
-                    )
-                };
-                Some(
-                    div()
-                        .id("g-bep52")
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(theme::r(5.))
-                        .border_1()
-                        .border_color(p.line_2)
-                        .text_size(theme::fs(10.5))
-                        .text_color(p.text_2)
-                        .child(chip)
-                        .tooltip(tip(full)),
-                )
-            });
-            b = b.child(Self::step(files_step, aside, &p).children(format_chip));
-            if self.loading {
-                let text = match (&source, air) {
-                    (Some(Source::Magnet(_)), true) => L(
-                        "Asking the link's trackers through the adapter…",
-                        "Спрашиваем трекеры из ссылки через адаптер…",
-                    ),
-                    (Some(Source::Magnet(_)), false) => L(
-                        "Asking the link's trackers and DHT…",
-                        "Спрашиваем трекеры из ссылки и DHT…",
-                    ),
-                    _ => L("Reading the .torrent…", "Читаем .torrent…"),
-                };
-                b = b.child(wait("g-spin", text, &p));
-            }
-            if let Some(e) = &self.error {
+            if choice && already.is_none() && !self.is_file() {
+                let adapter = adapter.unwrap_or_else(|| L("the adapter", "адаптер").to_owned());
                 b = b.child(
-                    note(false, e.clone(), &p).child(
-                        btn(
-                            "g-retry",
-                            Btn::Ghost,
-                            Size::Sm,
-                            None,
-                            L("Retry", "Повторить"),
-                            false,
-                            &p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
-                    ),
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .mb(px(8.))
+                        .child(self.way(Kind::Intake, &adapter, &p, cx))
+                        .child(self.way(Kind::Air, &adapter, &p, cx)),
                 );
             }
-            if let Some(k) = already {
-                let here = if k == Kind::Air {
-                    L(
-                        "This torrent is already seeded through the VPN.",
-                        "Эта раздача уже идёт через VPN.",
-                    )
-                } else {
-                    L(
-                        "This torrent is already in the list.",
-                        "Эта раздача уже есть в списке.",
-                    )
-                };
-                let more = if merging {
-                    L(
-                        " Its new trackers will be added to the ones it has.",
-                        " Новые трекеры добавятся к тем, что у неё есть.",
-                    )
-                } else if merge_on {
-                    L(
-                        " The trackers of a private torrent are not merged.",
-                        " Трекеры закрытой раздачи не объединяются.",
-                    )
-                } else {
-                    ""
-                };
-                b = b.child(note(true, format!("{here}{more}"), &p));
+            if !link_up {
+                b = b.child(self.render_net(&p));
             }
-            if preview.is_some() && !self.loading {
-                if air {
+            if let Some(e) = &self.one.error {
+                b = b.child(self.render_error(e, &p, cx));
+            }
+            b = b.children(self.render_twin(&p, cx));
+            let known = preview.is_some() && !self.one.loading && already.is_none();
+            if air && known {
                     let small: SharedString = match &check_res {
                         None => L(
                             "Choose the folder — we'll check that every file is there and the sizes match",
                             "Укажите папку — проверим, что все файлы на месте и размеры совпадают",
                         )
                         .into(),
-                        Some(c) if air_ready => match lang() {
-                            Lang::En => format!(
-                                "All {} are in place and the sizes match. The contents are verified after the start.",
-                                c.files_total
-                            ),
-                            Lang::Ru => format!(
-                                "Все {} на месте, размеры совпадают. Содержимое сверим после запуска.",
-                                c.files_total
-                            ),
-                        }
+                        Some(c) if air_ready => Lf!(
+                            "All {files_total} are in place and the sizes match. The contents are verified after the start.",
+                            "Все {files_total} на месте, размеры совпадают. Содержимое сверим после запуска.",
+                            files_total = c.files_total,
+                        )
                         .into(),
-                        Some(c) => match lang() {
-                            Lang::En => format!(
-                                "Found {} of {}. Files marked red are missing or have a different size.",
-                                c.files_found, c.files_total
-                            ),
-                            Lang::Ru => format!(
-                                "Найдено {} из {}. Отмеченные красным не найдены или другого размера.",
-                                c.files_found, c.files_total
-                            ),
-                        }
+                        Some(c) => Lf!(
+                            "Found {files_found} of {files_total}. Files marked red are missing or have a different size.",
+                            "Найдено {files_found} из {files_total}. Отмеченные красным не найдены или другого размера.",
+                            files_found = c.files_found,
+                            files_total = c.files_total,
+                        )
                         .into(),
                     };
                     b = b.child(folder_box(
@@ -1979,7 +1334,7 @@ impl Render for GateView {
                                 Size::Sm,
                                 None,
                                 if check_res.is_some() {
-                                    L("Choose another folder…", "Другая папка…")
+                                    L("Another folder…", "Другая папка…")
                                 } else {
                                     L("Choose folder…", "Выбрать папку…")
                                 },
@@ -1989,263 +1344,78 @@ impl Render for GateView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pick(true, cx, |this, f, cx| {
                                     this.air_folder = Some(f);
-                                    this.load(cx);
+                                    this.load(this.one.id, cx);
                                 })
                             }))
                             .into_any_element(),
                         ],
                         &p,
                     ));
-                } else {
-                    b = b.child(self.render_folder(Some(size), &p, cx));
-                    b = b.children(self.render_root(window, &p, cx));
-                    if let Some(i) = &self.inputs {
-                        let mask = i.mask.clone();
-                        let focused = mask.focus_handle(cx).contains_focused(window, cx);
-                        let empty = mask.read(cx).value().trim().is_empty();
-                        b = b.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .mb(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .text_color(p.text_3)
-                                        .child(glyph_el(glyph::FILTER, 16.))
-                                        .child(
-                                            input_frame(focused, false, &p)
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h(px(28.))
-                                                .px(px(10.))
-                                                .child(
-                                                    Input::new(&mask)
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .h(px(26.))
-                                                        .px_0()
-                                                        .text_size(theme::fs(12.)),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    btn(
-                                        "g-mask",
-                                        Btn::Ghost,
-                                        Size::Sm,
-                                        None,
-                                        L("Select", "Выбрать"),
-                                        empty,
-                                        &p,
-                                    )
-                                    .when(!empty, |x| {
-                                        x.on_click(
-                                            cx.listener(|this, _, _, cx| this.apply_mask(cx)),
-                                        )
-                                    }),
-                                )
-                                .child(
-                                    btn(
-                                        "g-all",
-                                        Btn::Quiet,
-                                        Size::Sm,
-                                        None,
-                                        L("All", "Все"),
-                                        false,
-                                        &p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            if let Some(pv) = &this.preview {
-                                                this.sel =
-                                                    pv.files.iter().map(|f| f.index).collect();
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    btn(
-                                        "g-none",
-                                        Btn::Quiet,
-                                        Size::Sm,
-                                        None,
-                                        L("None", "Ничего"),
-                                        false,
-                                        &p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.sel.clear();
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        );
-                    }
-                }
-                // `.g-files`: the tree, a lone top folder unwrapped.
-                let mut lines = Vec::new();
-                if let Some(top) = &listed.top {
-                    self.unfold(top, 0, &mut lines);
-                }
-                // One scroll: the list is as tall as its rows and the body scrolls (the wheel
-                // used to move the list one moment and the dialog the next). A very long list
-                // keeps a box of its own.
-                let grows = lines.len() <= ROWS_GROW;
-                self.names.in_a_box = !grows;
-                let rows = if grows {
-                    div().children(
-                        lines
-                            .iter()
-                            .map(|l| self.tree_row(*l, !air, &listed.statuses, &p, window, cx)),
-                    )
-                } else {
-                    let scroll = &self.files_scroll;
-                    // The name being changed is drawn wherever its line is.
-                    let held = self.names.held(window).and_then(|path| {
-                        lines.iter().position(|l| match l {
-                            Line::Dir(d, _) => {
-                                path.last() == Some(&d.name) && names::folder_path(d) == path
-                            }
-                            Line::File(f, _) => f.path == path,
-                        })
-                    });
-                    let part = self.file_lines.part(
-                        scroll,
-                        lines.len(),
-                        30.,
-                        |i| lines[i].key(),
-                        held,
-                        window,
-                    );
-                    let drawn = lines[part.range.clone()]
-                        .iter()
-                        .map(|l| {
-                            let row = self.tree_row(*l, !air, &listed.statuses, &p, window, cx);
-                            (l.key(), row)
-                        })
-                        .collect();
-                    self.file_lines.list(part, drawn, scroll, cx.entity_id())
-                };
-                // The wheel over a list in its box moves the list, and the body only when the
-                // list stands at its edge. It used to move both at once.
-                let list_scroll = self.files_scroll.clone();
-                // Past the edge the offset is put right only when the list is laid out again.
-                let place = |s: &ScrollHandle| {
-                    let most = s.max_offset().y.max(px(0.));
-                    s.offset().y.clamp(-most, px(0.))
-                };
-                let stood = place(&list_scroll);
-                files_list = Some(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .when(!grows, move |d| {
-                            d.h(px(360.)).on_scroll(move |_, _, cx| {
-                                if place(&list_scroll) != stood {
-                                    cx.stop_propagation();
-                                }
-                            })
-                        })
-                        .rounded(theme::r(8.))
-                        .border_1()
-                        .border_color(p.line)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(if grows {
-                            div().id("g-files").py(px(4.)).child(rows)
-                        } else {
-                            div()
-                                .id("g-files")
-                                .track_scroll(&self.files_scroll)
-                                .key_scroll(&self.files_scroll)
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .py(px(4.))
-                                .child(rows)
-                        })
-                        .when(!grows, |d| {
-                            d.children(scroll_thumb(&self.files_scroll, p.line_2))
-                        })
-                        .child(super::round_corners(
-                            theme::r(8.),
-                            1.,
-                            Some(p.line),
-                            p.surface,
-                        )),
-                );
-                with_opts = !air;
-            } else if self.can_start_early() {
-                // Who does not want to pick files need not wait: where and how is chosen
-                // already here.
-                b = b.child(self.render_folder(None, &p, cx));
-                with_opts = true;
             }
-            if with_opts {
-                // «Ещё параметры»: open by default only in a tall window, so a short one
-                // gives its room to the files.
-                let open = self
-                    .opts_open
-                    .unwrap_or(window.viewport_size().height.as_f32() >= OPTS_OPEN_H);
-                opts = Some(
-                    div()
-                        .flex_shrink_0()
-                        .child(self.opts_header(open, &categories, &p, cx))
-                        .when(open, |d| {
-                            d.child(self.render_opts(&categories, &p, window, cx))
-                        }),
-                );
+            if !air && already.is_none() {
+                b = b.children(self.render_category(&categories, &p, window, cx));
+                b = b.child(self.render_folder(&p, cx));
+                // Over the files: under them the line was cut by the buttons in every longer torrent.
+                b = b.child(self.opts_header(self.opts_open, &p, cx));
+                if self.opts_open {
+                    b = b.child(self.render_opts(&p, window, cx));
+                }
             }
-            scroll_body().child(b).children(files_list).children(opts)
+            let files = if list {
+                Some(self.render_all(&p, window, cx))
+            } else if known {
+                self.render_files(!air, &p, window, cx)
+            } else {
+                self.one.sought().then(|| self.render_wait(&p))
+            };
+            scroll_body().child(b).children(files)
         };
+        let trouble = self.trouble.clone().map(|text| {
+            let edge = div().flex_shrink_0().px(px(24.)).pt(px(14.));
+            edge.child(note(false, text, &p).mb(px(0.)).debug_selector(|| "g-trouble".into()))
+        });
         let body = div()
             .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .children(trouble)
             .child(inner_body)
             .children(scroll_thumb(&self.body_scroll, p.line_2))
             .children(self.names_menu(window, &p, cx))
+            .children(self.folder_menu(window, cx))
             .into_any_element();
 
-        let footer = self.source.as_ref().map(|source| {
+        let footer = (!self.on_first_page()).then(|| {
             let mut f = vec![
                 div()
                     .flex_1()
+                    .min_w_0()
                     .text_size(theme::fs(13.))
                     .font_features(theme::tnum())
-                    .text_color(p.text_2)
+                    .text_color(if missing.is_some() { p.red } else { p.text_2 })
+                    .when(missing.is_some(), |d| d.debug_selector(|| "g-short".into()))
                     .child(summary.clone())
-                    .children(self.names_line(&p))
+                    .children((!list).then(|| self.names_line(&p)).flatten())
                     .into_any_element(),
             ];
-            if preview.is_some() && !matches!(source, Source::File(_)) {
-                // Beside «Отменить все» only its icon: the words would push the summary out.
-                let words = L("Save .torrent…", "Сохранить .torrent…");
-                let short = waiting > 0;
+            if missing.is_some() {
+                let words = L("Free up space…", "Освободить место…");
                 f.push(
-                    btn(
-                        "g-save",
-                        Btn::Quiet,
-                        Size::Md,
-                        Some(glyph::SAVE),
-                        if short { "" } else { words },
-                        false,
-                        &p,
-                    )
-                    .when(short, |b| b.gap_0().tooltip(tip(words)))
-                    .on_click(cx.listener(|this, _, _, cx| this.save_torrent(cx)))
-                    .into_any_element(),
+                    btn("g-space", Btn::Quiet, Size::Md, None, words, false, &p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let disk = crate::views::fixes::disk_of(&this.folder);
+                            let apart = this.apart;
+                            this.model.update(cx, |m, cx| {
+                                m.open_space(Some(disk), cx);
+                                if apart {
+                                    // It is one of the main window's: this one waits beside it.
+                                    cx.defer(crate::views::mini::show_main);
+                                }
+                            });
+                        }))
+                        .into_any_element(),
                 );
             }
             if waiting > 0 {
@@ -2265,6 +1435,20 @@ impl Render for GateView {
                     .into_any_element(),
                 );
             }
+            if gives_trackers {
+                let words = L("Add new trackers", "Добавить новые трекеры");
+                f.push(
+                    btn("g-trackers", Btn::Ghost, Size::Md, None, words, self.busy, &p)
+                        .tooltip(tip(L(
+                            "Gives the torrent in your list the trackers it doesn't have yet",
+                            "Добавит раздаче из списка трекеры, которых у неё нет",
+                        )))
+                        .when(!self.busy, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.give_trackers(cx)))
+                        })
+                        .into_any_element(),
+                );
+            }
             f.push(
                 btn(
                     "g-cancel",
@@ -2280,8 +1464,8 @@ impl Render for GateView {
             );
             let label = if self.busy {
                 L("Starting…", "Запускаем…")
-            } else if merging {
-                L("Merge trackers", "Объединить трекеры")
+            } else if already.is_some() && !list {
+                L("Show in the list", "Показать в списке")
             } else if air {
                 L("Seed", "Раздать")
             } else if self.start_now {
@@ -2289,12 +1473,22 @@ impl Render for GateView {
             } else {
                 L("Add paused", "Добавить на паузе")
             };
+            // How many go with one press.
+            let label: SharedString = if going > 1 && !self.busy {
+                format!("{label} {going}").into()
+            } else {
+                label.into()
+            };
             f.push(
                 btn(
                     "g-start",
                     Btn::Primary,
-                    Size::Lg,
-                    Some(if air { glyph::AIR } else { glyph::INTAKE }),
+                    Size::Md,
+                    match (already.filter(|_| !list), air) {
+                        (Some(_), _) => None,
+                        (None, true) => Some(glyph::AIR),
+                        (None, false) => Some(glyph::INTAKE),
+                    },
                     label,
                     !ready,
                     &p,
@@ -2307,133 +1501,130 @@ impl Render for GateView {
             f
         });
 
-        dialog(
-            Frame {
-                id: "gate",
-                width: 640.,
-                title: title.into(),
-                sub,
-                body,
-                footer,
-                at,
-                body_scrolls: true,
-            },
-            &self.focus.handle,
-            &p,
-            window,
-            cx,
-            Rc::new(|this: &mut Self, window, cx| this.close(window, cx)),
-        )
+        let frame = Frame {
+            id: "gate",
+            width: dialogs::LIST_W,
+            title,
+            sub,
+            body,
+            footer,
+            at,
+            body_scrolls: true,
+        };
+        let close = Rc::new(|this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.close(window, cx)
+        });
+        let act = self.rename_act(&p, cx);
+        // «Скачать» is pressed while a link's files are looked for: it stays under the pointer
+        // whatever is found.
+        let stays = !list && self.one.is_link() && !self.one.sought();
+        let foot = self.one.foot.clone();
+        let focus = &self.focus.handle;
+        let card = if self.apart {
+            dialogs::dialog_apart(frame, act, focus, &p, window, cx, close)
+        } else {
+            dialogs::dialog_on_foot(frame, act, (&foot, stays), focus, &p, window, cx, close)
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .when(ready && gate.is_some(), |d| {
+                d.capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    if this.enters(e, window, cx) {
+                        cx.stop_propagation();
+                        this.start(cx);
+                    }
+                }))
+            })
+            .when(gate.is_some(), |d| {
+                d.on_action(cx.listener(|this, _: &crate::app::FindTorrent, window, cx| {
+                    this.find_files(window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &RenameTorrent, window, cx| {
+                    this.rename_alone(window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &crate::app::PasteLink, _, cx| this.paste(cx)))
+                .when(ready, |d| {
+                    d.on_action(cx.listener(|this, _: &dialogs::enter::PressMain, _, cx| this.start(cx)))
+                })
+            })
+            .child(card)
+            .into_any_element()
     }
 }
 
-/// Shared with Add Links. The preference takes effect immediately, but the folder
-/// shown for the current download stays exactly as the user chose it.
-pub(super) fn remember_folder_check(
-    id: &'static str,
-    model: &Entity<AppModel>,
-    p: &Palette,
-    cx: &App,
-) -> AnyElement {
-    let enabled = model.read(cx).prefs.remembers_download_folder();
-    let model = model.clone();
-    // Keep this on the folder line: a separate row can put the first file behind
-    // the footer in a short window, leaving no part of the list to scroll.
-    check(
-        id,
-        enabled,
-        false,
-        L("Remember folder", "Запоминать папку"),
-        p,
-    )
-        .flex_shrink_0()
-        .text_size(theme::fs(13.))
-        .text_color(p.text)
-        .debug_selector(move || id.into())
-        .tooltip(tip(L(
-            "Turning this off clears the saved folder and keeps the current selection.",
-            "Если снять флажок, сохранённый путь будет сброшен. Выбранная сейчас папка не изменится.",
-        )))
-        .on_click(move |_, _, cx| {
-            model.update(cx, |m, cx| {
-                m.set_remember_download_folder(!enabled, None, cx);
-            });
-        })
-        .into_any_element()
+/// Why the files could not be had, in the reader's words.
+fn why_not(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    if super::links::gave_a_page(e) {
+        return super::links::page_words().to_owned();
+    }
+    if ["Corrupt .torrent file", "Invalid .torrent file"].iter().any(|s| text.starts_with(s)) {
+        // What the parser stumbled over says nothing to a reader.
+        return L(
+            "This isn't a .torrent file, or it's damaged",
+            "Это не .torrent-файл, или он повреждён",
+        )
+        .to_owned();
+    }
+    if text.starts_with("Could not fetch magnet metadata within 60 seconds") {
+        return L(
+            "Nobody sent the list of files within a minute",
+            "За минуту никто не прислал список файлов",
+        )
+        .to_owned();
+    }
+    crate::present::engine_text(&text)
 }
 
 impl GateView {
-    /// Where the files go, and whether they fit (`need`: their size, once it is known).
-    fn render_folder(&self, need: Option<u64>, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let short = need.zip(self.free).filter(|(need, free)| free < need);
-        let small: SharedString = match (short, self.free) {
-            (Some((need, free)), _) => match lang() {
-                Lang::En => format!(
-                    "Not enough space: {} free, {} needed. Choose another folder or fewer files.",
-                    bytes(free),
-                    bytes(need)
-                ),
-                Lang::Ru => format!(
-                    "Не хватает места: свободно {}, нужно {}",
-                    bytes(free),
-                    bytes(need)
-                ),
-            }
-            .into(),
-            (None, Some(free)) => match (lang(), need.is_some()) {
-                (Lang::En, true) => format!("{} free — enough", bytes(free)),
-                (Lang::Ru, true) => format!("Свободно {} — хватит", bytes(free)),
-                (Lang::En, false) => format!("{} free", bytes(free)),
-                (Lang::Ru, false) => format!("Свободно {}", bytes(free)),
-            }
-            .into(),
-            (None, None) if self.adding.auto_tmm => L(
-                "Automatic management: the folder of the category",
-                "Автоуправление: папка категории",
-            )
-            .into(),
-            (None, None) => opts::layout_hint(self.adding.layout).into(),
-        };
-        folder_box(
-            short.map(|_| false),
-            if self.folder.is_empty() {
-                L("No folder chosen", "Папка не выбрана").to_owned()
-            } else {
-                self.folder.clone()
-            },
-            Some(small),
-            vec![
-                remember_folder_check("g-remember-folder", &self.model, p, cx),
-                btn(
-                    "g-folder",
-                    Btn::Ghost,
-                    Size::Sm,
-                    None,
-                    L("Change…", "Изменить…"),
-                    false,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.pick(true, cx, |this, f, cx| {
-                        this.folder = f;
-                        this.by_hand = true;
-                        // A folder chosen by hand: manual management.
-                        this.adding.auto_tmm = false;
-                        this.load_free(cx);
-                        cx.notify();
-                    })
-                }))
+    /// The pencil beside the name of a torrent of one file, which has no list with a line for it.
+    fn rename_act(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let index = self.file_alone().filter(|_| self.can_rename() && !self.one.names.shows_alone())?;
+        let id = SharedString::from(format!("g-ren-{index}"));
+        let selector = id.to_string();
+        let words = L("Rename the file (F2)", "Переименовать файл (F2)");
+        Some(
+            dialogs::icon_button(id, glyph_el(glyph::RENAME, 16.), 30., 40., 6., p.text_3, p.text, p)
+                .debug_selector(move || selector)
+                .tooltip(tip(crate::keys::shown(words)))
+                .on_click(cx.listener(|this, _, window, cx| this.rename_alone(window, cx)))
                 .into_any_element(),
-            ],
-            p,
         )
+    }
+
+    /// What went wrong with the files, and the ways on from it.
+    fn render_error(&self, why: &str, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let button = |id: &'static str, label: &'static str| {
+            btn(id, Btn::Ghost, Size::Sm, None, label, false, p)
+        };
+        let other = match &self.one.source {
+            Some(Source::File(_)) => button("g-other-file", L("Another file…", "Другой файл…"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pick(false, cx, |this, f, cx| this.replace_source(Source::File(f), cx))
+                })),
+            _ => button("g-edit-link", L("Edit link", "Изменить ссылку"))
+                .on_click(cx.listener(|this, _, window, cx| this.edit_link(window, cx))),
+        };
+        let again = match self.one.source.clone().filter(|_| self.one.page) {
+            // Asked again, a page is a page.
+            Some(page) => button("g-open-page", super::links::open_page_label())
+                .debug_selector(|| "g-open-page".into())
+                .on_click(move |_, _, cx| crate::views::rss::open_web(page.key(), cx)),
+            None => button("g-retry", L("Retry", "Повторить"))
+                .on_click(cx.listener(|this, _, _, cx| this.load(this.one.id, cx))),
+        };
+        note(false, why.to_owned(), p)
+            .debug_selector(|| "g-error".into())
+            .child(div().flex_shrink_0().flex().gap(px(8.)).child(other).child(again))
     }
 
     /// The line that opens and closes the options (`dialogs::more_line`).
     fn opts_header(
         &self,
         open: bool,
-        categories: &[crate::api::Category],
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2445,150 +1636,39 @@ impl GateView {
             }
             .to_owned(),
         ];
-        if !categories.is_empty() {
-            said.push(if self.category.is_empty() {
-                L("no category", "без категории").to_owned()
-            } else {
-                self.category.clone()
-            });
+        if self.is_file() {
+            return self.more_line(open, &said, p, cx);
         }
-        said.push(match (self.ratio, lang()) {
-            (Some(r), Lang::En) => format!("seed to {r:.1}×"),
-            (Some(r), Lang::Ru) => format!("раздавать до {}×", format!("{r:.1}").replace('.', ",")),
-            (None, Lang::En) => "seed with no limit".to_owned(),
-            (None, Lang::Ru) => "раздавать без предела".to_owned(),
+        said.push(match self.ratio {
+            Some(r) if r < 0.005 => L("don't seed", "не раздавать").to_owned(),
+            Some(r) => Lf!(
+                "seed to {ratio}×",
+                "раздавать до {ratio}×",
+                ratio = crate::format::decimal(format!("{r:.1}")),
+            ),
+            None => L("seed with no limit", "раздавать без предела").to_owned(),
         });
-        dialogs::more_line("g-more", open, &said, p)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.opts_open = Some(!open);
-                cx.notify();
-            }))
-            .into_any_element()
+        self.more_line(open, &said, p, cx)
     }
 
-    /// `.g-opts`: start now, the category and the ratio limit (Intake).
-    fn render_opts(
-        &self,
-        categories: &[crate::api::Category],
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // When the three do not fit in one line (longer Russian labels), the last ones move
-        // to a second line instead of overlapping.
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .gap_y(px(8.))
-            .mt(px(12.))
-            .text_size(theme::fs(13.))
-            .child(
-                check(
-                    "g-start-now",
-                    self.start_now,
-                    false,
-                    L(
-                        "Start now (in queue order)",
-                        "Начать сразу (в порядке очереди)",
-                    ),
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_now = !this.start_now;
-                    cx.notify();
-                })),
-            );
-        if !categories.is_empty() {
-            let mut choices = vec![L("None", "Без категории").to_owned()];
-            choices.extend(categories.iter().map(|c| c.name.clone()));
-            let chosen = categories
-                .iter()
-                .position(|c| c.name == self.category)
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            let cats: Vec<crate::api::Category> = categories.to_vec();
-            let sel = select(
-                "g-cat",
-                &choices,
-                chosen,
-                30.,
-                p,
-                window,
-                cx,
-                |this: &mut Self| &mut this.menus,
-                Rc::new(move |this: &mut Self, i, _, cx| {
-                    this.cat_by_hand = true;
-                    if i == 0 {
-                        this.category.clear();
-                    } else if let Some(c) = cats.get(i - 1) {
-                        this.category = c.name.clone();
-                    }
-                    if !this.by_hand {
-                        let auto = this.adding.auto_tmm;
-                        let dir = this.model.read(cx).add_folder(auto);
-                        this.folder = opts::folder_of(auto, &cats, &this.category, &dir);
-                        this.load_free(cx);
-                    }
-                    cx.notify();
-                }),
-                self.menus.open == Some("g-cat"),
-            );
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_color(p.text_2)
-                    .child(div().flex_shrink_0().child(L("Category", "Категория")))
-                    .child(sel),
-            );
-        }
-        let ratios = ratio_choices(self.ratio);
-        let labels: Vec<String> = ratios.iter().map(|r| ratio_label(*r)).collect();
-        let chosen = ratios.iter().position(|r| *r == self.ratio).unwrap_or(0);
-        let ratio = select(
-            "g-ratio",
-            &labels,
-            chosen,
-            30.,
-            p,
-            window,
-            cx,
-            |this: &mut Self| &mut this.menus,
-            Rc::new(move |this: &mut Self, i, _, cx| {
-                if let Some(r) = ratios.get(i) {
-                    this.ratio = *r;
-                }
+    /// The dialog has one thing to add, and that is a file from a link (issue #46).
+    fn is_file(&self) -> bool {
+        !self.is_list() && self.one.preview.as_ref().is_some_and(|p| p.direct.is_some())
+    }
+
+    fn more_line(&self, open: bool, said: &[String], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        dialogs::more_line("g-more", open, said, p)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.opts_open = !open;
                 cx.notify();
-            }),
-            self.menus.open == Some("g-ratio"),
-        );
-        let row = row.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_color(p.text_2)
-                .child(L(
-                    "After download, seed up to",
-                    "Раздавать после загрузки до",
-                ))
-                .child(ratio),
-        );
-        div()
-            .child(row)
-            .child(self.render_more(categories, p, window, cx))
+            }))
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     #[test]
@@ -2617,18 +1697,17 @@ mod tests {
     }
 
     #[test]
-    fn several_links_in_the_box_go_to_add_links() {
-        // Pasted from two lines: the one-line box joins them with a space.
-        assert_eq!(
-            several_links("magnet:?xt=urn:btih:aa magnet:?xt=urn:btih:bb").as_deref(),
-            Some("magnet:?xt=urn:btih:aa\nmagnet:?xt=urn:btih:bb")
-        );
-        // One link, or links with other words among them, stay in the add dialog.
-        assert_eq!(several_links("magnet:?xt=urn:btih:aa"), None);
-        assert_eq!(
-            several_links("magnet:?xt=urn:btih:aa&dn=Big Buck https://x.org/a.torrent"),
-            None
-        );
+    fn what_went_wrong_is_said_in_the_windows_language() {
+        let _g = crate::i18n::TEST_LOCK.lock();
+        let page = b"<html>404</html>";
+        let no_torrent = bolttorrent_core::preflight::listing(page).unwrap_err();
+        let nobody = anyhow::anyhow!("Could not fetch magnet metadata within 60 seconds");
+        crate::i18n::set_lang(Lang::Ru);
+        assert_eq!(why_not(&nobody), "За минуту никто не прислал список файлов");
+        assert_eq!(why_not(&no_torrent), "Это не .torrent-файл, или он повреждён");
+        crate::i18n::set_lang(Lang::En);
+        assert_eq!(why_not(&no_torrent), "This isn't a .torrent file, or it's damaged");
+        assert_eq!(why_not(&nobody), "Nobody sent the list of files within a minute");
     }
 
     #[test]
@@ -2642,5 +1721,8 @@ mod tests {
         assert!(r.is_match("x/PART 1.iso"));
         assert!(!r.is_match("x/part 3.iso"));
         assert!(mask_matcher("/(/").is_err());
+        let w = mask_matcher("s02, extras").unwrap();
+        assert!(w.is_match("Show/Show.S02E01.mkv") && w.is_match("Extras/a.mkv"));
+        assert!(!w.is_match("Show/Show.S01E02.mkv"));
     }
 }

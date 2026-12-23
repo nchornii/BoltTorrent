@@ -3,13 +3,13 @@
 
 use gpui_kit::{
     AnyView, App, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, component::tooltip::Tooltip,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window,
     div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     mark::Mark,
-    theme::{self, KeyStop as _, Palette},
+    theme::{self, KeyStop as _, Words as _, Palette},
 };
 
 /// The sign to the eye.
@@ -36,9 +36,7 @@ pub fn sign(
         .size(px(SIDE + 2. * REACH))
         .m(px(-REACH))
         .rounded(theme::r(6.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .middle()
         .cursor_pointer()
         .key_stop()
         .tab_stop(stop)
@@ -49,21 +47,16 @@ pub fn sign(
 
 /// A bold line, the sentence that explains it, what a press does.
 fn words(m: Mark) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| {
-        Tooltip::element(move |_, cx| {
-            let p = theme::colors(cx);
-            div()
-                .max_w(px(300.))
-                .py(px(3.))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .text_size(theme::fs(11.5))
-                .line_height(theme::fs(16.5))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(m.title()))
-                .child(m.text())
-                .child(div().text_color(p.text_2).child(m.hint()))
-        })
-        .build(window, cx)
-    }
+    crate::views::tip::tip_of(move |_, cx| {
+        let p = theme::colors(cx);
+        div()
+            .max_w(px(300.))
+            .py(px(3.))
+            .col()
+            .gap(px(3.))
+            .text(11.5, 16.5)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(m.title()))
+            .child(m.text())
+            .child(div().text_color(p.text_2).child(m.hint()))
+    })
 }

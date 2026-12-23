@@ -1,156 +1,162 @@
-//! What a line of the journal says in the window (issue #37). English is the engine's own, but
-//! for a tracker's error, a size and a spell of uploading, which read as everywhere else in the
-//! window. Russian is written here for every event: a new one without its words does not compile.
+//! What a line of the journal says in the window (issue #37), for every event: a new one without its
+//! words does not compile. The engine has English of its own for the log file and the API.
 
 use crate::{
     api::{JournalEvent, LogEvent, PeerEnd},
-    format::{bytes, count},
-    i18n::{Lang, lang},
+    format::{bytes, count, decimal, percent_sign, speed},
+    i18n::{L, Lf, plural},
     present::{engine_text, event_words, human_error},
 };
 
 pub fn text(e: &LogEvent) -> String {
     match e {
         LogEvent::Engine(kind, text) => event_words((*kind).into(), text),
-        // A tracker's failure reads as in the Trackers tab and in the torrent's own state.
-        LogEvent::Session(JournalEvent::TrackerFailed { host, error, .. }) => {
-            human_error(&format!("{host} · {error}"))
-        }
-        LogEvent::Session(e) => match lang() {
-            Lang::En => english(e),
-            Lang::Ru => russian(e),
-        },
-    }
-}
-
-fn english(e: &JournalEvent) -> String {
-    match e {
-        JournalEvent::FilesChecked { have, total } if have >= total => {
-            format!("Files checked: everything is here ({})", bytes(*total))
-        }
-        JournalEvent::FilesChecked { have, total } => format!(
-            "Files checked: {}% is here, {} missing",
-            share(*have, *total),
-            bytes(total - have)
-        ),
-        e => e.text(),
+        LogEvent::Session(e) => said(e),
     }
 }
 
 /// How much is here, in tenths of a percent and rounded down: not all of it never reads as 100.
 fn share(have: u64, total: u64) -> String {
     let tenths = (have as f64 / total.max(1) as f64 * 1000.).floor() as u64;
-    let mark = match lang() {
-        Lang::En => '.',
-        Lang::Ru => ',',
-    };
-    format!("{}{mark}{}", tenths / 10, tenths % 10)
+    format!("{}{}", decimal(format!("{}.{}", tenths / 10, tenths % 10)), percent_sign())
 }
 
-fn russian(e: &JournalEvent) -> String {
-    let peers = |n: u32| count(u64::from(n), ["", ""], ["пир", "пира", "пиров"]);
+fn said(e: &JournalEvent) -> String {
+    let peers = |n: u32| count(u64::from(n), ["peer", "peers"], ["пир", "пира", "пиров"]);
+    let ru_found = |n: u32| plural(u64::from(n), ["", ""], ["найден", "найдено", "найдено"]);
     match e {
-        JournalEvent::TrackerAsked { host } => format!("Спрашиваем {host}"),
-        JournalEvent::TrackerAnswered { host, peers: n, swarm } => {
-            let said = format!("{host} ответил: {}", peers(*n));
-            match swarm {
-                Some((seeds, leechers)) => {
-                    format!("{said}. Всего раздают {seeds}, качают {leechers}")
-                }
-                None => said,
-            }
+        JournalEvent::TrackerAsked { host } => Lf!("Asking {host}", "Спрашиваем {host}"),
+        JournalEvent::TrackerAnswered { host, peers: n, swarm: None } => {
+            Lf!("{host} answered: {peers}", "{host} ответил: {peers}", peers = peers(*n))
         }
-        JournalEvent::TrackerWarned { host, text } => format!("{host} предупреждает: {text}"),
-        JournalEvent::TrackerFailed { host, error, .. } => format!("{host}: {error}"),
-        JournalEvent::DhtAsked { found: 0 } => "DHT: на этот раз никого".to_owned(),
-        JournalEvent::DhtAsked { found } => format!("DHT: {}", found_ru(*found)),
-        JournalEvent::DhtSearchStarted => "Поиск в DHT запущен вручную".to_owned(),
+        JournalEvent::TrackerAnswered { host, peers: n, swarm: Some((seeds, leechers)) } => Lf!(
+            "{host} answered: {peers}. In the swarm: {seeds} seeding, {leechers} downloading",
+            "{host} ответил: {peers}. Всего раздают {seeds}, качают {leechers}",
+            peers = peers(*n),
+        ),
+        JournalEvent::TrackerWarned { host, text } => {
+            Lf!("{host} warns: {text}", "{host} предупреждает: {text}")
+        }
+        // A tracker's failure reads as in the Trackers tab and in the torrent's own state.
+        JournalEvent::TrackerFailed { host, error, .. } => human_error(&format!("{host} · {error}")),
+        JournalEvent::DhtAsked { found: 0 } => {
+            L("DHT: no peers this time", "DHT: на этот раз никого").to_owned()
+        }
+        JournalEvent::DhtAsked { found } => {
+            Lf!("DHT: {peers} found", "DHT: {ru_found} {peers}", peers = peers(*found), ru_found = ru_found(*found))
+        }
+        JournalEvent::LooksForPeers { bps: 0, share } => Lf!(
+            "Receiving nothing, and its share is {share}: looking for more peers",
+            "Ничего не приходит, а её доля {share}: ищем ещё пиров",
+            share = speed(*share),
+        ),
+        JournalEvent::LooksForPeers { bps, share } => Lf!(
+            "Slower than its share ({now} of {share}): looking for more peers",
+            "Медленнее своей доли ({now} из {share}): ищем ещё пиров",
+            now = speed(*bps),
+            share = speed(*share),
+        ),
+        JournalEvent::DhtSearchStarted => {
+            L("DHT search started by hand", "Поиск в DHT запущен вручную").to_owned()
+        }
         JournalEvent::DhtSearchEnded { found: 0, .. } => {
-            "Поиск в DHT закончен: никого не нашли".to_owned()
+            L("DHT search finished: no peers found", "Поиск в DHT закончен: никого не нашли").to_owned()
         }
-        JournalEvent::DhtSearchEnded { found, new } => {
-            format!("Поиск в DHT закончен: {}, из них новых {new}", found_ru(*found))
-        }
+        JournalEvent::DhtSearchEnded { found, new } => Lf!(
+            "DHT search finished: {peers} found, {new} new",
+            "Поиск в DHT закончен: {ru_found} {peers}, из них новых {new}",
+            peers = peers(*found),
+            ru_found = ru_found(*found),
+        ),
         JournalEvent::PeerConnected { incoming, over, encrypted } => format!(
             "{}, {}{}",
-            if *incoming { "Подключился к нам" } else { "Подключились к нему" },
+            if *incoming {
+                L("Connected: incoming", "Подключился к нам")
+            } else {
+                L("Connected: outgoing", "Подключились к нему")
+            },
             over.name(),
-            if *encrypted { ", с шифрованием" } else { "" }
+            if *encrypted { L(", encrypted", ", с шифрованием") } else { "" }
         ),
-        JournalEvent::PeerClient { name } => format!("Клиент: {name}"),
-        JournalEvent::PeerLeft { why } => format!("Отключились: {}", end_ru(why)),
-        JournalEvent::PeerNotReached { why } => format!("Не удалось подключиться: {}", end_ru(why)),
-        JournalEvent::PeerBanned { incoming: true } => {
-            "Заблокированный адрес просился к нам: отказали".to_owned()
+        JournalEvent::PeerClient { name } => Lf!("Client: {name}", "Клиент: {name}"),
+        JournalEvent::PeerLeft { why } => {
+            Lf!("Disconnected: {why}", "Отключились: {why}", why = end(why))
         }
-        JournalEvent::PeerBanned { incoming: false } => {
-            "Адрес заблокирован: не подключаемся к нему".to_owned()
+        JournalEvent::PeerNotReached { why } => {
+            Lf!("Could not connect: {why}", "Не удалось подключиться: {why}", why = end(why))
         }
-        JournalEvent::PeerDistrusted => {
-            "Снова и снова шлёт испорченное: не общаемся с ним до перезапуска BoltTorrent".to_owned()
-        }
-        JournalEvent::PieceBad { piece, mixed: false } => {
-            format!("Прислал испорченный кусок {piece}: качаем его заново")
-        }
-        JournalEvent::PieceBad { piece, mixed: true } => {
-            format!("Кусок {piece}, собранный от нескольких пиров, испорчен: качаем его заново")
-        }
-        JournalEvent::Started => "Раздача запущена".to_owned(),
-        JournalEvent::Stopped { peers: 0 } => "Раздача остановлена".to_owned(),
-        JournalEvent::Stopped { peers: n } => {
-            format!("Раздача остановлена: отключили {}", peers_acc(*n))
-        }
-        JournalEvent::FilesChecked { have, total } if have >= total => {
-            format!("Файлы проверены: всё на месте ({})", bytes(*total))
-        }
-        JournalEvent::FilesChecked { have, total } => format!(
-            "Файлы проверены: есть {}\u{a0}%, не хватает {}",
-            share(*have, *total),
-            bytes(total - have)
+        JournalEvent::PeerBanned { incoming: true } => L(
+            "A banned address tried to connect: refused",
+            "Заблокированный адрес просился к нам: отказали",
+        )
+        .to_owned(),
+        JournalEvent::PeerBanned { incoming: false } => L(
+            "The address is banned: not connecting to it",
+            "Адрес заблокирован: не подключаемся к нему",
+        )
+        .to_owned(),
+        JournalEvent::PeerDistrusted => L(
+            "Keeps sending bad data: refused until BoltTorrent restarts",
+            "Снова и снова шлёт испорченное: не общаемся с ним до перезапуска BoltTorrent",
+        )
+        .to_owned(),
+        JournalEvent::PieceBad { piece, mixed: false } => Lf!(
+            "Piece {piece} from this peer is damaged: downloading it again",
+            "Прислал испорченный кусок {piece}: качаем его заново",
         ),
-        JournalEvent::FilesMoved { files: None, to } => format!("Файлы перенесены в {to}"),
-        JournalEvent::FilesMoved { files: Some(n), to } => format!(
-            "{} {to}",
-            match n {
-                1 => "Готовый файл перенесён в".to_owned(),
-                n => format!(
-                    "Перенесены готовые файлы ({n}) в"
-                ),
-            }
+        JournalEvent::PieceBad { piece, mixed: true } => Lf!(
+            "Piece {piece}, put together from several peers, is damaged: downloading it again",
+            "Кусок {piece}, собранный от нескольких пиров, испорчен: качаем его заново",
         ),
+        JournalEvent::Started => L("Started", "Раздача запущена").to_owned(),
+        JournalEvent::Stopped { peers: 0 } => L("Stopped", "Раздача остановлена").to_owned(),
+        JournalEvent::Stopped { peers: n } => Lf!(
+            "Stopped: {peers} disconnected",
+            "Раздача остановлена: отключили {peers}",
+            peers = count(u64::from(*n), ["peer", "peers"], ["пира", "пиров", "пиров"]),
+        ),
+        JournalEvent::FilesChecked { have, total } if have >= total => Lf!(
+            "Files checked: everything is here ({size})",
+            "Файлы проверены: всё на месте ({size})",
+            size = bytes(*total),
+        ),
+        JournalEvent::FilesChecked { have, total } => Lf!(
+            "Files checked: {share} is here, {size} missing",
+            "Файлы проверены: есть {share}, не хватает {size}",
+            share = share(*have, *total),
+            size = bytes(total - have),
+        ),
+        JournalEvent::FilesMoved { files: None, to } => Lf!("Files moved to {to}", "Файлы перенесены в {to}"),
+        JournalEvent::FilesMoved { files: Some(1), to } => {
+            Lf!("1 finished file moved to {to}", "Готовый файл перенесён в {to}")
+        }
+        JournalEvent::FilesMoved { files: Some(n), to } => {
+            Lf!("{n} finished files moved to {to}", "Перенесены готовые файлы ({n}) в {to}")
+        }
         // Every one of the engine's comes as `LogEvent::Engine`; one it has no code for keeps
         // its text.
         JournalEvent::App { text, .. } => engine_text(text),
     }
 }
 
-/// "найден 1 пир", "найдено 23 пира".
-fn found_ru(n: u32) -> String {
-    let n = u64::from(n);
-    let verb = count(n, ["", ""], ["найден", "найдено", "найдено"]);
-    let verb = verb.split_once(' ').map_or("", |(_, verb)| verb);
-    format!("{verb} {}", count(n, ["", ""], ["пир", "пира", "пиров"]))
-}
-
-/// "отключили 1 пира", "отключили 5 пиров".
-fn peers_acc(n: u32) -> String {
-    count(u64::from(n), ["", ""], ["пира", "пиров", "пиров"])
-}
-
-fn end_ru(why: &PeerEnd) -> String {
+fn end(why: &PeerEnd) -> String {
     match why {
-        PeerEnd::Closed => "пир закрыл соединение",
-        PeerEnd::Reset => "соединение оборвалось",
-        PeerEnd::TimedOut => "нет ответа",
-        PeerEnd::Refused => "в соединении отказано",
-        PeerEnd::Unreachable => "до адреса не добраться",
-        PeerEnd::NothingToShare => "друг от друга больше ничего не нужно",
-        PeerEnd::Banned => "адрес заблокирован",
-        PeerEnd::OtherTorrent => "у пира нет этой раздачи",
-        PeerEnd::Ourselves => "это сам BoltTorrent",
-        PeerEnd::Stopped => "раздача остановлена",
-        PeerEnd::BadData => "прислал испорченные данные",
-        PeerEnd::Protocol => "пир прислал то, чего клиенты не шлют",
+        PeerEnd::Closed => L("the peer closed the connection", "пир закрыл соединение"),
+        PeerEnd::Reset => L("the connection was lost", "соединение оборвалось"),
+        PeerEnd::TimedOut => L("no answer in time", "нет ответа"),
+        PeerEnd::Refused => L("the connection was refused", "в соединении отказано"),
+        PeerEnd::Unreachable => L("the address cannot be reached", "до адреса не добраться"),
+        PeerEnd::NothingToShare => {
+            L("neither side needs anything from the other", "друг от друга больше ничего не нужно")
+        }
+        PeerEnd::Banned => L("the address is banned or blocked", "адрес заблокирован"),
+        PeerEnd::OtherTorrent => L("the peer does not have this torrent", "у пира нет этой раздачи"),
+        PeerEnd::Ourselves => L("it is this BoltTorrent itself", "это сам BoltTorrent"),
+        PeerEnd::Stopped => L("the torrent was stopped", "раздача остановлена"),
+        PeerEnd::BadData => L("it sent bad data", "прислал испорченные данные"),
+        PeerEnd::Protocol => {
+            L("the peer sent something no client should", "пир прислал то, чего клиенты не шлют")
+        }
         PeerEnd::Other(text) => return engine_text(text),
     }
     .to_owned()
@@ -161,7 +167,7 @@ mod tests {
     use super::*;
     use crate::{
         api::JournalWire,
-        i18n::{TEST_LOCK, set_lang},
+        i18n::{Lang, TEST_LOCK, set_lang},
     };
 
     /// One of every kind, with both of its shapes where it has two.
@@ -196,6 +202,8 @@ mod tests {
             JournalEvent::FilesMoved { files: None, to: "D:\\Films".into() },
             JournalEvent::FilesMoved { files: Some(1), to: "D:\\Films".into() },
             JournalEvent::FilesMoved { files: Some(3), to: "D:\\Films".into() },
+            JournalEvent::LooksForPeers { bps: 800 * 1024, share: 3 << 20 },
+            JournalEvent::LooksForPeers { bps: 0, share: 3 << 20 },
         ]
     }
 

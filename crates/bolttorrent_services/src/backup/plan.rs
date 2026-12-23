@@ -209,6 +209,7 @@ impl Planner<'_, '_> {
         for (key, of) in [
             ("move_completed_to", FolderOf::Completed),
             ("incomplete_folder", FolderOf::Incomplete),
+            ("parts_folder", FolderOf::Parts),
         ] {
             self.folder_of(&mut settings, key, of);
         }
@@ -500,6 +501,7 @@ impl Planner<'_, '_> {
         let mut all = here.clone();
         let mut needed = false;
         for mut one in list {
+            one.take_key();
             let url = one.url.trim().to_ascii_lowercase();
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 continue;
@@ -758,9 +760,10 @@ impl Planner<'_, '_> {
         let mut bad = Vec::new();
         let mut air = 0;
         for text in list {
+            // As bytes, as the store reads its list: the reading of a torrent is compiled once then.
             let read = serde_json::from_str::<One>(text.get())
                 .map_err(anyhow::Error::from)
-                .and_then(|one| Ok((serde_json::from_str::<Seed>(one.seed.get())?, one.torrent)));
+                .and_then(|one| Ok((serde_json::from_slice::<Seed>(one.seed.get().as_bytes())?, one.torrent)));
             let (seed, torrent) = match read {
                 Ok(read) => read,
                 Err(e) => {

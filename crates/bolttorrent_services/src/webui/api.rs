@@ -21,6 +21,9 @@ use super::{
 };
 use crate::state::AppState;
 
+/// How long the answer to a command waits for the engine to have done it (`Ctx::accepted`).
+const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// An error reply: qBittorrent's status code and a short text.
 #[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
@@ -78,7 +81,7 @@ impl Ctx<'_> {
             .to_ascii_lowercase();
         self.state
             .engine
-            .snapshot()
+            .torrents_snapshot()
             .torrents
             .iter()
             .find(|t| t.info_hash.eq_ignore_ascii_case(&hash))
@@ -94,7 +97,7 @@ impl Ctx<'_> {
             .or_else(|| self.p.get("hash"))
             .or_else(|| self.p.get("ids"))
             .ok_or_else(|| bad("Missing required parameter: 'hashes'"))?;
-        let snap = self.state.engine.snapshot();
+        let snap = self.state.engine.torrents_snapshot();
         if raw.trim().eq_ignore_ascii_case("all") || raw.trim() == "*" {
             return Ok((
                 snap.torrents.iter().map(|t| t.info_hash.clone()).collect(),
@@ -121,6 +124,31 @@ impl Ctx<'_> {
             Some((_, why)) if !all => Err(anyhow::anyhow!(why).into()),
             _ => Ok(Reply::ok()),
         }
+    }
+
+    /// The answer to a command the engine may come to only after what it is doing (issue #50): what
+    /// it did when that is known soon, otherwise that it is taken. It goes on without its caller;
+    /// `bolttorrent_asked` of `torrents/info` says so until it begins, and a refusal that comes
+    /// later goes to the log.
+    pub async fn accepted(
+        all: bool,
+        work: impl Future<Output = anyhow::Result<Batch>> + Send + 'static,
+    ) -> ApiResult {
+        let mut work = Box::pin(work);
+        if let Ok(done) = tokio::time::timeout(ACCEPT_WAIT, &mut work).await {
+            return Self::answer(all, done?);
+        }
+        tokio::spawn(async move {
+            match work.await {
+                Ok(batch) => {
+                    for (hash, why) in batch.failed.iter().chain(&batch.left) {
+                        tracing::warn!("A command of the Web API was not done to {hash}: {why}");
+                    }
+                }
+                Err(e) => tracing::warn!("A command of the Web API was not done: {e:#}"),
+            }
+        });
+        Ok(Reply::ok())
     }
 
     /// Runs `f` for each torrent of `hashes`. With `all`, a torrent that refuses is skipped;
@@ -184,6 +212,8 @@ const POST_ONLY: &[&str] = &[
     "torrents/bottomPrio",
     "torrents/filePrio",
     "torrents/deleteFiles",
+    "torrents/recheckFiles",
+    "torrents/stopRecheckFiles",
     "torrents/setDownloadLimit",
     "torrents/setShareLimits",
     "torrents/setUploadLimit",
@@ -378,7 +408,7 @@ async fn auth_call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
 pub fn categories_json(state: &AppState) -> Map<String, Value> {
     state
         .engine
-        .snapshot()
+        .torrents_snapshot()
         .settings
         .categories
         .iter()
@@ -430,7 +460,7 @@ fn category_json(c: &bolttorrent_core::Category) -> Value {
 /// Every tag: those created through the WebAPI and those in use.
 pub fn all_tags(state: &AppState) -> Vec<String> {
     let mut tags = state.webui.tags.lock().clone();
-    for t in &state.engine.snapshot().torrents {
+    for t in &state.engine.torrents_snapshot().torrents {
         for tag in &t.tags {
             if !tags.iter().any(|x| x == tag) {
                 tags.push(tag.clone());
@@ -443,7 +473,7 @@ pub fn all_tags(state: &AppState) -> Vec<String> {
 
 /// (upload, download) limits in effect, bytes per second; 0 = none.
 pub fn global_limits(state: &AppState) -> (u64, u64, bool) {
-    let snap = state.engine.snapshot();
+    let snap = state.engine.torrents_snapshot();
     let s = &snap.settings;
     let quiet = s.speed_mode == SpeedMode::Quiet;
     let (up, down) = if quiet {
@@ -458,7 +488,7 @@ pub fn global_limits(state: &AppState) -> (u64, u64, bool) {
 /// (upload, download) limits of Quiet mode as they act, KiB/s, also while none is set: then the
 /// upload is held to config.toml's `quiet_upload_kib` and the download to its usual limit.
 pub fn quiet_limits(state: &AppState) -> (Option<u32>, Option<u32>) {
-    let snap = state.engine.snapshot();
+    let snap = state.engine.torrents_snapshot();
     let s = &snap.settings;
     let some = |k: Option<u32>| k.filter(|&k| k > 0);
     let up = s.alt.up_kib.unwrap_or_else(|| {
@@ -470,7 +500,7 @@ pub fn quiet_limits(state: &AppState) -> (Option<u32>, Option<u32>) {
 
 /// The status bar data (`transfer/info`, `server_state`).
 pub fn server_state(state: &AppState) -> Map<String, Value> {
-    let snap = state.engine.snapshot();
+    let snap = state.engine.torrents_snapshot();
     let stats = state.engine.session_stats();
     let (up_limit, down_limit, quiet) = global_limits(state);
     let (days, archive) = state.engine.daily();
@@ -649,7 +679,7 @@ type Infos = HashMap<String, Arc<qb::StaticInfo>>;
 
 /// Every torrent as qBittorrent shows it, by hash; also updates `last_activity`.
 pub fn torrents_map(state: &AppState) -> Map<String, Value> {
-    let snap = state.engine.snapshot();
+    let snap = state.engine.torrents_snapshot();
     let infos = qb::static_infos(state, &snap.torrents);
     list_json(&snap.torrents, &infos, &mut state.webui.activity.lock(), qb::unix_now())
 }
@@ -693,7 +723,7 @@ fn trackers_map(torrents: &[TorrentRow], infos: &Infos) -> Map<String, Value> {
 }
 
 fn main_data(state: &AppState) -> Value {
-    let snap = state.engine.snapshot();
+    let snap = state.engine.torrents_snapshot();
     let infos = qb::static_infos(state, &snap.torrents);
     let now = qb::unix_now();
     json!({
@@ -916,11 +946,15 @@ fn flag_desc(flag: &str) -> Option<&'static str> {
 
 fn peers_data(state: &Arc<AppState>, t: &TorrentRow) -> Value {
     let mut peers = Map::new();
+    let mut reconnecting = Map::new();
     // With the country and host name when Settings ask for them, as the window shows them.
     let services = crate::Services {
         state: state.clone(),
     };
     for p in services.peers(&t.info_hash).unwrap_or_default() {
+        if let Some(secs) = p.reconnect_in {
+            reconnecting.insert(p.addr.clone(), json!(secs));
+        }
         if p.state != "live" {
             continue;
         }
@@ -955,8 +989,12 @@ fn peers_data(state: &Arc<AppState>, t: &TorrentRow) -> Value {
             }),
         );
     }
-    json!({ "peers": peers, "show_flags": true })
+    json!({ "peers": peers, "show_flags": true, RECONNECTING: reconnecting })
 }
+
+/// Issue #51: the peers that dropped off and are called back, with the seconds left. Beside
+/// qBittorrent's `peers`, whose clients take everyone in it for connected.
+const RECONNECTING: &str = "bolttorrent_reconnecting";
 
 fn peers_delta(old: &Value, new: &Value) -> Map<String, Value> {
     let mut out = Map::new();
@@ -968,6 +1006,8 @@ fn peers_delta(old: &Value, new: &Value) -> Map<String, Value> {
         out.insert("peers_removed".into(), Value::Array(removed));
     }
     out.insert("show_flags".into(), json!(true));
+    // Whole each time: every number in it changes with every second.
+    out.insert(RECONNECTING.into(), new.get(RECONNECTING).cloned().unwrap_or_default());
     out
 }
 
@@ -1002,7 +1042,7 @@ pub fn to_kib(bytes: i64) -> Option<u32> {
 
 async fn transfer_call(ctx: &Ctx<'_>, name: &str) -> ApiResult {
     let engine = &ctx.state.engine;
-    let snap = engine.snapshot();
+    let snap = engine.torrents_snapshot();
     let s = &snap.settings;
     let quiet = s.speed_mode == SpeedMode::Quiet;
     match name {
@@ -1030,6 +1070,7 @@ async fn transfer_call(ctx: &Ctx<'_>, name: &str) -> ApiResult {
             Ok(Reply::json(&out))
         }
         "speedLimitsMode" => Ok(Reply::text(StatusCode::OK, if quiet { "1" } else { "0" })),
+        "speedHistory" => Ok(Reply::json(&super::look::speed_history(ctx.state))),
         "toggleSpeedLimitsMode" => {
             engine
                 .set_speed_mode(if quiet {
@@ -1195,7 +1236,7 @@ fn log_call(ctx: &Ctx, name: &str) -> ApiResult {
 fn torrent_log(ctx: &Ctx, last: i64) -> ApiResult {
     use bolttorrent_core::{JournalEvent, JournalFilter, JournalLevel, LogEvent};
     let info_hash = match ctx.p.text("hash") {
-        Some(_) => Some(ctx.torrent()?.info_hash),
+        Some(_) => Some(ctx.torrent()?.info_hash.clone()),
         None => None,
     };
     let on = |k: &str| ctx.p.bool(k).unwrap_or(true);
@@ -1242,6 +1283,19 @@ mod tests {
     use bolttorrent_core::{Kind, SeedState, TrackerRow};
 
     use super::*;
+
+    /// Issue #51: who is called back comes whole with every answer, and leaves with the last one.
+    #[test]
+    fn the_peers_called_back_are_told_beside_the_connected() {
+        let peers = json!({ "1.2.3.4:5": { "ip": "1.2.3.4" } });
+        let full = |calls: Value| json!({ "peers": peers, "show_flags": true, RECONNECTING: calls });
+        let calls = json!({ "5.6.7.8:9": 40 });
+        let delta = peers_delta(&full(json!({})), &full(calls.clone()));
+        assert_eq!(delta.get(RECONNECTING), Some(&calls));
+        assert!(!delta.contains_key("peers"), "nobody new is connected");
+        let delta = peers_delta(&full(calls), &full(json!({})));
+        assert_eq!(delta.get(RECONNECTING), Some(&json!({})));
+    }
 
     /// A long start as remote clients see it (issue #12): its step, how far it got, the time
     /// left, the torrent it is at and where the torrents are.
@@ -1316,8 +1370,12 @@ mod tests {
             (0..N)
                 .map(|i| {
                     let mut t = TorrentRow {
-                        info_hash: format!("{i:040x}"),
-                        name: format!("Torrent number {i}"),
+                        record: bolttorrent_core::TorrentRecord {
+                            info_hash: format!("{i:040x}"),
+                            name: format!("Torrent number {i}"),
+                            ..Default::default()
+                        }
+                        .into(),
                         added_unix: NOW - 1_000_000 + i as u64,
                         total_bytes: 1000,
                         selected_bytes: 1000,
@@ -1347,6 +1405,7 @@ mod tests {
                                     contacted: true,
                                     updating: false,
                                     warning: None,
+                                    sent_peers: None,
                                 }];
                             }
                         }

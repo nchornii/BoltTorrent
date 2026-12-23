@@ -152,6 +152,11 @@ impl PeerNet {
     }
 }
 
+/// The stand-in address of a peer known by its `.b32.i2p` name ([`b32_of`]).
+pub fn addr_of_b32(name: &str) -> Option<SocketAddr> {
+    i2p_sam::addr::remember_hash(i2p_sam::hash_of_b32_name(name)?)
+}
+
 pub fn is_i2p_tracker(url: &Url) -> bool {
     url.host_str().is_some_and(is_i2p_host)
 }

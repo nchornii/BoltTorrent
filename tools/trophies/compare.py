@@ -23,7 +23,7 @@ def main(folder, out=None):
         key = os.path.basename(path)[:-4]
         a = LottieAnimation.from_data(gzip.open(path, "rb").read().decode())
         row = []
-        for t in (0, 37, 74, 111, 148):
+        for t in (0, 37, 74, 111, 148, 179):
             raw = np.fromfile(os.path.join(folder, f"{key}-{t}.bgra"), np.uint8).reshape(SIDE, SIDE, 4).astype(np.float32)
             ours = raw[..., 2::-1] * raw[..., 3:] / 255 + BG * (1 - raw[..., 3:] / 255)
             ref = np.asarray(a.render_pillow_frame(frame_num=t, width=SIDE, height=SIDE).convert("RGBA"), np.float32)

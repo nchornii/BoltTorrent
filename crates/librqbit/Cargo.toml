@@ -53,23 +53,19 @@ http.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["json", "socks", "stream", "default-tls"] }
 urlencoding.workspace = true
-byteorder.workspace = true
 bitvec.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
-size_format.workspace = true
 rand.workspace = true
 futures.workspace = true
 url = { workspace = true, features = ["serde"] }
 hex.workspace = true
 backon.workspace = true
 dashmap.workspace = true
-base64.workspace = true
 serde_with.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 bytes.workspace = true
 rlimit.workspace = true
-async-stream.workspace = true
 memmap2 = { workspace = true, optional = true }
 mime_guess.workspace = true
 tokio-socks.workspace = true
@@ -80,7 +76,6 @@ intervaltree.workspace = true
 async-compression = { workspace = true, features = ["tokio", "gzip"] }
 librqbit-utp = { workspace = true, features = ["export-metrics"] }
 librqbit-dualstack-sockets.workspace = true
-socket2.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
@@ -92,7 +87,7 @@ num-bigint.workspace = true
 nix = { workspace = true, features = ["uio"] }
 
 # Checking certificates without asking anybody past the adapter (`bound_net`).
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustls-native-certs = "0.8"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 

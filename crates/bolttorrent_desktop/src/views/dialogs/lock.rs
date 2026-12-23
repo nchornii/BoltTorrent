@@ -10,13 +10,14 @@ use gpui_kit::{
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     brand,
+    chrome::Corners as _,
     i18n::L,
     model::AppModel,
     theme,
     views::{
-        classic::caption_buttons,
         dialogs::{Btn, Size, btn, field_err, input_frame},
         session_ctl::{self, Held},
     },
@@ -138,8 +139,7 @@ impl Render for LockView {
         let card = div()
             .w(px(360.))
             .max_w_full()
-            .flex()
-            .flex_col()
+            .col()
             .items_center()
             .gap(px(14.))
             .child(brand::tile(44.))
@@ -154,13 +154,16 @@ impl Render for LockView {
             .child(
                 div()
                     .text_center()
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(18.))
+                    .text(13., 18.)
                     .text_color(p.text_2)
-                    .child(L(
-                        "Seeding and downloads go on. Enter the password to see the window.",
-                        "Раздача и загрузки идут. Введите пароль, чтобы открыть окно.",
-                    ))
+                    .child(div().child(L(
+                        "Downloads and seeding go on.",
+                        "Загрузка и раздача продолжаются.",
+                    )))
+                    .child(div().child(L(
+                        "Enter the password to open the window.",
+                        "Введите пароль, чтобы открыть окно.",
+                    )))
                     .when(waits, |d| {
                         d.child(div().child(L(
                             "What you opened waits for the password.",
@@ -177,11 +180,9 @@ impl Render for LockView {
             .child(
                 div()
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .row(8.)
                     .child(
-                        input_frame(focused, bad, &p).flex_1().min_w_0().child(
+                        input_frame(focused, bad, &p).rest().child(
                             Input::new(&input)
                                 .appearance(false)
                                 .bordered(false)
@@ -204,7 +205,18 @@ impl Render for LockView {
                         .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
                     ),
             )
-            .children(self.error.clone().map(|e| field_err(e, &p)));
+            .children(self.error.clone().map(|e| field_err(e, &p)))
+            // The usual reason a right password does not fit.
+            .when(window.capslock().on, |d| {
+                d.child(
+                    div()
+                        .row(6.)
+                        .text_size(theme::fs(12.))
+                        .text_color(p.text_2)
+                        .child(theme::svg_icon("info", 12., p.text_2))
+                        .child(L("Caps Lock is on", "Включён Caps Lock")),
+                )
+            });
         // The window stays a window under the lock: it can be dragged by its top and keeps
         // Windows' minimize, maximize and close (close hides it to the tray, as always); the
         // title bar itself, with its tabs and counts, stays covered.
@@ -222,13 +234,10 @@ impl Render for LockView {
                     .h_full()
                     .map(|d| crate::chrome::drag(d, window, cx)),
             )
-            .child(caption_buttons(&p, window.is_maximized()));
+            .child(crate::chrome::buttons(&p, window.is_maximized()));
         let page = div()
             .id("lock-screen")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .cover()
             .occlude()
             // Esc in the password box changes nothing under the lock (it used to close the
             // drawer or drop the selection of the hidden window).
@@ -243,9 +252,8 @@ impl Render for LockView {
                 }
             }))
             .bg(p.window_bg())
-            .flex()
-            .items_center()
-            .justify_center()
+            .window_corners(window)
+            .middle()
             .p(px(24.))
             .child(card)
             .child(top);

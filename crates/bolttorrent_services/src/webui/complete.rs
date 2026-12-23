@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    api::{ApiResult, Ctx, bad, conflict},
+    api::{ApiResult, Ctx, bad},
     http::Reply,
 };
 
@@ -60,9 +60,13 @@ pub async fn set(ctx: &mut Ctx<'_>) -> ApiResult {
     if ctx.p.bool("confirm") != Some(true) {
         return Err(bad(NEEDS_CONFIRM));
     }
-    let batch = ctx.state.engine.mark_complete(hashes, true).await?;
-    match batch.failed.first() {
-        Some((hash, why)) => Err(conflict(format!("{hash}: {why}"))),
-        None => Ok(Reply::ok()),
-    }
+    let work = ctx.state.engine.mark_complete(hashes, true);
+    Ctx::accepted(false, async move {
+        let mut batch = work.await?;
+        for (hash, why) in &mut batch.failed {
+            *why = format!("{hash}: {why}");
+        }
+        Ok(batch)
+    })
+    .await
 }

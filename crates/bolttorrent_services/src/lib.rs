@@ -1,49 +1,39 @@
 //! BoltTorrent app services shared by desktop windows.
 
-// The window in a browser takes the types and the rules from here; what does the work stays
-// on the server.
-#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports, unused_variables))]
-
 mod achievements;
 mod alerts;
-#[cfg(not(target_family = "wasm"))]
 mod automation;
 mod backup;
 pub mod behaviour;
 pub mod log_file;
-#[cfg(not(target_family = "wasm"))]
 mod commands;
-#[cfg(not(target_family = "wasm"))]
 mod content;
-#[cfg(not(target_family = "wasm"))]
 mod dpapi;
-#[cfg(not(target_family = "wasm"))]
 mod feed;
+mod find;
 mod files;
-#[cfg(not(target_family = "wasm"))]
 mod limits;
 mod logs;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod mailer;
-#[cfg(not(target_family = "wasm"))]
 mod netx;
-#[cfg(not(target_family = "wasm"))]
 mod i2p;
+pub mod launch;
 mod notify;
-#[cfg(not(target_family = "wasm"))]
 mod peerinfo;
-#[cfg(not(target_family = "wasm"))]
 mod pieces;
 pub mod plugins;
 mod qb_import;
+/// The title of a release taken apart, and an RSS rule made of it.
+pub mod release;
 /// A qBittorrent on another computer, driven through its WebAPI (issue #16).
 mod remote;
 /// The way of BoltTorrent's own web requests: straight, or the system proxy when asked.
 mod route;
-#[cfg(any(windows, target_os = "macos"))]
 mod power;
-#[cfg(not(target_family = "wasm"))]
 mod programs;
 mod rss;
 mod rss_match;
@@ -51,27 +41,23 @@ mod rss_qb;
 mod schedule;
 mod search;
 mod server;
+/// BoltTorrent without a window: `bolttorrent-server` and `bolttorrent --server` (issue #35).
+pub mod server_mode;
 mod state;
-#[cfg(not(target_family = "wasm"))]
 pub mod sys;
 pub mod update;
 #[cfg(test)]
 mod testserver;
-#[cfg(not(target_family = "wasm"))]
 mod watch;
 mod webui;
 /// Start with Windows, the .torrent / magnet handlers and the notification sender: shared with
 /// the installer (`bolttorrent-setup`), so they live in a crate of their own.
 use bolttorrent_winint as winint;
-#[cfg(not(target_family = "wasm"))]
 pub mod wire;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use bolttorrent_core::{Snapshot, TorrentRow};
-#[cfg(not(target_family = "wasm"))]
-use bolttorrent_core::Engine;
-#[cfg(not(target_family = "wasm"))]
+use bolttorrent_core::{Engine, Snapshot, TorrentRow};
 use tokio::{runtime::Handle, sync::broadcast};
 
 pub use achievements::{
@@ -82,8 +68,8 @@ pub use backup::{
     BackupChange, BackupDone, BackupLook, BackupMade, BackupNote, BackupPart, BackupParts,
     BackupService, BackupSource, BackupTake, FolderGap, FolderOf, OWN_WINDOW,
 };
-#[cfg(not(target_family = "wasm"))]
 pub use commands::TorrentExport;
+pub use find::{ARCHIVE, archive_on};
 pub use logs::{LogLine, Logging};
 pub use notify::{APP_ID, ICON_PNG, check_program, program_warning, set_notification_localizer};
 pub use plugins::{
@@ -92,21 +78,20 @@ pub use plugins::{
 };
 pub use qb_import::{QbImported, QbLook, QbLost};
 pub use remote::{
-    CertTrouble, RemoteAct, RemoteAdd, RemoteAdded, RemoteAuth, RemoteCan, RemoteCategory,
+    CertTrouble, Remote, RemoteAct, RemoteAdd, RemoteAdded, RemoteAuth, RemoteCan, RemoteCategory,
     RemoteCert, RemoteConnected, RemoteDetails, RemoteEdit, RemoteFault, RemoteFile, RemotePeer,
     RemotePriority, RemoteProps, RemoteQueue, RemoteServer, RemoteServerAct, RemoteStatus,
     RemoteTab, RemoteTorrent, RemoteTracker, RemoteTrackerState, RemoteTransfer, RemoteView,
     RemoteWay, RemotesCarried, normalize_url as remote_url, remote_way,
 };
-#[cfg(not(target_family = "wasm"))]
-pub use remote::Remote;
 pub use rss::{
-    FOLDER_SEP, FeedOp, MAX_MAX_ARTICLES, PreviewItem, RssOptions, clean_folder, rule_preview,
-    validate_expr,
+    FOLDER_SEP, FeedOp, MAX_MAX_ARTICLES, PreviewItem, RssOptions, clean_folder, link_hash,
+    rule_preview, validate_expr,
 };
 pub use rss::{NO_FEEDS, RssCarried, RssFeed, RssItem, Rule, validate_pattern};
 pub use rss_match::{
-    DEFAULT_SMART_FILTERS, matches_episode_filter, valid_episode_filter, validate_smart_filters,
+    DEFAULT_SMART_FILTERS, has_name as rule_has_name, matches_episode_filter,
+    name_of as rule_name_of, valid_episode_filter, validate_smart_filters, words_of as rule_words,
 };
 pub use rss_qb::{export as rules_to_qb, import as rules_from_qb};
 pub use schedule::{Schedule, ScheduleNow};
@@ -114,21 +99,21 @@ pub use search::{Found, Hit, Indexer, IndexerError};
 pub use server::is_media;
 pub use state::DEFAULT_DISK_GUARD_MIN_GB;
 pub use state::{
-    AfterDone, AppSettings, WindowKeys, merge_settings, saved_log_level, update_window_json,
+    AfterDone, AppSettings, RunMode, merge_settings, saved_log_level, update_window_json,
 };
-#[cfg(target_family = "wasm")]
-pub use state::{keep_window_json, renew_window_json};
-#[cfg(not(target_family = "wasm"))]
-pub use webui::{SearchProvider, WindowDoor, WindowFile};
 pub use webui::{
-    AddressChoice, DynDnsService, Engines, SearchCategory, SearchFuture, SearchRun,
+    AddressChoice, DynDnsService, Engines, SearchCategory, SearchFuture, SearchProvider, SearchRun,
     WebSearchPlugin, WebSearchResult, WebUiSettings,
     WebUiStatus,
     WebUiView,
 };
-pub use winint::{Assoc, quit};
+pub use winint::Assoc;
+/// Being asked to quit by the installer, on Linux by a signal or by the end of the session.
+#[cfg(target_os = "linux")]
+pub use linux::session as quit;
+#[cfg(not(target_os = "linux"))]
+pub use winint::quit;
 
-#[cfg(not(target_family = "wasm"))]
 use state::AppState;
 
 #[derive(Clone)]
@@ -159,27 +144,30 @@ pub enum ServiceEvent {
     Update(Box<update::UpdateView>),
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Shared application state. Background tasks use the supplied runtime for their lifetime.
 #[derive(Clone)]
 pub struct Services {
     state: Arc<AppState>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Services {
-    /// Settings are loaded from the engine's data directory. Background mode suppresses
-    /// desktop notifications, completion programs and changes to Windows integration.
+    /// Settings are loaded from the engine's data directory. Without a window (`RunMode::Server`,
+    /// `RunMode::Check`) there are no desktop notifications and no changes to Windows
+    /// integration; a check starts no programs either.
     pub fn new(
         engine: Arc<Engine>,
         rt: Handle,
         config_path: &Path,
         logging: Logging,
-        background: bool,
+        mode: RunMode,
     ) -> Self {
         Self {
-            state: Arc::new(AppState::new(engine, rt, config_path, background, logging)),
+            state: Arc::new(AppState::new(engine, rt, config_path, mode, logging)),
         }
+    }
+
+    pub fn mode(&self) -> RunMode {
+        self.state.mode
     }
 
     /// Starts the loopback listeners and background jobs. Call subscribe first to receive the
@@ -233,6 +221,10 @@ impl Services {
         self.state.engine.air_adapter()
     }
 
+    pub fn set_watched(&self, watched: bool) {
+        self.state.engine.set_watched(watched);
+    }
+
     pub fn content_hint(&self, torrent: &TorrentRow) -> &'static str {
         self.state.content_hint(torrent)
     }
@@ -252,12 +244,9 @@ impl Services {
 
     /// Saves the torrent list and stops the engine's sessions before the runtime is dropped.
     pub async fn shutdown(&self) {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            let monitor = self.state.power.lock().take();
-            if let Some(monitor) = monitor {
-                monitor.stop().await;
-            }
+        let monitor = self.state.power.lock().take();
+        if let Some(monitor) = monitor {
+            monitor.stop().await;
         }
         self.state.achievements.flush();
         // "Session shutdown timeout" (Advanced): None waits as long as closing takes.
@@ -272,7 +261,6 @@ impl Services {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn start_tasks(state: &Arc<AppState>) -> anyhow::Result<()> {
     let token = server::token();
     let (port, _) = server::start_player(state.clone(), token.clone()).await?;
@@ -292,8 +280,8 @@ async fn start_tasks(state: &Arc<AppState>) -> anyhow::Result<()> {
     automation::start(state);
     webui::sync(state).await;
     webui::start_jobs(state);
-    #[cfg(any(windows, target_os = "macos"))]
-    if !state.background && !cfg!(test) {
+    // A server keeps the computer awake and minds the free space as the window does.
+    if state.mode != RunMode::Check && !cfg!(test) {
         *state.power.lock() = Some(power::Monitor::start(state));
     }
 
@@ -324,7 +312,6 @@ async fn start_tasks(state: &Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Tells the engine the download folder, where downloads in automatic mode without a category
 /// folder go (it acts only when the folder changed).
 async fn sync_save_path(state: &Arc<AppState>) {
@@ -335,7 +322,6 @@ async fn sync_save_path(state: &Arc<AppState>) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// Called under settings_lock with the replacement port already bound.
 async fn replace_api(state: &Arc<AppState>, listener: Option<tokio::net::TcpListener>) {
     let old = state.api_task.lock().take();
@@ -375,7 +361,7 @@ mod tests {
             rt,
             &data.join("config.toml"),
             Logging::install("info"),
-            true,
+            RunMode::Check,
         )
     }
 
@@ -494,13 +480,14 @@ mod tests {
 
     #[tokio::test]
     async fn api_stays_up_on_unrelated_edits_and_a_busy_replacement_port() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use testserver::free_port;
         use tokio::net::{TcpListener, TcpStream};
         let data = tempfile::tempdir().unwrap();
         let services = offline(data.path());
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let spare = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = spare.local_addr().unwrap();
-        drop(spare);
+        let occupied = TcpListener::bind(("127.0.0.1", free_port())).await.unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
         let mut settings = services.app_settings();
         settings.api_enabled = true;
         settings.api_port = addr.port();
@@ -549,7 +536,7 @@ mod tests {
             rt,
             &data.path().join("config.toml"),
             Logging::install("info"),
-            true,
+            RunMode::Check,
         );
         let mut events = services.subscribe();
         services.start().await.unwrap();

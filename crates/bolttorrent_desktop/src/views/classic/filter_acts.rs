@@ -7,8 +7,8 @@ use gpui_kit::{Context, Pixels, Point, Window};
 
 use crate::{
     api::Torrent,
-    i18n::{L, Lang, lang},
-    views::list::{actions as row_actions, menu::can_force, sort::starts},
+    i18n::L,
+    views::list::{actions as row_actions, menu::can_force, sort::{pauses, starts}},
 };
 
 use super::{ClassicView, Pop};
@@ -33,7 +33,7 @@ pub(super) fn affected<'a>(list: &[&'a Torrent], act: FilterAct) -> Vec<&'a Torr
         .filter(|t| match act {
             FilterAct::Start => starts(t),
             FilterAct::ForceStart => can_force(t) && !t.forced,
-            FilterAct::Stop => !starts(t),
+            FilterAct::Stop => pauses(t),
             FilterAct::Remove => true,
         })
         .collect()
@@ -141,10 +141,7 @@ impl ClassicView {
         let n = |act| affected(&refs, act).len();
         let line = |en: &str, ru: &str, act: FilterAct| {
             let count = n(act);
-            let label = match lang() {
-                Lang::En => format!("{en} ({count})"),
-                Lang::Ru => format!("{ru} ({count})"),
-            };
+            let label = format!("{} ({count})", L(en, ru));
             let icon = match act {
                 FilterAct::Start => "play",
                 FilterAct::ForceStart => "fast-forward",

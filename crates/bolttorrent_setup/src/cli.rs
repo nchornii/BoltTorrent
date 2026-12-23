@@ -35,7 +35,7 @@ bolttorrent-setup: installs BoltTorrent for this Windows user (no administrator 
   --root <folder>                    a sandbox: files, a fake registry and fake shortcuts all
                                      inside this folder; nothing else on the computer is touched
   --verify                           check this setup's files against their checksum and list them
-  --lang en|ru, --theme dark|light   for this run
+  --lang en|ru|…, --theme dark|light   for this run (the languages: languages/)
   --offscreen --shot <png> --screen <name>
                                      a picture of a screen with sample data, the window off screen:
                                      welcome, options, ask, closing, progress, stop, done,
@@ -144,7 +144,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, String> {
             "--lang" => {
                 let v = value("--lang")?;
                 c.lang = Some(
-                    Lang::parse(&v.to_string_lossy()).ok_or("--lang wants en or ru")?,
+                    Lang::parse(&v.to_string_lossy()).ok_or("--lang wants en, ru or a language of languages/")?,
                 );
             }
             "--theme" => {

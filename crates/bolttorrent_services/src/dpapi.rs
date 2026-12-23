@@ -1,7 +1,8 @@
 //! Secrets kept on disk encrypted for the current Windows user (DPAPI, `CryptProtectData`): the
 //! SMTP password. Only the same user on the same computer can read them back; the files hold
 //! hex text, never the secret itself. On macOS the same with a key kept in the user's login
-//! keychain (`mac::secret_key`), on Linux with one in the data folder.
+//! keychain (`mac::secret_key`), on Linux with a key in a file only the user can read
+//! (`linux::secret`).
 
 use anyhow::{Context, bail};
 
@@ -115,11 +116,19 @@ fn take_blob(b: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB) 
     v
 }
 
-#[cfg(not(windows))]
+/// The key; `make` one when there is none, for a secret about to be saved.
+#[cfg(target_os = "macos")]
+fn secret_key(_make: bool) -> anyhow::Result<[u8; 32]> {
+    crate::mac::secret_key()
+}
+#[cfg(target_os = "linux")]
+use crate::linux::secret::key as secret_key;
+
+#[cfg(unix)]
 fn protect_bytes(plain: &[u8]) -> anyhow::Result<Vec<u8>> {
     use aws_lc_rs::aead;
     let failed = |_| anyhow::anyhow!("The password could not be encrypted");
-    let key = aead::RandomizedNonceKey::new(&aead::AES_256_GCM, &secret_key()?)
+    let key = aead::RandomizedNonceKey::new(&aead::AES_256_GCM, &secret_key(true)?)
         .map_err(failed)?;
     let mut sealed = plain.to_vec();
     let nonce = key
@@ -130,13 +139,17 @@ fn protect_bytes(plain: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn unprotect_bytes(blob: &[u8]) -> anyhow::Result<Vec<u8>> {
     use aws_lc_rs::aead;
-    let damaged = "The saved password is damaged, or was saved on another computer";
+    let damaged = if cfg!(target_os = "macos") {
+        "The saved password is damaged, or was saved on another Mac"
+    } else {
+        "The saved password is damaged, or was saved on another computer"
+    };
     let (nonce, sealed) = blob.split_at_checked(aead::NONCE_LEN).context(damaged)?;
     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok().context(damaged)?;
-    let key = aead::RandomizedNonceKey::new(&aead::AES_256_GCM, &secret_key()?)
+    let key = aead::RandomizedNonceKey::new(&aead::AES_256_GCM, &secret_key(false)?)
         .ok()
         .context(damaged)?;
     let mut sealed = sealed.to_vec();
@@ -147,46 +160,8 @@ fn unprotect_bytes(blob: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(plain.to_vec())
 }
 
-#[cfg(target_os = "macos")]
-use crate::mac::secret_key;
-
-/// Linux: a key of our own in the data folder, for the owner's eyes only. It keeps the passwords
-/// out of the settings files and their copies, not from whoever can read the whole folder.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn secret_key() -> anyhow::Result<[u8; 32]> {
-    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock();
-    let dir = bolttorrent_core::Config::default_dir();
-    let file = dir.join("secret.key");
-    match std::fs::read(&file) {
-        Ok(key) => {
-            return key
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("{} is damaged", file.display()));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("Could not read {}", file.display())),
-    }
-    let mut key = [0u8; 32];
-    aws_lc_rs::rand::fill(&mut key).map_err(|_| anyhow::anyhow!("No random numbers"))?;
-    std::fs::create_dir_all(&dir)?;
-    // Whole or not at all: half a key would lose every password.
-    let part = dir.join("secret.key.part");
-    let _ = std::fs::remove_file(&part);
-    let mut out = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&part)?;
-    out.write_all(&key)?;
-    out.sync_all()?;
-    std::fs::rename(&part, &file)?;
-    Ok(key)
-}
-
 /// What the encrypted text belongs to.
-#[cfg(not(windows))]
+#[cfg(unix)]
 const APP: &[u8] = crate::notify::APP_ID.as_bytes();
 
 #[cfg(test)]

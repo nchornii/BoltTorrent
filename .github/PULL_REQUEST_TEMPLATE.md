@@ -1,4 +1,5 @@
-<!-- The title says what is different for the user, in plain words. One pull request holds one change. -->
+<!-- The title says what is different for the user, in plain words. One pull request holds one change.
+Only a translation (a file of languages/)? Say which language it is and delete everything below. -->
 
 ## What changes for the user
 
@@ -18,7 +19,7 @@ on Windows and on a Mac. The commands: https://github.com/Piwqust/BoltTorrent/bl
 ## Before the review
 
 - [ ] What people will notice has a line under `## Next` in CHANGELOG.md and under `## Дальше` in CHANGELOG.ru.md (English in both is fine)
-- [ ] New texts of the window are in `L("English", "Русский")` (English in both is fine too)
+- [ ] New texts of the window are in `L("English", "Русский")` or `Lf!("… {n} …", "… {n} …")` (English in both is fine too)
 - [ ] It sends nothing new over the network, or I say here what it sends and where
 - [ ] I agree to the licence: GPL-3.0-or-later, or Apache-2.0 in the engine crates that come from rqbit ([more](https://github.com/Piwqust/BoltTorrent/blob/main/CONTRIBUTING.md#licence))
 

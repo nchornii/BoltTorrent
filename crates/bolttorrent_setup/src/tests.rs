@@ -11,7 +11,7 @@ use bolttorrent_winint::{self as winint, APP_ID, Assoc, reg::Reg};
 use crate::{
     Action, Event, Options, Request, SetupError,
     payload::{Payload, tests::make_setup},
-    perform, plan,
+    perform, plan::{self, Step},
     selfremove::{self, Start},
     state::{
         self, APP_EXE, CLASSIC_EXE, LEGACY_UNINSTALL, RECORD, SETUP_EXE, SHORTCUT, UNINSTALL_KEY,
@@ -371,7 +371,55 @@ fn update(b: &Bench) -> Request {
     let mut req = Request::new(Action::Install, crate::starting_options(&b.t.sys));
     req.close_wait = plan::CLOSE_WAIT_UPDATE;
     req.leave_wait = plan::LEAVE_WAIT_UPDATE;
+    req.unpack_first = true;
     req
+}
+
+/// The files are unpacked and checked while the old version still runs; it is closed right before they
+/// take their places. A setup somebody starts by hand closes it first, as before.
+#[test]
+fn an_update_unpacks_before_the_app_closes() {
+    let order = |b: &mut Bench, req: &Request| {
+        let v2 = b.v2.clone();
+        b.t.sys.paths.setup_exe = v2.clone();
+        let p = b.payload(&v2);
+        let mut steps = Vec::new();
+        crate::perform_update(&b.t.sys, Some(&p), req, &mut |e| {
+            if let Event::Step { step, .. } = e {
+                steps.push(step);
+            }
+        })
+        .unwrap();
+        let at = |s: Step| steps.iter().position(|x| *x == s).unwrap();
+        (at(Step::StageFiles), at(Step::CloseApp), at(Step::PlaceFiles))
+    };
+    let mut b = Bench::new();
+    b.install(&b.v1.clone(), Options::default()).unwrap();
+    let mut req = update(&b);
+    let (stage, close, place) = order(&mut b, &req);
+    assert!(stage < close && close < place);
+    let mut b = Bench::new();
+    b.install(&b.v1.clone(), Options::default()).unwrap();
+    req.unpack_first = false;
+    let (stage, close, _) = order(&mut b, &req);
+    assert!(close < stage);
+}
+
+/// With no room for the files the open BoltTorrent need not close at all.
+#[test]
+fn an_update_without_room_leaves_the_app_open() {
+    let mut b = Bench::new();
+    b.install(&b.v1.clone(), Options::default()).unwrap();
+    b.t.procs.add(508, &b.dir().join(APP_EXE), Behaviour::Listens);
+    b.t.fs.set_free(Some(1000));
+    let req = update(&b);
+    let v2 = b.v2.clone();
+    let r = b.run(&v2, &req);
+    assert!(matches!(r, Err(SetupError::NoSpace { .. })), "{r:?}");
+    assert_eq!(b.t.procs.log(), Vec::<String>::new(), "nobody was asked to close");
+    assert_eq!(b.read(APP_EXE), format!("app {V1}").repeat(1000));
+    let left = std::fs::read_dir(b.dir()).unwrap().flatten().map(|f| f.file_name());
+    assert!(!left.into_iter().any(|n| n.to_string_lossy().ends_with(".new")));
 }
 
 /// The app starts its update and quits. It takes a second or more to close, and talks to nobody

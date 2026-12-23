@@ -1,0 +1,206 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import Window from '../app/Window.astro';
+import Get from '../components/Get.astro';
+import Files from '../components/Files.astro';
+import { site } from '../data/site';
+import { jobs } from '../data/jobs';
+import { awards } from '../data/awards';
+import '../styles/home.css';
+
+const shelf = ['first_copy', 'rescuer', 'night_100', 'down_10t', 'last_seed', 'streak_30', 'crowd_100', 'copies_10000'].map((id) => awards.find((a) => a.id === id)!);
+const parts = [
+  { n: 1, t: 'The window', href: '/features/' },
+  { n: 2, t: 'The keys', href: '/keyboard/' },
+  { n: 3, t: 'The pieces', href: '/how-it-works/' },
+  { n: 4, t: 'The switch', href: '/vpn/' },
+  { n: 5, t: 'The forest', href: '/awards/' },
+  { n: 6, t: 'The bolt', href: '/brand/' },
+];
+---
+<Sheet>
+  <section class="tour" id="tour" aria-labelledby="h1">
+    <div class="stage">
+      <div class="view">
+        <div class="under"></div>
+        <div class="tour-win"><div class="glass">
+          <Window view="tablo" class="on" alt="BoltTorrent in the Tablo look: download speed with its graph, the queue, eight torrents in rows, and the details of one with its map of pieces" />
+          <Window view="files" lazy alt="The files of a video torrent at 7 percent, with a button that opens the playlist in a player" />
+          <Window view="rss" lazy alt="RSS feeds with new episodes, each with a Download button" />
+        </div></div>
+        <div class="over"></div>
+      </div>
+      <div class="hero">
+        <h1 id="h1">A <span class="hl" id="fast">fast</span> torrent client <br />for Windows, Mac <br />and Linux.</h1>
+        <div class="hero-get">
+          <p class="lead">Free, without ads and without an account. Here it is taken apart. Scroll, and the bolt holds it together.</p>
+          <Get />
+        </div>
+      </div>
+      <nav class="parts" aria-label="The parts of the program">
+        {parts.map((p) => <a class="part" href={p.href} data-part={p.n}><span><i>The </i>{p.t.slice(4)}</span></a>)}
+      </nav>
+      <div class="col">
+        <h2 class="vh">What the window tells you</h2>
+        <p class="say">It tells you <a class="hl" href="#speed">how fast</a> things come in, <a class="hl" href="#queue">when they will be done</a> and <a class="hl" href="#pieces">which pieces</a> are still on their way. A video <a class="hl" href="#play">plays before it is finished</a>. New episodes <a class="hl" href="#rss">fetch themselves</a> while you are away.</p>
+        <div class="notes" data-live>
+          <p>Drag across the graph to see which torrents moved how much.</p>
+          <p>Downloads and seeds each have a queue. Slow torrents are left out of it.</p>
+          <p>A map of the pieces you have, and of what your peers have.</p>
+          <p>The pieces the player needs come first, and you can seek.</p>
+          <p>Rules take wildcards, regex and episode filters.</p>
+        </div>
+      </div>
+      <div class="cut" aria-hidden="true"></div>
+    </div>
+    {['speed', 'queue', 'pieces', 'play', 'rss'].map((id) => <span class="stop" id={id}></span>)}
+  </section>
+
+  <section class="looks sheet" id="looks" aria-labelledby="h-looks">
+    <div class="cols">
+      <h2 class="ink" id="h-looks">One list, four ways to look at it.</h2>
+      <p class="ink lead">Tablo has big figures, a live graph and a panel of details. Classic has the menus, the sidebar and the dense table you know from qBittorrent. Both come light and dark. Move the point where they meet.</p>
+    </div>
+    <div class="four">
+      <button type="button" data-to="1,1">Tablo, light</button><button type="button" data-to="0,1">Classic, light</button>
+      <div class="pane">
+        <div class="panes">
+          <Window view="tablo" side="light" lazy alt="BoltTorrent in the Tablo look, light" />
+          <Window view="classic" side="light" lazy alt="The same window in the Classic look, light: menus, a toolbar, a sidebar of filters, a dense table and a details pane below" />
+          <Window view="tablo" side="dark" lazy alt="The same window in the Tablo look, dark" />
+          <Window view="classic" side="dark" lazy alt="The same window in the Classic look, dark" />
+        </div>
+        <button type="button" class="grip" aria-label="The point where the four looks meet. Move it with the arrow keys."><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 8v24M8 20h24M16 12l4-4 4 4M16 28l4 4 4-4M12 16l-4 4 4 4M28 16l4 4-4 4" /></svg></button>
+      </div>
+      <button type="button" data-to="1,0">Tablo, dark</button><button type="button" data-to="0,0">Classic, dark</button>
+    </div>
+  </section>
+
+  <section class="use sheet" id="use" aria-labelledby="h-use">
+    <div class="cols">
+      <h2 class="ink" id="h-use">Press a key.</h2>
+      <p class="ink lead">Seven everyday jobs, each shown in the window you will use. <span class="by-key">The keys 1 to 7 on your own keyboard work too.</span></p>
+      <div class="keys" role="tablist" aria-label="Everyday jobs">
+        {jobs.map((j, i) => (
+          <button class="key" type="button" role="tab" id={`key-${i}`} aria-controls={`job-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>
+            <span class="slot"><span class="cap"><small>{i + 1}</small><svg viewBox="0 0 40 40" aria-hidden="true"><path d={j.icon} /></svg></span></span>
+            <span class="name">{j.t}</span>
+          </button>
+        ))}
+      </div>
+      <div class="jobs">
+        {jobs.map((j, i) => <div class="job ink" role="tabpanel" id={`job-${i}`} aria-labelledby={`key-${i}`} hidden={i !== 0}><h3>{j.t}</h3><p>{j.d}</p><p><a class="more" href={j.href}>More about it</a></p></div>)}
+      </div>
+      <div class="job-pics">
+        {jobs.map((j, i) => {
+          const [x, y, w] = j.crop, h = w / 1.6, pc = (v: number, of: number) => `${((v / of) * 100).toFixed(3)}%`;
+          return <div class:list={['job-pic', i === 0 && 'on']} data-part={j.part} data-wide={w}>
+            <div class="job-in" style={`width:${pc(1682, w)};left:${pc(-x, w)};top:${pc(-y, h)}`}>
+              <Window view={j.view} alt={j.alt} lazy="wait" />
+            </div>
+          </div>;
+        })}
+      </div>
+    </div>
+  </section>
+
+  <section class="pieces" id="swarm" aria-labelledby="h-pieces">
+    <div class="pin">
+      <div class="pieces-fig"></div>
+      <div class="pieces-text">
+        <h2 id="h-pieces">A torrent travels <br />in pieces.</h2>
+        <ol class="pieces-steps">
+          <li>You drop in a torrent or paste a magnet link. The file in this drawing is cut into 333 pieces, and you have none of them.</li>
+          <li>The pieces come from people who already have them, several at once. Not one of these nine peers has the whole file. Together they do.</li>
+          <li>BoltTorrent checks each piece, puts it in its place and passes it on.</li>
+        </ol>
+      </div>
+      <p class="pieces-count" data-live><span class="pieces-of">Pieces you have, of 333</span><span class="huge pieces-n">0</span></p>
+      <ul class="legend" data-live>
+        <li><i class="sw had"></i>What a peer had before you came</li>
+        <li><i class="sw got"></i>What you have, and what you passed on</li>
+        <li class="pieces-who">Point at a peer to see which pieces it gave you.</li>
+        <li><a class="more" href="/how-it-works/">Run a swarm yourself</a></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="ways" id="ways" aria-labelledby="h-ways">
+    <h2 id="h-ways">Seed <span class="hl via lit">through your VPN</span> <br />or <span class="hl none">not at all</span>.</h2>
+    <div class="cols">
+      <div class="ways-do ink">
+        <button type="button" class="btn" id="plug">Take the adapter away</button>
+        <p class="note" aria-live="polite" id="plug-state" data-live>Your releases go out through the adapter only.</p>
+      </div>
+      <p class="ink">An extra for people who publish torrents. It stays off, and out of sight, until you want it. Downloads run apart from it and never notice.</p>
+      <p class="ink"><a class="more" href="/vpn/">Throw the switch yourself</a></p>
+    </div>
+  </section>
+
+  <section class="grow" id="grow" aria-labelledby="h-grow">
+    <canvas aria-hidden="true"></canvas>
+    <div class="cols">
+      <div class="grow-text">
+        <h2 id="h-grow">Share it and it grows.</h2>
+        <p>BoltTorrent counts the whole copies you give away. A torrent starts as a sprout, and its details say what comes next and roughly when. In this forest every tree is one copy.</p>
+      </div>
+      <div class="grow-now" data-live><p class="drums huge" aria-hidden="true"></p><p class="rank-now" aria-hidden="true">Sprout</p></div>
+    </div>
+    <div class="grow-rule"><div class="ranks"></div><div class="rule"></div></div>
+  </section>
+
+  <section class="cups sheet" id="cups" aria-labelledby="h-cups">
+    <div class="cols">
+      <h2 class="ink" id="h-cups">64 awards, 19&nbsp;of them secret.</h2>
+      <p class="ink lead">Counted from what the client really did. Point at one to see it move, or <a href="/awards/">open the whole cabinet</a>.</p>
+      <ul>
+        {shelf.map((a) => <li><a href={`/awards/#${a.id}`} data-film={a.id}><span class="film"><img src={`/trophies/${a.id}.webp`} alt="" width="320" height="320" loading="lazy" /></span><b>{a.name}</b><span>{a.how}</span></a></li>)}
+      </ul>
+    </div>
+  </section>
+
+  <section class="plain sheet" id="facts" aria-labelledby="h-facts">
+    <div class="cols">
+      <h2 class="ink" id="h-facts">No telemetry. <br />No ads. <br />No account.</h2>
+      <dl class="facts">
+        <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit, with Direct3D 11. A Mac with macOS 13 or later. Linux from Ubuntu 20.04, Debian 12 or RHEL 8 on, x86-64 or 64-bit ARM.</dd></div>
+        <div><dt>Calls home</dt><dd>It asks GitHub twice a day whether a new version is out. You can switch that off. <a href="/help/#talks">Everything it talks to</a></dd></div>
+        <div><dt>Engine</dt><dd>A fork of rqbit, in Rust. The window is drawn on the GPU, so a list of thousands stays quick.</dd></div>
+        <div><dt>Compatible with</dt><dd>qBittorrent 5.3.1: its Web UI, its WebAPI v2, its search plugins and its RSS rules.</dd></div>
+        <div><dt>Updates</dt><dd>Signed. A new version goes in when it is in nobody’s way, and a file whose signature does not match is never run.</dd></div>
+        <div><dt>Languages</dt><dd>English, Russian, Portuguese of Brazil, Hungarian and Chinese.</dd></div>
+        <div><dt>Licence</dt><dd>GPL-3.0-or-later. <a href={site.repo}>Read it</a>, build it, change it, share what you changed.</dd></div>
+        <div><dt>On a server</dt><dd>Without a window, in Docker or as a plain program. You manage it from a browser. <a href="/features/#server">More about it</a></dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="last" aria-labelledby="h-get">
+    <h2 class="huge" id="h-get">Download</h2>
+    <Files />
+  </section>
+</Sheet>
+<script>
+  import { tour } from '../scripts/home/tour';
+  import { looks } from '../scripts/home/looks';
+  import { keys } from '../scripts/home/keys';
+  import { pieces } from '../scripts/home/pieces';
+  import { grow } from '../scripts/home/grow';
+  import { $, still } from '../scripts/util';
+  import { filmsOnPoint } from '../scripts/films';
+  import { t } from '../i18n/t';
+  tour($('#tour'));
+  setTimeout(() => $('#fast').classList.add('lit'), 900);
+  looks($('#looks')); keys($('#use')); pieces($('#swarm')); grow($('#grow')); filmsOnPoint($('#cups'));
+
+  // The marker takes one second to leave the first half of the sentence, because that is how long the seeding has.
+  const plug = $<HTMLButtonElement>('#plug'), state = $('#plug-state'), via = $('.via'), none = $('.none');
+  let away = false, wait = 0;
+  plug.addEventListener('click', () => {
+    away = !away; clearTimeout(wait);
+    plug.textContent = away ? t('Bring the adapter back') : t('Take the adapter away');
+    via.classList.toggle('lit', !away);
+    if (away) wait = window.setTimeout(() => { none.classList.add('lit'); state.textContent = t('Stopped. No announces, no connections. Downloads go on.'); }, still.matches ? 0 : 1000);
+    else { none.classList.remove('lit'); state.textContent = t('Your releases go out through the adapter only.'); }
+  });
+</script>

@@ -190,7 +190,7 @@ fn the_waiting_words_read_whole_in_the_status_column(cx: &mut TestAppContext) {
     let loads = |t: &Torrent| t.state == StateName::Loading;
     let waits = |t: &Torrent| t.check_waits();
     for (scenario, like, word) in [
-        (Scenario::Loading, loads as fn(&Torrent) -> bool, "Ещё не открыт"),
+        (Scenario::Loading, loads as fn(&Torrent) -> bool, "Ещё не открыта"),
         (Scenario::Checks, waits, "Ждёт проверки"),
         (Scenario::Checks, crate::present::check_paused, "Пауза проверки"),
     ] {
@@ -236,7 +236,8 @@ fn a_start_keeps_the_free_space_in_the_status_bar(cx: &mut TestAppContext) {
             let bar = w.cx.debug_bounds("cl-sb").unwrap();
             let free = w.cx.debug_bounds("cl-sb-free").unwrap();
             let conn = w.cx.debug_bounds("cl-sb-conn").unwrap();
-            assert!(free.right() <= bar.right() - px(11.), "{at}: {free:?} in {bar:?}");
+            // Its words end at the bar's padding; the place that takes the click is 6 px wider.
+            assert!(free.right() <= bar.right() - px(5.), "{at}: {free:?} in {bar:?}");
             assert!(conn.right() < free.left(), "{at}: {conn:?} before {free:?}");
             let st = w.read(|m| m.snap.as_ref().and_then(|s| s.startup.clone())).unwrap();
             let words = crate::present::startup_text(&st);

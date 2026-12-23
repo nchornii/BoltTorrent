@@ -1,7 +1,7 @@
 # Changelog
 
-What changes for you in each version. BoltTorrent shows the same list in **Settings → General →
-Updates** before you install a version. The list in Russian: [CHANGELOG.ru.md](CHANGELOG.ru.md).
+What changes for you in each version. BoltTorrent shows the same list in the window of a newer version,
+and at any time in **What's new**. The list in Russian: [CHANGELOG.ru.md](CHANGELOG.ru.md).
 
 <!-- One "## X.Y.Z — YYYY-MM-DD" per version, newest first, with plain "- " items: one change each,
 in the words of the person using BoltTorrent. What is not released yet stands under "## Next", written in the
@@ -9,18 +9,330 @@ commit that makes the change; tools/release.ps1 gives it the version and the dat
 its cover and a link to its story (docs/releases), then the items under "###" headings. bolttorrent-sign puts the
 items into the signed update file. -->
 
-## Next
+## 2.8.0 — 2026-12-23
 
-### New
+![BoltTorrent 2.8: at home everywhere](docs/media/releases/2.8.0/cover.png)
 
-- BoltTorrent runs on a Linux server in Docker, with the same window in your browser: `docker/README.md`
-  tells how to set it up.
-- On a server, a script can sort finished films and shows into folders for Jellyfin and keep them seeding: `docker/README.md`.
+**At home everywhere.** [What is new, in films](docs/releases/2.8.0.md)
+
+### Linux
+
+- BoltTorrent for Linux, for x86-64 and 64-bit ARM computers: an AppImage, which is one file to open and nothing to install, a
+  .deb and an .rpm package, and an archive with an install script.
+- On Linux the AppImage updates itself, as BoltTorrent does on Windows and on a Mac. If a new version does not start, the
+  previous one comes back. A copy from a package tells you about a new version and how to get it.
+- On Linux the window has a frame like the ones around it: its buttons stand where your desktop keeps them, the title bar
+  moves the window, a double click on it maximises, the edges resize it. Where the desktop draws the frame itself
+  (Hyprland, sway), there is no second one.
+- On Linux BoltTorrent goes into the tray and comes back, can start there, and keeps its icon when the panel restarts.
+  Where nothing shows tray icons (GNOME without its extension), the close button minimises the window, and Settings say
+  why. A magnet link or a `.torrent` file opened while BoltTorrent runs brings its window to the front.
+- Notifications on Linux have their buttons, a click on one opens BoltTorrent, and with the sound off they are silent.
+  On a desktop that shows no notifications the window itself comes up before the computer goes to sleep.
+- On Linux BoltTorrent can open when you sign in, and can open `.torrent` files and magnet links. Switched off, it hands them
+  back to the program that had them. If you move the AppImage or download a newer one, all of this follows it.
+- Seeding through a VPN works on Linux as it does on Windows and a Mac: Air uses the VPN's adapter only, stops when it goes and
+  resumes when it is back. How to set up WireGuard, OpenVPN and NetworkManager for it:
+  [Seeding through a VPN](docs/VPN.md#on-linux).
+- On Linux names like `tun0` go to whichever VPN connects first. When another VPN has the name of Air's adapter, Air stops
+  and asks whether it may use it. A new address from the same VPN is no question.
+- On Linux the list of network adapters says which ones are VPNs, whatever they are called: `proton0` and `office` as well as
+  `wg0`. The networks Docker makes for its containers stay out of it.
+- On Linux, when only Air uses the VPN, one rule is needed so that the system's own answers to peers go through it too. **Air
+  health** says when the rule is missing and has the command that adds it.
+- On Linux BoltTorrent knows your other drives: while one is not connected, its torrents wait for it instead of saying
+  that their files are gone. Deleted files go to the Trash of their own drive; where there is none, nothing is deleted
+  and you are told.
+- On Linux the computer does not fall asleep while something downloads, and downloads pause when a drive is nearly full,
+  as on Windows and a Mac.
+- On Linux your torrents come over from qBittorrent too, also from its Flatpak.
+- On Linux BoltTorrent also opens on a computer without a graphics card, in a virtual machine and on a system without a single
+  font. If it can't open its window, it says what is missing and which package to install.
+- On Linux addresses, paths and the log are written in the monospace font your desktop uses.
+
+### A home server
+
+- BoltTorrent can run without a window on a computer that stays on, a home server for example. Start `bolttorrent-server`
+  on Linux, or the app itself with `--server` on any system, and manage your downloads in the Web UI. It prints a password for
+  the first sign-in. The server has a list and settings of its own, and its Web UI answers on that computer only until you
+  open it to your network. [Step by step](docs/SERVER.md).
+- An image for Docker for home servers, `ghcr.io/piwqust/bolttorrent`, for x86-64 and 64-bit ARM. It runs as an ordinary user,
+  takes about 30 MB of memory with an empty list and 130 MB with 1000 torrents, and stops within Docker's ten seconds with your
+  list saved. A second example puts all of it behind a VPN.
+- The Web UI's built-in page can change its own user name and password, under Settings. On a new server a “Set a password”
+  button takes you there, and the page speaks your browser's language.
+
+### The Web UI
+
+- The Web UI's page has a new look, that of the program itself. Classic, a table with the filters at the left and the
+  details below, opens first; Tablo, with large numbers, is one button away. The colours are the theme you chose in
+  BoltTorrent.
+- The Web UI's page is made for a phone too: the list fits the screen, the main buttons are under the thumb, and holding
+  a torrent selects several.
+- In the Web UI's page a pause and a changed setting can be undone at once, a search and the keyboard work in the list,
+  and thousands of torrents scroll smoothly.
+
+### Downloading and peers
+
+- A peer that gave you something or took something from you and then dropped off is called back by BoltTorrent itself:
+  after about 10 seconds, a minute, 5 minutes, then more and more rarely for a day. No tracker has to name it again. It
+  works while seeding too, and helps most when a torrent has few peers.
+- After a pause or a restart of BoltTorrent a torrent calls the peers it had right away, before its trackers answer. Their
+  addresses are kept on your computer, in a file of their own, for a week. In anonymous mode nothing is kept. When you
+  switch a VPN on or off, or change the adapter or the proxy, they are forgotten: a peer that knew your old address does
+  not learn the new one from such a call.
+- Under “All” the Peers tab says “Reconnecting in 40 s” about a peer that is called back. Settings → Network → Peers has how
+  many peers a torrent remembers: 50 unless you change it, 0 turns all of this off.
+- A download that is slower than its share looks for more peers by itself. If the limit is 15 MB/s and five torrents are
+  downloading, each has a share of 3 MB/s; without a limit the best speed of the last week counts. It tries the peers it
+  knows and asks the DHT, and its trackers no sooner than they allow. If a search brings nothing, the next one waits
+  longer, up to 15 minutes. The torrent's log says so, and Settings → Network turns it off.
+- The folder of a torrent can hold only the files you chose. In **Settings → Downloads** name a folder for parts of
+  unchosen files: what BoltTorrent has to download of them goes there, a few megabytes instead of files that look like
+  whole ones. What such files have left in your folders moves there too. Choose a file later, and nothing of it is
+  downloaded twice. If the folder is gone, you are told once for all torrents, and your files go on seeding.
+
+### Adding torrents
+
+- The category is the first line of the add dialog, always in sight, and the folder below it follows. It used to stand among
+  the other options, below the folder it changes. The same goes for several torrents at once.
+- Click a `.torrent` file or a magnet link while BoltTorrent is in the tray, and only a small window comes up, not the whole
+  program: the torrent, its files and the folder, in the middle of the screen your pointer is on. After Download, Cancel or
+  Esc BoltTorrent is still in the tray. More links you click meanwhile join the same window. It is as high as it needs to
+  be, and you can drag it bigger for a long list of files. “Add torrent…” in the tray's menu opens it too.
+- With the add dialog switched off, a link you click while BoltTorrent is in the tray is added without any window, and a
+  notification says so. If something went wrong after the window had closed, a notification says that too.
+
+### Classic
+
+- The Trackers tab of Classic is a table: the seeds and the peers each tracker reports stand in columns of their own, and a
+  click on a column's name sorts by it.
+- A tracker that answers but doesn't say how many seeds and peers there are is marked “doesn't report”, with how many peers
+  it sent. If a tracker gives these numbers only when asked for them separately, BoltTorrent does that right after the usual
+  announce.
+- The speed graph at the foot of Classic's sidebar has a half for each direction: download goes up, upload goes down. Each has
+  a scale of its own, with its speed now and its peak beside it, so a fast upload no longer hides the download.
+- That graph shows an average over about 5 seconds instead of jumping every second, and your speed limit as a dashed line.
+  Point at it to read the time and both speeds. A right click switches it to 30 minutes or 24 hours, and its upper edge can be
+  dragged. The Speed tab draws all torrents the same way.
+- The ready-made speeds in the speed menu are yours to choose. “Edit speeds…” at its foot adds, changes and removes them, for
+  download and for upload, and puts the usual ones back. The limits of one torrent have a list of their own. Type a speed with
+  its unit, such as 750 KB/s or 40 MB/s, and the menu puts it in its place. The lists go along when you export your settings.
+- “Other…” in the same menus sets a limit you type once, without adding it to the list. The speed boxes in “Category, tags,
+  limits” have an arrow that opens the ready-made speeds.
+
+### Faster and lighter
+
+- After a start a long list is seeding again within a minute. Torrents had their short check three a second at most, and
+  with 3000 of them the last one had to wait a quarter of an hour.
+- Each drive opens its own torrents at a start. One that is busy or slow no longer holds up the torrents on the others, and
+  the window does not stand still while the folders of the whole list are looked up.
+- The start of a long list no longer waits for checks. While torrents of a drive are still being opened, a check that reads
+  a whole torrent does not begin there, unless you ask for it.
+- With thousands of torrents, what BoltTorrent works out every second for the whole list, the peers and their pieces above
+  all, takes a small part of the processor time it took. A command of yours no longer waits for it.
+- With thousands of torrents, every encrypted connection from another peer took up to half a second of the processor on
+  Windows, and with many peers several cores were busy all the time. Now it takes next to nothing, however long the list.
+- Thousands of torrents that seed and wait take a third of the processor time they took, and over a quarter less memory.
+- In Tablo a list of thousands of torrents scrolls more lightly: it is sorted, filtered and counted when something in it
+  changes, not again at every step of the wheel.
+- On Windows BoltTorrent takes about a third of the processor time it took while nothing happens, and next to none while
+  it is in the tray. A long list that only waits for others to come costs less too, on every system.
+- Checking files on Windows takes noticeably less processor time, and on a fast drive a check is over sooner.
+- A piece that is checked is read a megabyte at a time instead of in small parts. That spares a hard disk that others read from
+  too, most of all when pieces are checked right before they are uploaded.
+- The installer for Windows is a quarter smaller, and so is what it puts on the disk.
 
 ### Fixed
 
-- Choosing a file in Add Torrent now takes only .torrent files. In a browser, the file picker shows only those.
+- A download no longer crawls while your other torrents upload a lot. Downloaded data waited for the disk in one line with
+  everything read for uploads. With “Seed at once, check each piece on its first upload”, or after “Mark as complete”, a
+  download from dozens of seeds could stay under 1 MB/s. Now it is written without waiting for the uploads, and torrents you
+  add meanwhile open right away.
+- The line that says why a download is slow names the disk only when downloaded data waits to be written. Uploads that wait for
+  the disk are no reason for it.
+- A file you did not choose can be missing or cut short, and the rest of the torrent is not checked for it any more: only
+  the pieces it shares with your files are in doubt. The torrent counts as complete and seeds without them. When somebody
+  has those pieces they are downloaded, and nothing is written over your files. When you check the files and nothing can
+  tell whether your part of such a piece is right, the torrent's log says so, and the piece is downloaded again.
+- Torrents moved over from qBittorrent use what it keeps in its `.unwanted` folders: those pieces are not downloaded
+  again, and nothing in the folders is moved or deleted. The torrents you moved over earlier are looked through once, at
+  the next start. A second copy that BoltTorrent had made is deleted when `.unwanted` has all of it.
+- “Mark as complete” helps a torrent stuck at 99 % because of a file you did not choose and no longer have. It also keeps
+  the pieces your files share with files you did not choose. 2.7 forgot them and downloaded them again, although they were
+  on the disk.
+- A piece that your file shares with a file you did not choose is looked for on the disk before anybody is asked for it. A
+  torrent that has stood at 99 % since “Mark as complete” in 2.7 becomes complete without a download. BoltTorrent reads
+  only such pieces, one at a time, after the whole list is loaded.
+- “Add trackers from a list on the web” can be turned on before its address is typed. It used to refuse, and the box took
+  no text until it was on.
+- The “?” at “Reserve disk space for whole files” says why a big download can pause at the start on a hard disk.
+- When the search in Settings finds nothing, it suggests a few things to type. In Portuguese, Hungarian and Chinese it did
+  not understand its own examples; now it does.
+- Through a VPN, or a line that takes smaller packets than usual, a connection over uTP broke off after its first
+  packets. Now it carries on.
+- Choosing a VPN for seeding for the first time no longer says that the adapter came back, and gives no award for it.
+- A file downloading from a link could end up cut short if you took it off the list and put it back at once, and one you
+  deleted could leave a piece of itself in the folder. Now neither happens.
 
+## 2.7.0 — 2026-12-23
+
+![BoltTorrent 2.7: ask away](docs/media/releases/2.7.0/cover.png)
+
+**Ask away.** [What is new, in films](docs/releases/2.7.0.md)
+
+### Updates
+
+- Every new version has a window of its own: a cover, the main things with pictures and short films, and below them all
+  the changes and what came in the versions you skipped.
+- When a new version is ready, an “Update” button lights up in the title bar. A click opens what's new and restarts
+  nothing by itself. The pop-up notes about versions are gone.
+- A new version installs by itself when it is not in your way: as you quit, as you start, or while the window is
+  hidden. BoltTorrent opens where it was.
+- On a Mac BoltTorrent now updates itself as it does on Windows. If a new version does not start, the previous one
+  comes back.
+- On a Mac, BoltTorrent opened from the disk image or from Downloads moves itself to Applications if you agree.
+
+### Adding and sharing
+
+- A link to a file that is not a torrent downloads too: paste `https://…/file.zip`, choose the folder, and it stands in
+  the list beside the torrents. Several download at once and the rest wait their turn. A paused one goes on where it
+  stopped if the server allows it, and after a broken connection it goes on by itself. These downloads use the same VPN
+  adapter, proxy and speed limit as your torrents.
+- The add dialog says less at once: the torrent's name and size, the folder, one line with the other options, and the
+  files. Enter starts the download. A long file name keeps its end, so the episode number stays in sight.
+- Several torrents are added in one window. Files dropped together, pasted links and anything that comes while it is
+  open stand in one list with one folder and one “Download” button, which does not wait for the links to be looked up.
+- The folder opens a menu of your last ten folders and the folders of your categories, with the free space on each
+  drive. A category's folder files the download there too.
+- Before the download starts, the add dialog says how much space the ticked files lack, whether the drive is connected
+  and whether the folder can be written to.
+- A season is ticked with one click: when a torrent has many files, its folders start closed. Ctrl+F finds files by a
+  part of the name, *.mkv or /regex/, and “Only these” ticks what it found.
+- A torrent that is already in the list is shown there, and its new trackers are added to it with one button.
+- Share a folder or a file with a friend by link: drop it on the window or press “Share a folder or file…” (it was
+  “Create .torrent”), then Enter, and copy the link. The form for a tracker is next to it.
+- A link to a web page no longer passes for a torrent: the add dialog says what it is and opens the page.
+
+### Search and RSS
+
+- Search works from the first minute. With no source of your own it looks in the Internet Archive for old films,
+  music, books and programs, without Python or Jackett.
+- “Where to search” is one window for every source: the Internet Archive, the sites you added, your Jackett or
+  Prowlarr. Each has a switch. It replaces the plugins window.
+- A slow source no longer holds back the others: results come as each one answers. A result you already have says so,
+  for example “In the list” or “Downloading · 42 %”.
+- “Download new episodes” on an episode in RSS or on a search result makes the next ones download by themselves. The
+  series, the first episode and the quality are filled in for you.
+- RSS rules read as words and have a switch each. While you change a rule, you see what fits it. A feed that moved keeps
+  its items and rules: “Change the address…” is in its menu.
+- Search and RSS work from the keyboard: arrows, Enter to download, Ctrl+Enter to download without questions. The add
+  dialog opens over them and gives them back.
+
+### The list
+
+- Why is it slow? The details of a slow or waiting download name the reason in one sentence: its place in the queue, a
+  speed limit, no seeds, silent trackers, a full or slow disk, nobody able to connect to you. Where something helps,
+  its button is there. A torrent in error has a “Fix” button in its row.
+- Drag a download to its place in the queue, or move it with Alt+↑ and Alt+↓. Several picked ones move together, and
+  every waiting download says its place, such as “2nd in line”.
+- “Resume all” starts only what “Pause all” stopped. A torrent you had paused yourself before that waits on.
+- A torrent removed by mistake can be brought back within ten minutes: “Bring back” in the note or Ctrl+Z. It keeps its
+  category, limits and place, and is not checked again. A removal with the files cannot be undone.
+- Pick several torrents in Tablo, and the panel on the right speaks of all of them and acts on all of them.
+- One bar shows how much is downloaded and, after that, how much you gave back on the way to the limit or the next
+  milestone. The words under the name say the same: “sent 140 MB of 3.4 GB”.
+- Rows keep their places while the pointer moves over the list, also when it is sorted by speed.
+- Type the beginning of a name to go to that torrent. PageUp and PageDown move by a screen and select with Shift. When
+  nothing in the list has the name, a button in Tablo looks for it on the web.
+- One line over Tablo's list instead of two: “Rows” or “Table” and the filters on the left; order, search, RSS and “Add”
+  on the right.
+
+### Details
+
+- Tablo's details begin with what you open them for: the time left, the speed, the folder and the files. Pieces and
+  technical facts come last. In a narrow window the tabs stay words.
+- Options save by themselves: a choice at once, a box on Enter or when you leave it. Esc puts back what was there. If a
+  new category would move the files, BoltTorrent asks first.
+- Check only the files you choose: “Check file” is in the menu of the Files tab, and Ctrl or Shift pick several. One film
+  of a huge torrent is checked quickly, and a paused torrent stays paused. BoltTorrent offers to cut off what is extra at
+  the end of a file. The Web API has it as `torrents/recheckFiles`.
+- The speed chart covers the time before you opened it: the last half hour, day, week or month.
+- In Tablo a peer shows its program, its whole address and how much came from it, and the Trackers page begins with
+  whether they answer.
+
+### Classic
+
+- The percentage stands beside its bar and is easy to read in every theme. “Compact” fits 20 torrents where 13 stood.
+- A line over the table names the filters that are on and removes each with a click.
+- The View menu holds the columns, row height, groups and the double click. “Fit all the columns” is in the header's
+  right-click menu.
+- The Speed tab shows the torrent you picked, over half an hour, a day, a week or a month.
+- Downloads can be dragged in the queue, and rows stand still under the pointer, as in Tablo.
+- Alt or F10 opens the menu bar for the arrows, F2 renames, and Shift+Del asks whether to remove the torrent with its
+  files.
+
+### The window and Settings
+
+- `.torrent` files have an icon of their own, on Windows and on a Mac: a dark sheet split by a glowing lightning. They no
+  longer look like BoltTorrent itself.
+- BoltTorrent can speak any language. A language is one file that anybody can translate and send: the window, the
+  notifications, the Web UI and the installer all use it. Settings → General → “How to translate” tells how.
+- Portuguese (Brazil), Hungarian and Simplified Chinese are in it from the start. A word that sounds wrong to you
+  can be corrected the same way.
+- You can try a translation of your own without building anything: put the file into BoltTorrent's folder, choose it in
+  the list of languages, and see the new words each time you save it.
+- A new BoltTorrent starts in the language of your system, if it speaks it well enough.
+- Free up space: click the free space at the bottom to see what you have downloaded, biggest first or longest without
+  uploads. Tick what is in the way and you see how much it frees; delete it or move it to another disk.
+- The tiles answer at a glance when the queue will be done, how the upload goes and what each of the last seven days
+  brought. In a low window they fold into one line, and Ctrl+H does it by hand.
+- The search in Settings and Ctrl+P understand “at night”, “don't seed” or “port closed”, forgive a wrong letter and
+  find a word typed in the other keyboard layout.
+- Settings → Network says whether others connect to you. If nobody does, it tells which port to open on the router, or
+  asks the router for you.
+- Settings have clearer places: “Queue and seeding”, “Remote access”, all about peers in “Network”. When something is
+  wrong, the button that helps stands beside it. New there: “Don't seed” and notifications without a sound.
+- “When downloads finish” is in Settings → Downloads too: quit BoltTorrent, sleep or shut down once the whole queue is
+  downloaded.
+- F1 or ? shows the keyboard shortcuts that work where you are.
+- Notes at the bottom join into one (“Torrents added: 5”), wait while the pointer is over them and close with Esc.
+- In Statistics the awards stand right under the chart. The new trophies come alive, the latest one is large, and the
+  next ones show how much is left: the less it is, the more colour a trophy has.
+- Statistics begin with how much, on which days and which torrents give the most. The month in review can be shared as
+  a picture, with the torrent's name on it only if you tick it.
+- The log is sorted by days and shows one kind of event or one torrent. “Copy for a report” copies it for GitHub
+  without names of torrents, addresses and folders.
+- On a new install, the files of deleted torrents go to the Recycle Bin. If you already use BoltTorrent, nothing
+  changes: the choice is in Settings → Downloads.
+
+### Fixed
+
+- A torrent that was complete is no longer downloaded again unless you say so. When its files are not found, it stands,
+  says where it looked, and offers to point at the folder, check again or “Download again”.
+- Torrents added before 2.5.0 whose names were read wrongly find their files again at the next start. So do files that
+  qBittorrent saved with “_” in place of letters it could not read. Nothing on the disk is renamed.
+- Pause, start and check answer at once, also while a big list loads or the disk is busy: the row says “Pausing…”,
+  “Starting…” or “Will be checked”. A pause stops the traffic right away, and you can still take back what has not begun.
+  The Web API no longer keeps a program waiting for minutes: it says that the command is accepted, and
+  `bolttorrent_asked` in `torrents/info` tells what is still to be done.
+- Opening a .torrent or a magnet link while BoltTorrent is open reaches its window again. On some computers it waited half
+  a minute and ended with an error. If it still cannot be handed over, the message names what was not taken and how to
+  add it.
+- “Use existing folder…” accepts the folder the torrent already has when the files in it have other names.
+- “Move up in queue” and “Move down in queue” move a download by one place again, also when some downloads have
+  finished.
+- “Delete with files” no longer asks for another folder when a second torrent uses the same files: it says so and
+  keeps them.
+- Enter no longer presses “Delete” where the files can't be brought back. And when a new share limit would at once take
+  torrents together with their files, BoltTorrent asks first.
+- If the VPN goes away, seeding through it stops at once, even while BoltTorrent is busy with a long command.
+- The Mac disk image shows its picture with the arrow and its icons again.
+- macOS no longer asks about folders and the local network again after every version. The first start of this one asks
+  for the last time.
+- The mini window shows uploads too. It can also pause everything and open the main window.
+- An RSS rule without words can no longer be saved by accident for every feed.
+- Classic no longer slows down with thousands of torrents as the pointer moves over the table.
 ## 2.6.0 — 2026-12-22
 
 ![BoltTorrent 2.6: a window on your server](docs/media/releases/2.6.0/cover.png)

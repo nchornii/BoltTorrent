@@ -232,6 +232,13 @@ impl ProcessIncomingMessageResult {
 
 // TODO: this is nasty, but we can't make these methods as it borrows a bunch of fields, and this whole
 // section is run while user_tx_segments.iter_mut() is already borrowed.
+/// BoltTorrent: the packet is larger than the link takes. Windows has its own number for it.
+fn is_message_too_long(e: &std::io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    e.raw_os_error()
+        .is_some_and(|code| code == libc::EMSGSIZE || cfg!(windows) && code == WSAEMSGSIZE)
+}
+
 macro_rules! on_packet_sent {
     ($self:expr, $header:expr) => {{
         // Each packet sent can act as ACK so update related state.
@@ -604,7 +611,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                     break;
                 }
                 // If we couldn't send due to message size, we need to tweak MTU if possible and then retry.
-                Err(Error::Send(source)) if source.raw_os_error() == Some(libc::EMSGSIZE) => {
+                Err(Error::Send(source)) if is_message_too_long(&source) => {
                     let seq_nr = item.seq_nr();
                     let size = item.payload_size();
                     debug!(

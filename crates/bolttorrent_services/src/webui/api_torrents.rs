@@ -29,8 +29,23 @@ use super::{
 };
 use crate::state::AppState;
 
+/// `torrents/add`.
+mod add;
+/// The categories.
+mod categories;
+/// Trackers, the queue, files, web seeds, the folder.
+mod edit;
+/// The list and the details.
+mod read;
+use add::*;
+use categories::*;
+use edit::*;
+use read::*;
+
 const FULL_PATH: &str = if cfg!(target_os = "macos") {
     "Choose a full folder path, such as /Users/you/Torrents"
+} else if cfg!(target_os = "linux") {
+    "Choose a full folder path, such as /home/you/Torrents"
 } else {
     "Choose a full folder path, such as D:\\Torrents"
 };
@@ -51,7 +66,7 @@ async fn relabel(ctx: &Ctx<'_>, edit: impl Fn(&TorrentRow) -> TorrentMeta) -> Ap
     let (hashes, all) = ctx.hashes()?;
     let hashes: HashSet<String> = hashes.into_iter().collect();
     let edits: Vec<TorrentMeta> = {
-        let snap = ctx.state.engine.snapshot();
+        let snap = ctx.state.engine.torrents_snapshot();
         snap.torrents
             .iter()
             .filter(|t| hashes.contains(&t.info_hash))
@@ -72,7 +87,7 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         }
         "count" => Ok(Reply::text(
             StatusCode::OK,
-            engine.snapshot().torrents.len().to_string(),
+            engine.torrents_snapshot().torrents.len().to_string(),
         )),
         "properties" => properties(ctx),
         "trackers" => trackers(ctx),
@@ -109,12 +124,11 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         "stop" | "pause" | "start" | "resume" => {
             let paused = matches!(name, "stop" | "pause");
             let (hashes, all) = ctx.hashes()?;
-            let batch = if all {
-                engine.pause_all(None, paused).await?
+            if all {
+                Ctx::accepted(all, engine.pause_all(None, paused)).await
             } else {
-                engine.set_paused_many(hashes, paused).await?
-            };
-            Ctx::answer(all, batch)
+                Ctx::accepted(all, engine.set_paused_many(hashes, paused)).await
+            }
         }
         "delete" => {
             let files = ctx.p.bool("deleteFiles").unwrap_or(false);
@@ -124,14 +138,14 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         }
         "recheck" => {
             let (hashes, all) = ctx.hashes()?;
-            Ctx::answer(all, engine.recheck_many(hashes).await?)
+            Ctx::accepted(all, engine.recheck_many(hashes)).await
         }
         // BoltTorrent's own (issues #10, #17): qBittorrent has no line of checks to skip. Air's
         // torrents wait in the same line as the downloads. Unknown hashes are left out rather
         // than refused.
         "checkFirst" => {
             let (hashes, _) = ctx.hashes()?;
-            let snap = engine.snapshot();
+            let snap = engine.torrents_snapshot();
             let known: Vec<String> = hashes
                 .into_iter()
                 .filter(|h| snap.torrents.iter().any(|t| &t.info_hash == h))
@@ -219,9 +233,13 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         // BoltTorrent's own (issue #34): qBittorrent cannot delete chosen files of a torrent.
         // See `delete_files.rs`.
         "deleteFiles" => super::delete_files::delete(ctx).await,
+        // BoltTorrent's own (issue #42): qBittorrent checks the whole torrent only. See
+        // `recheck_files.rs`.
+        "recheckFiles" => super::recheck_files::start(ctx).await,
+        "stopRecheckFiles" => super::recheck_files::stop(ctx),
         "downloadLimit" | "uploadLimit" => {
             let hashes: HashSet<String> = ctx.hashes()?.0.into_iter().collect();
-            let snap = engine.snapshot();
+            let snap = engine.torrents_snapshot();
             let mut out = Map::new();
             for t in snap
                 .torrents
@@ -360,7 +378,7 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
                 .map(str::to_owned)
                 .collect();
             let list: Vec<Category> = engine
-                .snapshot()
+                .torrents_snapshot()
                 .settings
                 .categories
                 .iter()
@@ -381,7 +399,7 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
             ctx.state.webui.tags.lock().retain(|t| !gone.contains(t));
             ctx.state.webui.save_tags();
             let mut edits: Vec<TorrentMeta> = Vec::new();
-            for t in engine.snapshot().torrents.iter() {
+            for t in engine.torrents_snapshot().torrents.iter() {
                 if t.tags.iter().any(|x| gone.contains(x)) {
                     let mut edit = meta_of(t);
                     edit.tags.retain(|x| !gone.contains(x));
@@ -458,9 +476,16 @@ pub async fn call(ctx: &mut Ctx<'_>, name: &str) -> ApiResult {
         }
         "setForceStart" => {
             let on = ctx.p.bool("value").unwrap_or(false);
-            ctx.each(|h| {
-                let e = engine.clone();
-                async move { e.set_forced(&h, on).await }
+            let (hashes, all) = ctx.hashes()?;
+            Ctx::accepted(all, async move {
+                let mut batch = bolttorrent_core::Batch::default();
+                for h in hashes {
+                    match engine.set_forced(&h, on).await {
+                        Ok(()) => batch.done.push(h),
+                        Err(e) => batch.failed.push((h, format!("{e:#}"))),
+                    }
+                }
+                Ok(batch)
             })
             .await
         }
@@ -488,7 +513,7 @@ fn is_all(h: &str) -> bool {
 fn row(state: &AppState, hash: &str) -> anyhow::Result<TorrentRow> {
     state
         .engine
-        .snapshot()
+        .torrents_snapshot()
         .torrents
         .iter()
         .find(|t| t.info_hash == hash)
@@ -544,1080 +569,7 @@ fn remember_tags(state: &AppState, new: &[String]) {
     }
 }
 
-/// One folder written two ways: letter case, the kind of slash and one at the end do not count.
-fn same_folder(a: &str, b: &str) -> bool {
-    Path::new(&a.to_lowercase()) == Path::new(&b.to_lowercase())
-}
-
-/// Moves the torrents' files to `folder`. The answer comes at once, as in qBittorrent: copying
-/// to another disk can take hours. What goes wrong then is written into the journal.
-/// What `setContentPath` found: counts of the files that count (chosen, not empty).
-fn found_json(found: &FoundFiles) -> Value {
-    json!({
-        "content_path": found.folder.display().to_string(),
-        "complete": found.is_complete(),
-        "files": found.total,
-        "found": found.found,
-        "verified": found.verified,
-        "partly": found.partly,
-        "unchecked": found.unchecked,
-        "mismatched": found.mismatched,
-        "unreadable": found.unreadable,
-        "missing": found.missing(),
-        "verified_bytes": found.verified_bytes,
-        "selected_bytes": found.selected_bytes,
-        "summary": found.summary(),
-    })
-}
-
-async fn set_location(ctx: &Ctx<'_>, folder: PathBuf) -> ApiResult {
-    let engine = ctx.state.engine.clone();
-    let (hashes, all) = ctx.hashes()?;
-    let mut refused = None;
-    let mut moves = Vec::new();
-    for h in hashes {
-        let Ok(t) = row(ctx.state, &h) else { continue };
-        if t.kind == Kind::Air {
-            // refused before anything is done, in the engine's own words
-            refused = engine.move_storage(&h, folder.clone()).await.err().or(refused);
-            continue;
-        }
-        let (now_in, ..) = qb::paths(&t, &qb::static_info(ctx.state, &h));
-        // a torrent that is there already has nothing to move
-        if !same_folder(&now_in, &folder.to_string_lossy()) {
-            moves.push(h);
-        }
-    }
-    ctx.state.rt.spawn(async move {
-        for h in moves {
-            if let Err(e) = engine.move_storage(&h, folder.clone()).await {
-                let head = crate::notify::localize(
-                    "The files were not moved",
-                    "Файлы не\u{a0}перенесены",
-                );
-                tracing::warn!("Web UI: could not move {h}: {e:#}");
-                engine.note_torrent_problem(&h, &format!("{head}: {e:#}"));
-            }
-        }
-    });
-    match refused {
-        Some(e) if !all => Err(e.into()),
-        _ => Ok(Reply::ok()),
-    }
-}
-
-// ---- the list and details ---------------------------------------------------------------------
-
-fn info(state: &AppState, p: &Params) -> ApiResult {
-    let map = torrents_map(state);
-    let filter = p.get("filter").unwrap_or("all");
-    let hashes: Option<HashSet<String>> = p.text("hashes").map(|h| {
-        pipe_list(h)
-            .into_iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect()
-    });
-    let mut list: Vec<Map<String, Value>> = map
-        .into_iter()
-        .filter_map(|(_, v)| match v {
-            Value::Object(o) => Some(o),
-            _ => None,
-        })
-        .filter(|o| qb::filter_matches(filter, o))
-        .filter(|o| match p.get("category") {
-            None => true,
-            // names that differ only in case are one category, see `existing_category`
-            Some(c) => o
-                .get("category")
-                .and_then(Value::as_str)
-                .is_some_and(|x| x.eq_ignore_ascii_case(c)),
-        })
-        .filter(|o| match p.get("tag") {
-            None => true,
-            Some("") => o.get("tags").and_then(Value::as_str) == Some(""),
-            Some(tag) => o
-                .get("tags")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.split(", ").any(|x| x == tag)),
-        })
-        .filter(|o| match &hashes {
-            None => true,
-            Some(h) => o
-                .get("hash")
-                .and_then(Value::as_str)
-                .is_some_and(|x| h.contains(&x.to_ascii_lowercase())),
-        })
-        .filter(|o| match p.bool("private") {
-            None => true,
-            Some(want) => o.get("private").and_then(Value::as_bool) == Some(want),
-        })
-        .collect();
-    if let Some(key) = p.text("sort") {
-        list.sort_by(|a, b| qb::compare(a, b, key));
-    } else {
-        list.sort_by(|a, b| qb::compare(a, b, "added_on"));
-    }
-    if p.bool("reverse").unwrap_or(false) {
-        list.reverse();
-    }
-    let len = list.len() as i64;
-    let offset = p.i64("offset").unwrap_or(0);
-    let start = if offset < 0 {
-        (len + offset).max(0)
-    } else {
-        offset.min(len)
-    } as usize;
-    let mut list: Vec<Map<String, Value>> = list.into_iter().skip(start).collect();
-    if let Some(limit) = p.i64("limit").filter(|&l| l > 0) {
-        list.truncate(limit as usize);
-    }
-    Ok(Reply::json(&list))
-}
-
-fn properties(ctx: &Ctx) -> ApiResult {
-    let t = ctx.torrent()?;
-    let info = qb::static_info(ctx.state, &t.info_hash);
-    let (save_path, _, download_path) = qb::paths(&t, &info);
-    let now = qb::unix_now();
-    let elapsed = now.saturating_sub(t.added_unix).max(1);
-    let have = state_pieces_have(ctx.state, &t, &info);
-    let last = ctx.state.webui.activity.lock().get(&t.info_hash).copied().unwrap_or(0);
-    let seeds = t
-        .peers
-        .iter()
-        .filter(|p| p.progress.is_some_and(|p| p >= 1.0))
-        .count();
-    let opt = |v: Option<u64>| v.map_or(-1, |v| v as i64);
-    // json! has a recursion limit: two halves
-    let mut out = json!({
-        "addition_date": t.added_unix,
-        "comment": info.comment,
-        "completion_date": opt(t.finished_unix),
-        "created_by": info.created_by,
-        "creation_date": opt(info.creation_unix),
-        "dl_limit": t.down_limit_kib.map_or(-1, |k| i64::from(k) * 1024),
-        "dl_speed": t.down_speed_bps,
-        "dl_speed_avg": t.downloaded_bytes / elapsed,
-        "download_path": download_path,
-        "eta": t.eta_secs.unwrap_or(qb::MAX_ETA).min(qb::MAX_ETA),
-        "has_metadata": true,
-        "hash": t.info_hash,
-        "infohash_v1": qb::infohash_v1(&t),
-        "infohash_v2": t.info_hash_v2.clone().unwrap_or_default(),
-        "isPrivate": info.private,
-        "is_private": info.private,
-        "last_seen": match qb::seen_complete(&t, qb::last_activity(&t, last, now), now) {
-            0 => -1,
-            at => at as i64,
-        },
-        "name": t.name,
-    });
-    let rest = json!({
-        "nb_connections": t.peers_connected,
-        "nb_connections_limit": t.peer_limit.map_or(-1, i64::from),
-        "peers": t.peers.len().saturating_sub(seeds),
-        "peers_total": t.leechers.unwrap_or(0),
-        "piece_size": info.piece_length,
-        "pieces_have": have,
-        "pieces_num": info.pieces,
-        "popularity": 0,
-        "reannounce": t.trackers.iter().filter_map(|x| x.next_announce_secs).min().unwrap_or(0),
-        "save_path": save_path,
-        "seeding_time": t.seeding_secs,
-        "seeds": seeds,
-        "seeds_total": t.seeders.unwrap_or(0),
-        "share_ratio": qb::ratio(&t),
-        "time_elapsed": if t.finished { t.seeding_secs } else { elapsed },
-        "total_downloaded": t.downloaded_bytes,
-        "total_downloaded_session": t.downloaded_bytes,
-        "total_size": t.total_bytes,
-        "total_uploaded": t.uploaded_bytes,
-        "total_uploaded_session": t.uploaded_bytes,
-        "total_wasted": 0,
-        "up_limit": t.up_limit_kib.map_or(-1, |k| i64::from(k) * 1024),
-        "up_speed": t.up_speed_bps,
-        "up_speed_avg": t.uploaded_bytes / elapsed,
-    });
-    if let (Value::Object(a), Value::Object(b)) = (&mut out, rest) {
-        a.extend(b);
-    }
-    Ok(Reply::json(&out))
-}
-
-fn state_pieces_have(state: &AppState, t: &TorrentRow, info: &StaticInfo) -> u64 {
-    match state.engine.haves(&t.info_hash) {
-        Ok((bits, count)) => (0..count as usize)
-            .filter(|i| bits.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0))
-            .count() as u64,
-        Err(_) if t.finished || t.kind == Kind::Air => u64::from(info.pieces),
-        Err(_) => 0,
-    }
-}
-
 use qb::StaticInfo;
-
-fn piece_states(ctx: &Ctx) -> ApiResult {
-    let t = ctx.torrent()?;
-    let info = qb::static_info(ctx.state, &t.info_hash);
-    let states: Vec<u8> = match ctx.state.engine.haves(&t.info_hash) {
-        Ok((bits, count)) => (0..count as usize)
-            .map(|i| {
-                if bits.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0) {
-                    2
-                } else {
-                    0
-                }
-            })
-            .collect(),
-        Err(_) => {
-            let v = if t.finished || t.kind == Kind::Air {
-                2
-            } else {
-                0
-            };
-            vec![v; info.pieces as usize]
-        }
-    };
-    Ok(Reply::json(&states))
-}
-
-fn trackers(ctx: &Ctx) -> ApiResult {
-    let t = ctx.torrent()?;
-    let info = qb::static_info(ctx.state, &t.info_hash);
-    let snap = ctx.state.engine.snapshot();
-    let s = &snap.settings;
-    let (dht, lsd) = if t.kind == Kind::Intake {
-        (s.intake_dht, s.intake_lsd)
-    } else {
-        (ctx.state.engine.network().0, false)
-    };
-    let pseudo = |name: &str, on: bool| {
-        let (status, msg) = if info.private {
-            (0, "This torrent is private")
-        } else if on {
-            (2, "")
-        } else {
-            (0, "")
-        };
-        json!({
-            "url": name, "status": status, "tier": -1, "msg": msg,
-            "num_peers": 0, "num_seeds": 0, "num_leeches": 0, "num_downloaded": 0,
-        })
-    };
-    let mut out = vec![
-        pseudo("** [DHT] **", dht),
-        pseudo("** [PeX] **", true),
-        pseudo("** [LSD] **", lsd),
-    ];
-    // Issue #28: the whole address, as qBittorrent gives it: a client sends it back to
-    // `editTracker` and `removeTrackers`. The API needs a login; the window, the logs and the
-    // events keep showing the masked form, and so does the built-in page
-    // (`bolttorrent_masked_url`).
-    for row in ctx.state.engine.tracker_urls(&t.info_hash).unwrap_or_default() {
-        let host = bolttorrent_core::status::host_of(&row.url);
-        let live = t.trackers.iter().find(|x| x.host == host);
-        let status = match live {
-            Some(l) if l.updating => 3,
-            Some(l) if l.error.is_some() => 4,
-            Some(l) if l.contacted => 2,
-            _ => 1,
-        };
-        let seeds = live.and_then(|l| l.seeders).map_or(-1, i64::from);
-        let leeches = live.and_then(|l| l.leechers).map_or(-1, i64::from);
-        let next = live.and_then(|l| l.next_announce_secs).unwrap_or(0);
-        out.push(json!({
-            "bolttorrent_masked_url": bolttorrent_core::status::sanitize(&row.url),
-            "url": row.url,
-            "status": status,
-            "tier": row.tier,
-            // qBittorrent's message: the error, else the warning of a tracker that answered.
-            "msg": live
-                .and_then(|l| l.error.clone().or_else(|| l.warning.clone()))
-                .unwrap_or_default(),
-            "num_peers": if seeds < 0 { -1 } else { seeds + leeches.max(0) },
-            "num_seeds": seeds,
-            "num_leeches": leeches,
-            "num_downloaded": -1,
-            "next_announce": next,
-            "min_announce": next,
-            "endpoints": [],
-        }));
-    }
-    Ok(Reply::json(&out))
-}
-
-fn files(ctx: &Ctx) -> ApiResult {
-    let t = ctx.torrent()?;
-    let info = qb::static_info(ctx.state, &t.info_hash);
-    let root = qb::root_name(&t);
-    let wanted: Option<Vec<usize>> = ctx
-        .p
-        .text("indexes")
-        .map(|s| pipe_list(s).iter().filter_map(|i| i.parse().ok()).collect());
-    let files = ctx.state.engine.files(&t.info_hash)?;
-    let piece = u64::from(info.piece_length.max(1));
-    // How many connected peers have each piece; empty while the torrent is not running.
-    let counts = ctx
-        .state
-        .engine
-        .piece_availability(&t.info_hash)
-        .unwrap_or_default();
-    let mut offset = 0u64;
-    let mut out = Vec::new();
-    for f in &files {
-        let first = offset / piece;
-        let last = (offset + f.length.max(1) - 1) / piece;
-        offset += f.length;
-        if wanted.as_ref().is_some_and(|w| !w.contains(&f.index)) {
-            continue;
-        }
-        let mut name = f.path.join("/");
-        if let Some(r) = &root {
-            name = format!("{r}/{name}");
-        }
-        let mut file = json!({
-            "index": f.index,
-            "name": name,
-            "size": f.length,
-            "progress": file_progress(f),
-            "priority": qb::file_priority(f.priority, f.included),
-            "is_seed": f.have_bytes >= f.length,
-            "piece_range": [first, last],
-            "availability": file_availability(&counts, first, last),
-        });
-        // BoltTorrent's own, while the files are checked: where the check is with this one.
-        if let Some(c) = f.check {
-            file["bolttorrent_check"] = json!(check_word(c));
-        }
-        // And one deleted from the disk while the rest is seeded.
-        if f.deleted {
-            file["bolttorrent_deleted"] = json!(true);
-        }
-        out.push(file);
-    }
-    Ok(Reply::json(&out))
-}
-
-/// A file's `progress`: how much of it is here. While the files are checked (issue #9), what the
-/// check has found whole of it so far, as qBittorrent's: nothing before the check comes to it, and
-/// a file it went past is not whole for having been read (`bolttorrent_check` says where it is).
-fn file_progress(f: &FileRow) -> f64 {
-    if f.length == 0 {
-        1.0
-    } else {
-        (f.have_bytes as f64 / f.length as f64).min(1.0)
-    }
-}
-
-/// `bolttorrent_check` of a file in `torrents/files`.
-fn check_word(c: FileCheck) -> &'static str {
-    match c {
-        FileCheck::Waiting => "waiting",
-        FileCheck::Reading { .. } => "checking",
-        FileCheck::Checked { unreadable: true } => "unreadable",
-        FileCheck::Checked { unreadable: false } => "checked",
-    }
-}
-
-/// qBittorrent's file availability: the share of the file's pieces some connected peer has;
-/// -1 while the torrent is not running.
-fn file_availability(counts: &[u32], first: u64, last: u64) -> f64 {
-    let (first, last) = (first as usize, last as usize);
-    if counts.is_empty() || first >= counts.len() {
-        return -1.0;
-    }
-    let range = &counts[first..=last.min(counts.len() - 1)];
-    range.iter().filter(|c| **c > 0).count() as f64 / range.len() as f64
-}
-
-// ---- adding -----------------------------------------------------------------------------------
-
-/// What `torrents/add` asks besides the sources.
-#[derive(Clone)]
-struct AddParams {
-    folder: PathBuf,
-    category: Option<String>,
-    tags: Vec<String>,
-    paused: bool,
-    skip_check: bool,
-    layout: Option<ContentLayout>,
-    rename: Option<String>,
-    up: Option<u32>,
-    down: Option<u32>,
-    share: Option<SeedLimits>,
-    auto_tmm: Option<bool>,
-    sequential: bool,
-    first_last: bool,
-    top: Option<bool>,
-    stop_condition: Option<StopCondition>,
-    forced: bool,
-}
-
-fn layout_from(ctx: &Ctx) -> Option<ContentLayout> {
-    if let Some(l) = ctx.p.text("contentLayout") {
-        return match l {
-            "Subfolder" | "Create subfolder" => Some(ContentLayout::Subfolder),
-            "NoSubfolder" | "Don't create subfolder" => Some(ContentLayout::NoSubfolder),
-            _ => Some(ContentLayout::Original),
-        };
-    }
-    match ctx.p.bool("root_folder") {
-        Some(true) => Some(ContentLayout::Subfolder),
-        Some(false) => Some(ContentLayout::NoSubfolder),
-        None => None,
-    }
-}
-
-fn limit_choice_f(v: Option<f64>) -> LimitChoice<f32> {
-    match v {
-        None => LimitChoice::Global,
-        Some(v) if v <= -2.0 => LimitChoice::Global,
-        Some(v) if v < 0.0 => LimitChoice::Unlimited,
-        Some(v) => LimitChoice::Own(v as f32),
-    }
-}
-
-fn limit_choice_u(v: Option<i64>) -> LimitChoice<u32> {
-    match v {
-        None => LimitChoice::Global,
-        Some(v) if v <= -2 => LimitChoice::Global,
-        Some(v) if v < 0 => LimitChoice::Unlimited,
-        Some(v) => LimitChoice::Own(u32::try_from(v).unwrap_or(u32::MAX)),
-    }
-}
-
-fn share_limits(ctx: &Ctx) -> Result<SeedLimits, ApiError> {
-    let ratio = ctx.p.f64("ratioLimit");
-    let time = ctx.p.i64("seedingTimeLimit");
-    if ratio.is_none() && time.is_none() {
-        return Err(bad("Missing required parameter: 'ratioLimit'"));
-    }
-    let action = match ctx.p.get("shareLimitAction") {
-        None => None,
-        Some(a) => qb::action_from(a).ok_or_else(|| bad("Invalid shareLimitAction"))?,
-    };
-    Ok(SeedLimits {
-        ratio: limit_choice_f(ratio),
-        seed_time_mins: limit_choice_u(time),
-        inactive_mins: limit_choice_u(ctx.p.i64("inactiveSeedingTimeLimit")),
-        action,
-    })
-}
-
-/// The category that has this name, as it is written in the list. Two that differ only in case
-/// cannot both exist (the engine refuses them), so Sonarr's "TV" is the "tv" that is there.
-fn existing_category(state: &AppState, name: &str) -> Option<String> {
-    let snap = state.engine.snapshot();
-    let mut all = snap.settings.categories.iter();
-    all.find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.name.clone())
-}
-
-/// Adds the category when there is none of this name; the name to give to torrents.
-async fn ensure_category(state: &AppState, name: &str) -> anyhow::Result<String> {
-    if let Some(name) = existing_category(state, name) {
-        return Ok(name);
-    }
-    let snap = state.engine.snapshot();
-    let mut list = snap.settings.categories.clone();
-    list.push(Category::new(name, None));
-    state.engine.set_categories(list).await?;
-    Ok(name.to_owned())
-}
-
-/// Adds one source to Intake and applies the options the engine takes after adding.
-async fn add_one(state: Arc<AppState>, source: Source, p: AddParams) -> anyhow::Result<String> {
-    let settings = state.engine.snapshot().settings.clone();
-    let hash = state
-        .engine
-        .add_request(AddRequest {
-            source,
-            kind: Kind::Intake,
-            folder: p.folder.clone(),
-            only_files: None,
-            start_paused: p.paused,
-            ratio_limit: settings.default_ratio_limit,
-            opts: AddOptions {
-                layout: p.layout,
-                auto_tmm: p.auto_tmm,
-                category: p.category.clone(),
-                stop_condition: p.stop_condition,
-                add_to_top: p.top,
-                skip_check: p.skip_check,
-                ..AddOptions::default()
-            },
-        })
-        .await?;
-    let t = row(&state, &hash)?;
-    let mut tags = t.tags.clone();
-    for g in &p.tags {
-        if !tags.contains(g) {
-            tags.push(g.clone());
-        }
-    }
-    if p.rename.is_some() || tags != t.tags || p.category != t.category {
-        state
-            .engine
-            .set_torrent_meta(
-                &hash,
-                p.rename.clone().or(t.display_name.clone()),
-                p.category.clone().or(t.category.clone()),
-                tags,
-            )
-            .await?;
-    }
-    if p.up.is_some() || p.down.is_some() {
-        state
-            .engine
-            .set_torrent_limits(&hash, p.up, p.down, t.peer_limit)
-            .await?;
-    }
-    if let Some(share) = p.share {
-        state.engine.set_share_limits(&hash, share).await?;
-    }
-    if p.sequential {
-        state.engine.set_sequential(&hash, true).await?;
-    }
-    if p.first_last {
-        state.engine.set_first_last_pieces(&hash, true).await?;
-    }
-    if p.forced {
-        state.engine.set_forced(&hash, true).await?;
-    }
-    Ok(hash)
-}
-
-async fn add(ctx: &mut Ctx<'_>) -> ApiResult {
-    let p = &ctx.p;
-    let urls: Vec<String> = p
-        .get("urls")
-        .unwrap_or("")
-        .lines()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let uploads: Vec<Upload> = p.files.get("torrents").cloned().unwrap_or_default();
-    if urls.is_empty() && uploads.is_empty() {
-        return Err(bad("Missing required parameter: 'urls' or 'torrents'"));
-    }
-    let category = match p.text("category") {
-        Some(c) => Some(ensure_category(ctx.state, c).await?),
-        None => None,
-    };
-    let save = p.text("savepath").or_else(|| p.text("savePath"));
-    let folder = match save {
-        Some(s) => {
-            let f = PathBuf::from(s);
-            if !f.is_absolute() {
-                return Err(bad(FULL_PATH));
-            }
-            f
-        }
-        None => PathBuf::from(ctx.state.settings.lock().download_dir.clone()),
-    };
-    let share = if p.has("ratioLimit") || p.has("seedingTimeLimit") {
-        Some(SeedLimits {
-            ratio: limit_choice_f(p.f64("ratioLimit")),
-            seed_time_mins: limit_choice_u(p.i64("seedingTimeLimit")),
-            inactive_mins: limit_choice_u(p.i64("inactiveSeedingTimeLimit")),
-            action: p
-                .get("shareLimitAction")
-                .and_then(qb::action_from)
-                .flatten(),
-        })
-    } else {
-        None
-    };
-    let settings = ctx.state.engine.snapshot().settings.clone();
-    let params = AddParams {
-        folder,
-        category,
-        tags: tag_list(p.get("tags").unwrap_or("")),
-        paused: p
-            .bool("stopped")
-            .or_else(|| p.bool("paused"))
-            .unwrap_or(settings.adding.start_paused),
-        skip_check: p
-            .bool("skip_checking")
-            .or_else(|| p.bool("seedMode"))
-            .unwrap_or(false),
-        layout: layout_from(ctx),
-        rename: p.text("rename").map(str::to_owned),
-        up: p.i64("upLimit").and_then(to_kib),
-        down: p.i64("dlLimit").and_then(to_kib),
-        share,
-        // an explicit folder means manual mode, as in qBittorrent
-        auto_tmm: p.bool("autoTMM").or(save.map(|_| false)),
-        sequential: p.bool("sequentialDownload").unwrap_or(false),
-        first_last: p.bool("firstLastPiecePrio").unwrap_or(false),
-        top: p.bool("addToTopOfQueue"),
-        stop_condition: match p.text("stopCondition") {
-            Some("MetadataReceived") => Some(StopCondition::MetadataReceived),
-            Some("FilesChecked") => Some(StopCondition::FilesChecked),
-            Some("None") => Some(StopCondition::None),
-            _ => None,
-        },
-        forced: p.bool("forced").unwrap_or(false),
-    };
-    remember_tags(ctx.state, &params.tags);
-
-    let (mut success, mut failure, mut pending) = (0u32, 0u32, 0u32);
-    let mut added = Vec::new();
-    let mut last_error = None;
-    // .torrent files are added at once
-    let dir = ctx.state.engine.data_dir().join("webui-upload");
-    for up in uploads {
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join(format!(
-            "{}-{}.torrent",
-            std::process::id(),
-            super::auth::random_token()
-        ));
-        if let Err(e) = std::fs::write(&file, &up.data) {
-            failure += 1;
-            last_error = Some(format!("{e}"));
-            continue;
-        }
-        let r = add_one(
-            ctx.state.clone(),
-            Source::File(file.clone()),
-            params.clone(),
-        )
-        .await;
-        let _ = std::fs::remove_file(&file);
-        match r {
-            Ok(h) => {
-                success += 1;
-                added.push(h);
-            }
-            Err(e) => {
-                tracing::warn!("Web UI: could not add {}: {e:#}", up.filename);
-                if format!("{e:#}").contains("Invalid .torrent") {
-                    return Err(ApiError(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "Torrent file is not valid".into(),
-                    ));
-                }
-                last_error = Some(format!("{e:#}"));
-                failure += 1;
-            }
-        }
-    }
-    // links are fetched in the background (a magnet's file list can take minutes)
-    for url in urls {
-        let source = if url.starts_with("magnet:") {
-            Source::Magnet(url.clone())
-        } else if url.starts_with("http://") || url.starts_with("https://") {
-            Source::Url(url.clone())
-        } else if let Some(path) = url.strip_prefix("file:///") {
-            Source::File(PathBuf::from(path))
-        } else if url.len() == 40 && url.chars().all(|c| c.is_ascii_hexdigit()) {
-            Source::Magnet(format!("magnet:?xt=urn:btih:{url}"))
-        } else if PathBuf::from(&url).is_absolute() {
-            Source::File(PathBuf::from(&url))
-        } else {
-            failure += 1;
-            last_error = Some(format!("Not a link BoltTorrent can add: {url}"));
-            continue;
-        };
-        pending += 1;
-        let (state, params) = (ctx.state.clone(), params.clone());
-        ctx.state.rt.spawn(async move {
-            if let Err(e) = add_one(state, source, params).await {
-                tracing::warn!(
-                    "Web UI: could not add {}: {e:#}",
-                    bolttorrent_core::status::sanitize(&url)
-                );
-            }
-        });
-    }
-    let body = json!({
-        "success_count": success,
-        "pending_count": pending,
-        "failure_count": failure,
-        "added_torrent_ids": added,
-    });
-    if success == 0 && pending == 0 {
-        return Err(conflict(
-            last_error.unwrap_or_else(|| "No torrents were added".into()),
-        ));
-    }
-    let mut r = Reply::json(&body);
-    if pending > 0 {
-        r.status = StatusCode::ACCEPTED;
-    }
-    Ok(r)
-}
-
-// ---- trackers ---------------------------------------------------------------------------------
-
-async fn edit_tracker(ctx: &Ctx<'_>) -> ApiResult {
-    let t = ctx.torrent()?;
-    let old = ctx
-        .p
-        .text("url")
-        .or_else(|| ctx.p.text("origUrl"))
-        .ok_or_else(|| bad("Missing required parameter: 'url'"))?;
-    let new = ctx.p.text("newUrl").ok_or_else(|| bad("Missing required parameter: 'newUrl'"))?;
-    if new.contains('…') || !url::Url::parse(new)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "udp") && u.has_host())
-    {
-        return Err(bad("New tracker URL is invalid"));
-    }
-    ctx.state.engine.edit_tracker_url(&t.info_hash, old, new).await?;
-    Ok(Reply::new(StatusCode::NO_CONTENT, "text/plain", ""))
-}
-
-async fn remove_trackers(ctx: &Ctx<'_>) -> ApiResult {
-    let urls = pipe_list(ctx.need("urls")?);
-    let (hashes, _) = ctx.hashes()?;
-    if hashes.is_empty() {
-        return Err(not_found("Torrent hash was not found"));
-    }
-    ctx.state.engine.remove_tracker_urls(hashes, urls).await?;
-    Ok(Reply::ok())
-}
-
-/// BoltTorrent's own (issue #28): `from` at the start of the tracker addresses of `hashes`
-/// becomes `to`, the rest of each address (its path and key) stays. All torrents in one save of
-/// the list. The answer counts what changed and names the torrents left as they were.
-async fn replace_trackers(ctx: &Ctx<'_>) -> ApiResult {
-    let (from, to) = (ctx.need("from")?.trim(), ctx.need("to")?.trim());
-    for (name, value) in [("from", from), ("to", to)] {
-        let ok = !value.contains('…')
-            && url::Url::parse(value)
-                .is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "udp") && u.has_host());
-        if !ok {
-            return Err(bad(format!("'{name}' must start with http://, https:// or udp:// and a host")));
-        }
-    }
-    let (hashes, all) = ctx.hashes()?;
-    if !all && hashes.is_empty() {
-        return Err(not_found("Torrent hash was not found"));
-    }
-    let report = ctx
-        .state
-        .engine
-        .replace_tracker_prefix((!all).then_some(hashes), from, to)
-        .await?;
-    let failed: Vec<Value> = report
-        .failed
-        .iter()
-        .map(|f| {
-            let error = bolttorrent_core::status::sanitize(&f.error);
-            json!({ "hash": f.hash, "name": f.name, "error": error })
-        })
-        .collect();
-    Ok(Reply::json(&json!({
-        "torrents": report.torrents,
-        "trackers": report.trackers,
-        "failed": failed,
-    })))
-}
-
-// ---- queue and files --------------------------------------------------------------------------
-
-async fn queue(ctx: &Ctx<'_>, name: &str) -> ApiResult {
-    let (hashes, _) = ctx.hashes()?;
-    let engine = &ctx.state.engine;
-    let mut first_err = None;
-    let mut ordered = hashes.clone();
-    // move the later ones first when going up, the earlier ones first when going down, so a
-    // group keeps its own order
-    let ranks = qb::queue_ranks(&engine.snapshot().torrents);
-    ordered.sort_by_key(|h| ranks.get(h).copied().unwrap_or(i64::MAX));
-    if matches!(name, "decreasePrio" | "topPrio") {
-        ordered.reverse();
-    }
-    for h in ordered {
-        let ranks = qb::queue_ranks(&engine.snapshot().torrents);
-        let Some(&rank) = ranks.get(&h) else { continue };
-        let pos = (rank - 1) as usize;
-        let new = match name {
-            "increasePrio" => pos.saturating_sub(1),
-            "decreasePrio" => pos + 1,
-            "topPrio" => 0,
-            _ => usize::MAX / 2,
-        };
-        if let Err(e) = engine.move_in_queue(&h, new).await
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-    }
-    match first_err {
-        Some(e) => Err(e.into()),
-        None => Ok(Reply::ok()),
-    }
-}
-
-async fn file_prio(ctx: &Ctx<'_>) -> ApiResult {
-    let prio = ctx
-        .p
-        .i64("priority")
-        .and_then(qb::priority_from)
-        .ok_or_else(|| bad("Priority is invalid"))?;
-    let ids: Result<Vec<usize>, _> = pipe_list(ctx.need("id")?)
-        .iter()
-        .map(|i| i.parse::<usize>())
-        .collect();
-    let ids = ids.map_err(|_| bad("File IDs must be integers"))?;
-    let t = ctx.torrent()?;
-    let files = ctx.state.engine.files(&t.info_hash)?;
-    if ids.iter().any(|i| !files.iter().any(|f| f.index == *i)) {
-        return Err(conflict("File IDs are not valid"));
-    }
-    ctx.state
-        .engine
-        .set_file_priority(&t.info_hash, ids, prio)
-        .await?;
-    Ok(Reply::ok())
-}
-
-/// `renameFile` / `renameFolder`: the paths as `files` shows them (the torrent's own folder
-/// first). The engine renames the last part in place.
-async fn rename_path(ctx: &Ctx<'_>) -> ApiResult {
-    let t = ctx.torrent()?;
-    let old = ctx.need("oldPath")?.trim().replace('\\', "/");
-    let new = ctx
-        .p
-        .get("newPath")
-        .ok_or_else(|| bad("Missing required parameter: 'newPath'"))?
-        .trim()
-        .replace('\\', "/");
-    let root = qb::root_name(&t);
-    let inside = |p: &str| -> Result<Vec<String>, ApiError> {
-        let mut parts: Vec<String> = p
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if let Some(r) = &root {
-            if parts.first() != Some(r) || parts.len() < 2 {
-                return Err(conflict(
-                    "Renaming the torrent's own folder is not supported: rename the torrent",
-                ));
-            }
-            parts.remove(0);
-        }
-        if parts.is_empty() {
-            return Err(conflict("Invalid path"));
-        }
-        Ok(parts)
-    };
-    let from = inside(&old)?;
-    let to = inside(&new)?;
-    if from[..from.len() - 1] != to[..to.len() - 1] {
-        return Err(conflict(
-            "Moving a file to another folder is not supported: only its name can change",
-        ));
-    }
-    let new_name = to.last().cloned().unwrap_or_default();
-    ctx.state
-        .engine
-        .rename_path(&t.info_hash, from, new_name)
-        .await?;
-    Ok(Reply::ok())
-}
-
-// ---- categories -------------------------------------------------------------------------------
-
-async fn edit_category(ctx: &Ctx<'_>, create: bool) -> ApiResult {
-    let name = ctx
-        .p
-        .text("category")
-        .ok_or_else(|| bad("Category name is empty"))?
-        .to_owned();
-    if name.contains('\\') || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
-        return Err(conflict("Category name is invalid"));
-    }
-    let folder = ctx
-        .p
-        .text("savePath")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty());
-    if let Some(f) = &folder
-        && !f.is_absolute()
-    {
-        return Err(conflict(FULL_PATH));
-    }
-    let mut list = ctx.state.engine.snapshot().settings.categories.clone();
-    match list.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&name)) {
-        Some(c) if create && c.name != name => {
-            return Err(conflict(format!(
-                "Category already exists as \"{}\": names that differ only in case are one",
-                c.name
-            )));
-        }
-        Some(_) if create => return Err(conflict("Category already exists")),
-        Some(c) => {
-            if ctx.p.has("savePath") {
-                c.folder = folder;
-            }
-            category_rules(&ctx.p, &mut c.rules)?;
-        }
-        None if create => {
-            let mut c = Category::new(name, folder);
-            category_rules(&ctx.p, &mut c.rules)?;
-            list.push(c);
-        }
-        None => return Err(not_found("Category does not exist")),
-    }
-    save_categories(ctx.state, list).await?;
-    Ok(Reply::ok())
-}
-
-/// Saves the categories. Downloads already past limits that the new list would have removed at
-/// once (a category's action, or the global one where a category is gone) keep what they do
-/// now, stopping instead: nobody is there to be asked (the window asks).
-async fn save_categories(state: &AppState, list: Vec<Category>) -> Result<(), ApiError> {
-    let engine = &state.engine;
-    let snap = engine.snapshot();
-    let s = &snap.settings;
-    let due = engine.would_remove(&bolttorrent_core::ShareTry {
-        share: s.share.clone(),
-        ratio: s.default_ratio_limit,
-        seed_time_mins: s.default_seed_time_mins,
-        categories: Some(list.clone()),
-    });
-    if !due.is_empty() {
-        engine
-            .keep_at_limit(due.into_iter().map(|(hash, _)| hash).collect())
-            .await?;
-    }
-    engine.set_categories(list).await?;
-    Ok(())
-}
-
-/// The first of these parameters that is there: qBittorrent's WebAPI names (`ratioLimit`), else
-/// those of its `categories.json` (`ratio_limit`).
-fn either<'a>(p: &'a Params, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| p.get(k))
-}
-
-/// A share limit as qBittorrent writes it: -2 the global one, -1 none, else the value.
-fn limit_param<T>(text: &str, own: impl Fn(f64) -> Option<T>) -> Result<LimitChoice<T>, ApiError> {
-    let v: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| bad(format!("Not a number: {text}")))?;
-    Ok(match v {
-        v if v <= -2.0 => LimitChoice::Global,
-        v if v < 0.0 => LimitChoice::Unlimited,
-        v => LimitChoice::Own(own(v).ok_or_else(|| bad(format!("Out of range: {text}")))?),
-    })
-}
-
-/// The options of `createCategory` and `editCategory` besides the name and `savePath`, as
-/// qBittorrent 5.x names them (`downloadPathEnabled`, `downloadPath`, `ratioLimit`,
-/// `seedingTimeLimit`, `inactiveSeedingTimeLimit`, `shareLimitAction`, `shareLimitsMode`), and
-/// BoltTorrent's own (`upLimit`, `dlLimit` in bytes/s, `tags`, `autoNames`, `autoFiles`: masks
-/// one per line). Only those given change.
-fn category_rules(p: &Params, rules: &mut bolttorrent_core::CategoryRules) -> Result<(), ApiError> {
-    use bolttorrent_core::DownloadPath;
-    let enabled = p.bool("downloadPathEnabled");
-    let path = p.text("downloadPath").map(PathBuf::from);
-    if p.has("downloadPathEnabled") || p.has("downloadPath") {
-        rules.download_path = match (enabled, path) {
-            (Some(false), _) => DownloadPath::Off,
-            (_, Some(f)) if !f.is_absolute() => return Err(conflict(FULL_PATH)),
-            (_, Some(f)) => DownloadPath::Folder(f),
-            // On without a folder of its own, or neither said: the global folder.
-            (_, None) => DownloadPath::Global,
-        };
-    }
-    let share = &mut rules.share;
-    if let Some(v) = either(p, &["ratioLimit", "ratio_limit"]) {
-        share.ratio = limit_param(v, |r| (r <= 9998.0).then_some(r as f32))?;
-    }
-    let mins = |v: f64| (v.fract() == 0.0).then(|| u32::try_from(v as i64).ok()).flatten();
-    if let Some(v) = either(p, &["seedingTimeLimit", "seeding_time_limit"]) {
-        share.seed_time_mins = limit_param(v, mins)?;
-    }
-    if let Some(v) = either(p, &["inactiveSeedingTimeLimit", "inactive_seeding_time_limit"]) {
-        share.inactive_mins = limit_param(v, mins)?;
-    }
-    if let Some(v) = either(p, &["shareLimitAction", "share_limit_action"]) {
-        share.action = qb::action_from(v).ok_or_else(|| bad(format!("Unknown action: {v}")))?;
-    }
-    if let Some(v) = either(p, &["shareLimitsMode", "share_limits_mode"]) {
-        share.match_all = match v.trim() {
-            "" | "Default" => None,
-            "MatchAll" => Some(true),
-            "MatchAny" => Some(false),
-            _ => return Err(bad(format!("Unknown share limits mode: {v}"))),
-        };
-    }
-    if p.has("upLimit") {
-        rules.up_limit_kib = p.i64("upLimit").and_then(to_kib);
-    }
-    if p.has("dlLimit") {
-        rules.down_limit_kib = p.i64("dlLimit").and_then(to_kib);
-    }
-    if let Some(tags) = p.get("tags") {
-        rules.tags = tag_list(tags);
-    }
-    if let Some(masks) = p.get("autoNames") {
-        rules.auto.names = bolttorrent_core::adding::parse_masks(masks);
-    }
-    if let Some(masks) = p.get("autoFiles") {
-        rules.auto.files = bolttorrent_core::adding::parse_masks(masks);
-    }
-    Ok(())
-}
-
-// ---- web seeds --------------------------------------------------------------------------------
-
-/// A web seed address qBittorrent accepts: http or https with a host.
-fn web_seed_url(u: &str) -> Result<String, ApiError> {
-    let u = u.trim();
-    let ok = url::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https") && p.has_host());
-    if ok {
-        Ok(u.to_owned())
-    } else {
-        Err(bad(format!("URL is not valid: {u}")))
-    }
-}
-
-/// `addWebSeeds`, `editWebSeed`, `removeWebSeeds` (one torrent, `hash`). Intake only: the
-/// engine refuses Air, whose files never come over HTTP outside the adapter.
-async fn web_seeds(ctx: &Ctx<'_>, name: &str) -> ApiResult {
-    let t = ctx.torrent()?;
-    let engine = &ctx.state.engine;
-    let mut list = engine.web_seeds(&t.info_hash)?;
-    match name {
-        "addWebSeeds" => {
-            for u in pipe_list(ctx.need("urls")?) {
-                let u = web_seed_url(&u)?;
-                if !list.iter().any(|s| s.url == u && !s.bep17) {
-                    list.push(HttpSource::web(u));
-                }
-            }
-        }
-        "editWebSeed" => {
-            let orig = ctx.need("origUrl")?.trim().to_owned();
-            let new = web_seed_url(ctx.need("newUrl")?)?;
-            let Some(i) = list.iter().position(|s| s.url == orig) else {
-                return Err(conflict(format!("\"{orig}\" is not an existing URL")));
-            };
-            if new != orig {
-                if list.iter().any(|s| s.url == new && s.bep17 == list[i].bep17) {
-                    return Err(conflict(format!("\"{new}\" is already a web seed")));
-                }
-                list[i].url = new;
-            }
-        }
-        _ => {
-            let gone: Vec<String> = pipe_list(ctx.need("urls")?)
-                .iter()
-                .map(|u| web_seed_url(u))
-                .collect::<Result<_, _>>()?;
-            list.retain(|s| !gone.contains(&s.url));
-        }
-    }
-    engine.set_web_seeds(&t.info_hash, list).await?;
-    Ok(Reply::ok())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1659,6 +611,7 @@ mod tests {
             folder: None,
             check,
             deleted: false,
+            found: None,
         };
         assert_eq!(file_progress(&file(200, None)), 1.0);
         assert_eq!(file_progress(&file(50, None)), 0.25);

@@ -6,10 +6,16 @@
 //! `UiEvent::FocusSearch` from the model and focuses the search box.
 
 pub(crate) mod actions;
+mod bar;
+pub(crate) mod calm;
+mod header;
 mod columns;
 pub(crate) mod dht_search;
 pub(crate) mod find;
+pub(crate) mod gathered;
 pub(crate) mod query;
+pub(crate) mod queue;
+pub(crate) mod queue_drag;
 pub(crate) mod menu;
 mod row;
 pub(crate) mod viewport;
@@ -22,49 +28,48 @@ use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Instant, UNIX_EPOCH},
 };
-use web_time::UNIX_EPOCH;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Bounds, ClickEvent, Context, Div, Entity,
-    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextRun, WeakEntity, Window,
-    actions, anchored, canvas, deferred, div, font, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity,
+    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    actions, anchored, canvas, deferred, div, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
-    api::{Backend, Haves, Kind, StateName, Torrent, WindowShare},
-    format::bytes,
-    i18n::{L, Lang, lang},
+    api::{Kind, Snapshot, Torrent, WindowShare},
+    i18n::{L, Lf, lang},
     keys,
     layout::GroupBy,
-    model::{AppModel, Filter, Gate, Order, SortKey, UiEvent, ViewMode},
+    model::{AppModel, Filter, Order, SortKey, UiEvent, ViewMode},
     motion,
     prefs::Look,
-    tabs::TabId,
     theme::{self, Palette, glyph},
     views::{
         classic::groups::{self, Group, Line},
-        hints,
+        hints, jump,
         tablo::anim,
     },
 };
 
 use menu::{
-    Cat, Entry, Pick, RowAct, TableAct, cat_menu, columns_menu, filter_menu, row_menu, sort_menu,
+    Cat, Entry, Pick, RowAct, TableAct, cat_menu, columns_menu, filter_menu, row_menu,
 };
+use queue_drag::{Held, QueueList as _, QueueMove};
 use sort::{
     filter_label_in, filters_in, gathered, order_key, ordered, passes_in, queue_numbers,
-    sort_label, sorts_in, state_group,
+    state_group,
 };
-use ui::{Variant, button, icon, icon_button, quiet_icon, seg_button, select_box, text_width, tip};
+use ui::{Variant, button, icon, tip};
 
 const LIST: &str = "TorrentList";
 const SEARCH: &str = "TorrentSearch";
-const MENU: &str = "TorrentMenu";
+/// The keys of a menu (`views::popup` too).
+pub(crate) const MENU: &str = "TorrentMenu";
 
 actions!(
     bolttorrent_list,
@@ -83,6 +88,11 @@ actions!(
         SelectLast,
         ExtendFirst,
         ExtendLast,
+        /// PageUp / PageDown, and with Shift
+        PagePrev,
+        PageNext,
+        ExtendPagePrev,
+        ExtendPageNext,
         /// Enter
         OpenRow,
         /// Space: pause or resume
@@ -131,6 +141,10 @@ pub fn bind_keys(cx: &mut App) {
         keys::bind("end", SelectLast, Some(LIST)),
         keys::bind("shift-home", ExtendFirst, Some(LIST)),
         keys::bind("shift-end", ExtendLast, Some(LIST)),
+        keys::bind("pageup", PagePrev, Some(LIST)),
+        keys::bind("pagedown", PageNext, Some(LIST)),
+        keys::bind("shift-pageup", ExtendPagePrev, Some(LIST)),
+        keys::bind("shift-pagedown", ExtendPageNext, Some(LIST)),
         keys::bind("enter", OpenRow, Some(LIST)),
         keys::bind("space", ToggleRow, Some(LIST)),
         keys::bind("delete", RemoveRows, Some(LIST)),
@@ -241,6 +255,9 @@ struct Gone {
     up: bool,
 }
 
+/// What the list was asked for: its network, the order, the headings, the language.
+type Asked = (Option<Kind>, Order, GroupBy, crate::i18n::Lang);
+
 /// What one frame of the list reads from the model.
 struct Frame<'a> {
     /// What the tiles speak of; in the merged tab the list shows both networks (`scope`).
@@ -249,8 +266,6 @@ struct Frame<'a> {
     scope: Option<Kind>,
     /// Seeding through a VPN is on (`AppModel::air_on`).
     air: bool,
-    /// The merged tab's name, for its heading.
-    merged_name: Option<String>,
     view: ViewMode,
     filter: Filter,
     order: Order,
@@ -259,7 +274,6 @@ struct Frame<'a> {
     picked: Vec<String>,
     brush: bool,
     shares: Option<HashMap<String, WindowShare>>,
-    side_open: bool,
     all: Vec<&'a Torrent>,
     /// What the list shows, without the rows of the folded groups.
     rows: Vec<&'a Torrent>,
@@ -268,8 +282,10 @@ struct Frame<'a> {
     groups: Vec<Group>,
     lines: Vec<Line>,
     total: Group,
-    cats: Vec<String>,
-    queue: HashMap<String, u32>,
+    cats: Rc<[String]>,
+    /// The chips of the header (`chip_list`).
+    chips: Rc<[(Filter, usize)]>,
+    queue: Rc<HashMap<String, u32>>,
     now: u64,
 }
 
@@ -290,7 +306,23 @@ pub struct ListView {
     scroll: ScrollHandle,
     /// The steady order (hashes) and what it was worked out for.
     order: Vec<usize>,
-    order_for: Option<(Option<Kind>, Order, GroupBy, u64)>,
+    order_for: Option<calm::For<Asked>>,
+    /// The selected torrent of the last frame.
+    cursor: Option<String>,
+    /// The downloads in the order of the queue, as the steady order has them.
+    queue_was: Vec<String>,
+    /// The pointer over the rows: while it aims they keep their places (`calm.rs`).
+    hand: calm::Hand,
+    /// The button held over the rows, and the downloads of the queue it drags.
+    held: Held,
+    /// The room the names and the lines asked for beside the bar, and the list it was for.
+    names_need: (u64, f32, f32),
+    /// The letters of a name being typed.
+    typed: jump::Typed,
+    /// What the rows of the last frame were filtered by.
+    shown_for: (Filter, Cat, String),
+    /// The rows, their groups and their numbers, while nothing they come from has changed.
+    gathered: Option<gathered::Gathered>,
     /// The table's groups: that of each torrent of `order`, their names, the folded ones.
     group_at: Vec<usize>,
     group_names: Vec<String>,
@@ -325,15 +357,7 @@ pub struct ListView {
     hovered: Option<String>,
     /// The selection the list last scrolled to.
     scrolled_to: Option<String>,
-    /// Piece maps of the rows still downloading, for their piece bars.
-    haves: HashMap<String, Haves>,
-    _haves_poll: Task<()>,
 }
-
-/// How often the strips of downloading rows reload their piece maps.
-const HAVES_EVERY: Duration = Duration::from_millis(1500);
-/// At most this many maps per round: the rows a window shows.
-const HAVES_MAX: usize = 16;
 
 fn unix_now() -> u64 {
     crate::clock::now()
@@ -360,29 +384,6 @@ impl ListView {
             }
         })
         .detach();
-        let poll = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            loop {
-                let Ok((backend, hashes)) = this.update(cx, |this, cx| this.haves_wanted(cx))
-                else {
-                    break;
-                };
-                for hash in hashes {
-                    if let Ok(h) = backend.haves(&hash).await
-                        && this
-                            .update(cx, |this, cx| {
-                                if this.haves.get(&hash) != Some(&h) {
-                                    this.haves.insert(hash, h);
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-                cx.background_executor().timer(HAVES_EVERY).await;
-            }
-        });
         Self {
             model,
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
@@ -394,6 +395,14 @@ impl ListView {
             scroll: ScrollHandle::new(),
             order: Vec::new(),
             order_for: None,
+            cursor: None,
+            queue_was: Vec::new(),
+            hand: calm::Hand::default(),
+            typed: jump::Typed::default(),
+            names_need: (0, 0., 0.),
+            held: Held::default(),
+            shown_for: (Filter::All, Cat::All, String::new()),
+            gathered: None,
             group_at: Vec::new(),
             group_names: Vec::new(),
             folded: HashSet::new(),
@@ -412,37 +421,7 @@ impl ListView {
             kbd: false,
             hovered: None,
             scrolled_to: None,
-            haves: HashMap::new(),
-            _haves_poll: poll,
         }
-    }
-
-    /// The rows whose strips need a piece map (unfinished Intake rows that are not just
-    /// queued), and forgets the maps of the others.
-    fn haves_wanted(&mut self, cx: &App) -> (Arc<dyn Backend>, Vec<String>) {
-        let m = self.model.read(cx);
-        // Off screen nothing is drawn: the maps wait (and the old ones stay for the return). The
-        // table draws plain bars.
-        if !m.shown || m.view == ViewMode::Table {
-            return (m.backend(), Vec::new());
-        }
-        let h = row_height();
-        let first = ((-self.scroll.offset().y.as_f32() / h).floor() as usize).saturating_sub(1);
-        let wanted: Vec<String> = self
-            .rows
-            .iter().skip(first).take(100)
-            .filter_map(|h| m.torrent(h))
-            .filter(|t| {
-                t.kind == Kind::Intake
-                    && !t.finished
-                    && t.progress_bytes > 0
-                    && matches!(t.state, StateName::Downloading | StateName::Paused)
-            })
-            .take(HAVES_MAX)
-            .map(|t| t.info_hash.clone())
-            .collect();
-        self.haves.retain(|h, _| wanted.contains(h));
-        (m.backend(), wanted)
     }
 
     /// The search box's state, and the wiring between it and `AppModel::search`; `words` is its
@@ -478,9 +457,8 @@ impl ListView {
                             m.set_search(v, cx)
                         }
                     });
-                } else if matches!(ev, InputEvent::PressEnter { .. }) && !this.rows.is_empty() {
-                    this.select_at(0, false, cx);
-                    window.focus(&this.focus, cx);
+                } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.enter_rows(window, cx);
                 }
             }),
         );
@@ -501,6 +479,14 @@ impl ListView {
         self.search = Some(state.clone());
         self.search_words = words;
         state
+    }
+
+    /// From the search box to what it found: Enter or ↓.
+    pub(super) fn enter_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rows.is_empty() {
+            self.select_at(0, false, cx);
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Does what the model asked for since the last draw.
@@ -527,6 +513,12 @@ impl ListView {
                 }
             }
         }
+    }
+
+    /// Where the keys go when what had them is gone: the rows, while they are on screen.
+    pub(crate) fn home(&self, cx: &App) -> Option<FocusHandle> {
+        let m = self.model.read(cx);
+        (m.look() == Look::Tablo && !m.stats_open && !self.rows.is_empty()).then(|| self.focus.clone())
     }
 
     // ---- reading -------------------------------------------------------------------------
@@ -570,10 +562,11 @@ impl ListView {
 
     fn frame<'a>(
         &mut self,
-        torrents: &'a [Torrent],
+        snap: Option<&'a Arc<Snapshot>>,
         scale: f32,
         cx: &mut Context<Self>,
     ) -> Frame<'a> {
+        let torrents = snap.map_or(&[][..], |s| &s.torrents);
         let scope = self.model.read(cx).scope();
         if scope != self.cat_for {
             // A category or a tracker of one network would leave the other's list empty.
@@ -591,7 +584,11 @@ impl ListView {
             ViewMode::Table => m.prefs.layout.tablo.table.groups_by(order),
             ViewMode::Rows => GroupBy::None,
         };
-        let cats = categories(m);
+        let asked = (scope, order, by, lang());
+        let cats = match &self.gathered {
+            Some(g) if g.is_of(snap, scope) => g.cats.clone(),
+            _ => categories(m).into(),
+        };
         // Removed or renamed in Settings: the list would stay empty under a name that is gone.
         if matches!(&self.cat, Cat::Named(c) if !cats.contains(c)) {
             self.cat = Cat::All;
@@ -600,7 +597,6 @@ impl ListView {
             mode,
             scope,
             air: m.air_on(),
-            merged_name: m.merged().then(|| m.tab_name(TabId::All)),
             view: m.view,
             filter,
             order,
@@ -612,83 +608,38 @@ impl ListView {
                 .shares
                 .as_ref()
                 .map(|v| v.iter().map(|s| (s.info_hash.clone(), s.clone())).collect()),
-            side_open: m.side_open,
             all,
             rows: Vec::new(),
             groups: Vec::new(),
             lines: Vec::new(),
             total: Group::default(),
             cats,
-            queue: HashMap::new(),
+            chips: Rc::new([]),
+            queue: Rc::default(),
             now: unix_now(),
         };
-
-        let stamp = {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut h = std::hash::DefaultHasher::new();
-            order_key(&f.all, order.by, f.now).hash(&mut h);
-            // Edits of what the rows are gathered by; the days turn with the hour.
-            if by != GroupBy::None {
-                (f.now / 3600, lang() as u8).hash(&mut h);
-                for t in &f.all {
-                    (t.state as u8).hash(&mut h);
-                    groups::stamp(by, t, &mut h);
-                }
-            }
-            h.finish()
+        let holds = self.popup.is_some()
+            || cx.has_active_drag()
+            || self.hand.holds(self.hovered.is_some(), Instant::now());
+        let mut key = gathered::Key {
+            snap: snap.cloned(),
+            asked,
+            filter,
+            cat: self.cat.clone(),
+            text: f.search.trim().to_lowercase(),
+            holds,
+            hour: f.now / 3600,
+            folded: self.folded.clone(),
         };
-        let key = (scope, order, by, stamp);
-        if self.order_for != Some(key) {
-            let sorted = ordered(&f.all, scope, order);
-            let (rows, at, names) = gathered(&sorted, by, order.turned, f.now);
-            if self.order_for.is_some_and(|k| k.2 != by) {
-                self.folded.clear();
-            }
-            self.order = sort::indices(&f.all, &rows);
-            (self.group_at, self.group_names) = (at, names);
-            self.order_for = Some(key);
-        }
-        f.queue = queue_numbers(&f.all).into_iter().collect();
-        let text = f.search.trim().to_lowercase();
-        let query = crate::views::list::find::Query::new(&text);
-        let passing: Vec<(usize, &Torrent)> = self
-            .order
-            .iter()
-            .enumerate()
-            .map(|(k, &i)| (k, f.all[i]))
-            .filter(|(_, t)| {
-                passes_in(scope, filter, t) && self.cat.passes(t) && query.matches(t)
-            })
-            .collect();
-        f.groups = self
-            .group_names
-            .iter()
-            .map(|n| Group {
-                label: n.clone(),
-                folded: self.folded.contains(n),
-                ..Group::default()
-            })
-            .collect();
-        for (k, t) in &passing {
-            f.total.add(t);
-            if let Some(&g) = self.group_at.get(*k) {
-                f.groups[g].add(t);
-            }
-        }
-        // One heading over everything says nothing: the list goes without it.
-        if f.groups.iter().filter(|g| g.n > 0).count() < 2 {
-            f.groups.clear();
-        }
-        f.rows = passing
-            .into_iter()
-            .filter(|(k, _)| f.groups.is_empty() || !f.groups[self.group_at[*k]].folded)
-            .map(|(_, t)| t)
-            .collect();
-        f.lines = groups::lines(&f.groups, f.rows.len());
-        self.lines.clear();
-        if !f.groups.is_empty() {
-            self.lines.extend_from_slice(&f.lines);
-        }
+        let kept = self.gathered.take().filter(|g| g.key == key);
+        let gathered = kept.unwrap_or_else(|| {
+            let rest = self.gather(&f, &key);
+            // The headings of another order begin unfolded.
+            key.folded.clone_from(&self.folded);
+            rest.with(key)
+        });
+        gathered.show(&mut f);
+        self.gathered = Some(gathered);
         let heads = (self.lines.iter().enumerate())
             .filter(|(_, l)| matches!(l, Line::Head(_)))
             .map(|(i, _)| i)
@@ -698,6 +649,18 @@ impl ListView {
             ViewMode::Table => (table::row_h(scale), table::group_h(scale)),
         };
         self.steps = viewport::Steps::new(f.lines.len(), row, low, heads);
+        // The selected torrent was removed: the row that took its place is selected, so that Del
+        // goes on down the list.
+        let was = std::mem::replace(&mut self.cursor, f.selected.clone());
+        if f.selected.is_none()
+            && let Some(was) = was
+            && self.model.read(cx).torrent(&was).is_none()
+            && let Some(next) = heir(&self.rows, &was, &f.rows)
+        {
+            self.model.update(cx, |m, cx| m.select(Some(next.clone()), cx));
+            self.cursor = Some(next.clone());
+            f.selected = Some(next);
+        }
         crate::views::list::sort::update_rows(&mut self.rows, &f.rows);
         if f.rows.len() < f.all.len() {
             self.model.update(cx, |m, cx| {
@@ -709,6 +672,143 @@ impl ListView {
         f
     }
 
+    /// The order, the filters and the groups over every torrent of the list. A frame of a scroll or
+    /// of a pointer over the rows has all of it from the one before (`Gathered`).
+    fn gather(&mut self, f: &Frame, key: &gathered::Key) -> gathered::Rest {
+        let (scope, order, by, _) = key.asked;
+        let holds = key.holds;
+        let stamp = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::hash::DefaultHasher::new();
+            order_key(&f.all, order.by, f.now).hash(&mut h);
+            // Edits of what the rows are gathered by; the days turn with the hour.
+            if by != GroupBy::None {
+                (f.now / 3600, lang()).hash(&mut h);
+                for t in &f.all {
+                    (t.state as u8).hash(&mut h);
+                    groups::stamp(by, t, &mut h);
+                }
+            }
+            h.finish()
+        };
+        let set = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::hash::DefaultHasher::new();
+            for t in &f.all {
+                t.info_hash.hash(&mut h);
+            }
+            h.finish()
+        };
+        let now_for = calm::For { asked: key.asked, set, values: stamp };
+        let mut stale = now_for.stale(self.order_for.as_ref(), holds);
+        if !stale
+            && order.by == SortKey::State
+            && self.order_for.is_some_and(|was| was.values != stamp)
+        {
+            // It is held, but a place in the queue is what somebody asked for just now.
+            stale = calm::queue_moved(
+                &self.queue_was,
+                queue::line(&f.all).into_iter().map(|t| t.info_hash.as_str()),
+            );
+        }
+        // Who moves by the keys keeps the row in sight when it takes another place.
+        let follow = stale && self.kbd && f.selected.as_deref().is_some_and(|h| self.seen(h));
+        if stale {
+            let sorted = ordered(&f.all, scope, order);
+            let (rows, at, names) = gathered(&sorted, by, order.turned, f.now);
+            if self.order_for.is_some_and(|k| k.asked.2 != by) {
+                self.folded.clear();
+            }
+            self.order = sort::indices(&f.all, &rows);
+            (self.group_at, self.group_names) = (at, names);
+            self.order_for = Some(now_for);
+            self.queue_was.clear();
+            if order.by == SortKey::State {
+                self.queue_was
+                    .extend(queue::line(&f.all).into_iter().map(|t| t.info_hash.clone()));
+            }
+        }
+        if follow {
+            self.scrolled_to = None;
+        }
+        let (filter, text) = (key.filter, &key.text);
+        let query = crate::views::list::find::Query::new(text);
+        // A row that has just left the filter's group (paused under «Активные») keeps its place
+        // too while the hand is over the list: the next one would slide under it.
+        let shown_for = (filter, self.cat.clone(), text.clone());
+        let stays: HashSet<String> = if holds && self.shown_for == shown_for && shown_for.0 != Filter::All {
+            self.rows.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        if self.shown_for != shown_for {
+            // Other names: the bars may have another width.
+            self.names_need = (0, 0., 0.);
+            self.shown_for = shown_for;
+        }
+        let passing: Vec<(usize, &Torrent)> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| (k, f.all[i]))
+            .filter(|(_, t)| {
+                stays.contains(&t.info_hash)
+                    || passes_in(scope, filter, t) && self.cat.passes(t) && query.matches(t)
+            })
+            .collect();
+        let mut total = Group::default();
+        let mut groups: Vec<Group> = self
+            .group_names
+            .iter()
+            .map(|n| Group {
+                label: n.clone(),
+                folded: self.folded.contains(n),
+                ..Group::default()
+            })
+            .collect();
+        for (k, t) in &passing {
+            total.add(t);
+            if let Some(&g) = self.group_at.get(*k) {
+                groups[g].add(t);
+            }
+        }
+        // One heading over everything says nothing: the list goes without it.
+        if groups.iter().filter(|g| g.n > 0).count() < 2 {
+            groups.clear();
+        }
+        let rows: Vec<usize> = passing
+            .into_iter()
+            .filter(|(k, _)| groups.is_empty() || !groups[self.group_at[*k]].folded)
+            .map(|(k, _)| self.order[k])
+            .collect();
+        let lines = groups::lines(&groups, rows.len());
+        self.lines.clear();
+        if !groups.is_empty() {
+            self.lines.extend_from_slice(&lines);
+        }
+        gathered::Rest {
+            rows,
+            groups,
+            lines,
+            total,
+            cats: f.cats.clone(),
+            chips: chip_list(scope, filter, &f.all).into(),
+            queue: Rc::new(queue_numbers(&f.all).into_iter().collect()),
+        }
+    }
+
+    fn let_go_of(&mut self, cx: &mut Context<Self>) {
+        self.hand.let_go();
+        cx.notify();
+    }
+
+    /// Whether the row of `hash` was in sight in the last frame.
+    fn seen(&self, hash: &str) -> bool {
+        let row = self.rows.iter().position(|h| h == hash);
+        let line = row.map(|i| groups::line_of(&self.lines, i).unwrap_or(i));
+        line.is_some_and(|i| self.steps.seen(&self.scroll, i))
+    }
+
     // ---- engine calls (`actions`, shared with the Classic table) ----------------------------
 
     fn toggle_pause(&self, t: &Torrent, cx: &mut Context<Self>) {
@@ -717,10 +817,6 @@ impl ListView {
 
     fn reveal(&self, t: &Torrent, cx: &mut Context<Self>) {
         actions::reveal(&self.model, t, cx);
-    }
-
-    fn move_in_queue(&self, hash: &str, pos: u32, cx: &mut Context<Self>) {
-        actions::move_in_queue(&self.model, hash, pos, cx);
     }
 
     fn run_row(&mut self, act: RowAct, hash: &str, cx: &mut Context<Self>) {
@@ -757,7 +853,9 @@ impl ListView {
         self.model.update(cx, |m, cx| {
             m.pick_row(&self.rows, hash, mods.secondary(cx), mods.shift, cx);
         });
-        if ev.click_count() == 2 {
+        // Its details stand beside the list already: the first click brought them, and there is
+        // nothing to answer.
+        if ev.click_count() == 2 && !self.model.read(cx).details_shown(hash) {
             let h = hash.to_owned();
             self.model
                 .update(cx, |m, cx| m.open_details(Some(h), None, cx));
@@ -771,6 +869,7 @@ impl ListView {
 
     /// ↑/↓ with or without Shift (`onKey` of List.tsx).
     fn step(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        self.typed.clear();
         // Every group folded: no row to go to.
         if self.rows.is_empty() {
             return;
@@ -785,6 +884,36 @@ impl ListView {
         self.select_at(i, extend, cx);
     }
 
+    /// PageUp/PageDown: as many rows as the list shows whole, but one that stays in sight.
+    fn page(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let h = self.scroll.bounds().size.height.as_f32();
+        let n = ((h / self.steps.row.max(1.)) as usize).saturating_sub(1).max(1);
+        let last = self.rows.len() - 1;
+        let i = self.cur_index(cx).map_or(0, |i| {
+            if down { (i + n).min(last) } else { i.saturating_sub(n) }
+        });
+        self.select_at(i, extend, cx);
+    }
+
+    /// A letter goes to the name that begins with what was typed (`views::jump`).
+    fn type_letter(&mut self, letter: &str, cx: &mut Context<Self>) {
+        let typed = self.typed.push(letter, Instant::now()).to_owned();
+        let m = self.model.read(cx);
+        let of: HashMap<&str, &str> = m
+            .list_torrents()
+            .into_iter()
+            .map(|t| (t.info_hash.as_str(), t.name.as_str()))
+            .collect();
+        let names: Vec<&str> =
+            self.rows.iter().map(|h| of.get(h.as_str()).copied().unwrap_or_default()).collect();
+        if let Some(i) = jump::find(names.iter().copied(), self.cur_index(cx), &typed) {
+            self.select_at(i, false, cx);
+        }
+    }
+
     fn select_at(&mut self, i: usize, extend: bool, cx: &mut Context<Self>) {
         self.kbd = true;
         if let Some(h) = self.rows.get(i) {
@@ -793,8 +922,6 @@ impl ListView {
         }
     }
 
-    /// Alt+↑/↓: on Intake, a torrent in the queue moves; anywhere else the keys just move the
-    /// selection, as in List.tsx.
     /// The rows the keys remove: the picked ones, else the one the cursor is on.
     pub(crate) fn remove_rows(&mut self, cx: &mut Context<Self>) {
         let picked = self.model.read(cx).picked.clone();
@@ -818,27 +945,6 @@ impl ListView {
             .update(cx, |m, cx| m.invert_picked(&self.rows, cx));
     }
 
-    pub(crate) fn queue_step(&mut self, up: bool, cx: &mut Context<Self>) {
-        let cur = self
-            .cur_index(cx)
-            .and_then(|i| self.model.read(cx).torrent(&self.rows[i]).cloned());
-        if let Some(t) = cur
-            && t.kind == Kind::Intake
-            && let Some(q) = t.queue_pos
-        {
-            self.kbd = true;
-            if up {
-                if q > 0 {
-                    self.move_in_queue(&t.info_hash, q - 1, cx);
-                }
-            } else {
-                self.move_in_queue(&t.info_hash, q + 1, cx);
-            }
-            return;
-        }
-        self.step(!up, false, cx);
-    }
-
     // ---- the popup -------------------------------------------------------------------------
 
     fn popup_entries(&self, cx: &App) -> Vec<Entry> {
@@ -857,7 +963,7 @@ impl ListView {
                     None => row_menu(t, t.kind),
                 })
                 .unwrap_or_default(),
-            PopupKind::Sort => sort_menu(m.scope().unwrap_or(Kind::Intake), m.cur_order().by),
+            PopupKind::Sort => menu::order_menu(m.scope(), m.cur_order(), m.view, m.side_open),
             PopupKind::Columns { .. } => {
                 columns_menu(&m.prefs.layout.tablo.table, |c| self.column_note(c))
             }
@@ -1075,7 +1181,14 @@ impl ListView {
         let kind = self.popup.as_ref().map(|p| p.kind.clone());
         self.close_popup(true, window, cx);
         match (item.pick, kind) {
-            (Pick::Sort(k), _) => self.model.update(cx, |m, cx| m.set_sort(k, cx)),
+            // The one that is on stays as it runs: turning it round has a line of its own.
+            (Pick::Sort(k), _) => self.model.update(cx, |m, cx| {
+                if m.cur_order().by != k {
+                    m.set_sort(k, cx)
+                }
+            }),
+            (Pick::Turn, _) => self.model.update(cx, |m, cx| m.set_sort(m.cur_order().by, cx)),
+            (Pick::Side, _) => self.model.update(cx, |m, cx| m.toggle_side(cx)),
             (Pick::Filter(fk), _) => self.model.update(cx, |m, cx| m.set_filter(fk, cx)),
             (Pick::Cat(c), _) => {
                 self.cat = c;
@@ -1191,7 +1304,7 @@ impl ListView {
             .font_weight(FontWeight::NORMAL);
         // The menu of the table's columns is all in sight, its groups side by side; a plain menu
         // is one column of lines.
-        let wide = entries.iter().any(|e| matches!(e, Entry::Head(_)));
+        let wide = entries.iter().any(|e| matches!(e, Entry::Item(i) if matches!(i.pick, Pick::Table(_))));
         let block = || div().flex().flex_col().min_w(px(160.));
         let mut blocks = [block(), block(), block(), block()];
         let mut heads = 0;
@@ -1211,8 +1324,12 @@ impl ListView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_3)
                         .child(name);
-                    put(&mut blocks[block_of(heads)], head);
-                    heads += 1;
+                    if wide {
+                        put(&mut blocks[block_of(heads)], head);
+                        heads += 1;
+                    } else {
+                        card = card.child(head.px(px(10.)));
+                    }
                 }
                 Entry::Item(it) => {
                     let fg = if it.danger { p.red } else { p.text };
@@ -1255,7 +1372,7 @@ impl ListView {
                             // Four groups side by side have to fit the smallest window.
                             .gap(px(if wide { 7. } else { 10. }))
                             .px(px(if wide { 6. } else { 10. }))
-                            .py(px(6.))
+                            .min_h(theme::menu_line(p))
                             .rounded(theme::r(5.))
                             .text_color(fg)
                             .when(disabled, |s| s.opacity(0.4))
@@ -1273,7 +1390,7 @@ impl ListView {
                                         s.child(theme::icon_inherit_as(g, 16., it.on))
                                     })
                                     .when(it.on && it.glyph.is_none(), |s| {
-                                        s.child(icon(glyph::CHECK, 12.).text_color(p.k))
+                                        s.child(icon(glyph::CHECK, 12.).text_color(p.k_text()))
                                     })
                                     .when(reset, |s| {
                                         s.child(theme::svg_icon_inherit("rotate-ccw", 16.))
@@ -1362,7 +1479,7 @@ impl ListView {
     /// `app.rs` lays them out. The header and the controls fit their parts to it.
     fn list_width(&self, window: &Window, cx: &App) -> f32 {
         let m = self.model.read(cx);
-        let vw = window.viewport_size().width.as_f32();
+        let vw = crate::chrome::room(window).width.as_f32();
         let tl = &m.prefs.layout.tablo;
         let side = match m.view {
             ViewMode::Rows => tl.inspector != crate::layout::InspectorDock::Hidden,
@@ -1376,805 +1493,6 @@ impl ListView {
         vw - 24. - side_w
     }
 
-    fn render_header(
-        &mut self,
-        f: &Frame,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let n_all = f.all.len();
-        let title = match (&f.merged_name, f.mode) {
-            (Some(name), _) => name.clone(),
-            (None, Kind::Air) => L("Seeding", "Раздачи").to_owned(),
-            (None, Kind::Intake) => L("Downloads", "Загрузки").to_owned(),
-        };
-        let total = if n_all > 0 {
-            n_all.to_string()
-        } else {
-            String::new()
-        };
-        let all = &f.all;
-        let mut chips = if n_all > 0 {
-            chip_list(f.scope, f.filter, all)
-        } else {
-            Vec::new()
-        };
-        // «Все 4» beside «Отдают 4» divides nothing: the chips come when there are two groups.
-        if chips.len() < 3 && f.filter == Filter::All {
-            chips.clear();
-        }
-        // The chip «Все» has the number already.
-        let total = if chips.is_empty() { total } else { String::new() };
-        let on = chips
-            .iter()
-            .position(|(fk, _)| *fk == f.filter)
-            .unwrap_or(0);
-        // The errors stay in sight: hidden behind «More», they light a red dot on it.
-        let errors = chips
-            .iter()
-            .position(|(fk, n)| *fk == Filter::Attention && *n > 0);
-        let mode = if f.scope.is_none() {
-            Kind::Intake
-        } else {
-            f.mode
-        };
-        let add_label = if mode == Kind::Air {
-            L("Seed files", "Раздать файлы")
-        } else {
-            L("Add", "Добавить")
-        };
-        let create_label = L("Create .torrent", "Создать .torrent");
-        let more_label = L("More", "Ещё");
-
-        // What fits in one row (`head_fit`), from the widths of the parts as drawn below.
-        let fit = {
-            let tw = |window: &mut Window, s: &str, size: f32, w: FontWeight| {
-                text_width(window, s, theme::fs(size), w)
-            };
-            let chip_w = |window: &mut Window, label: &str, n: Option<usize>| {
-                22. + tw(window, label, 12., FontWeight::MEDIUM)
-                    + n.map_or(0., |n| {
-                        6. + tw(window, &n.to_string(), 12., FontWeight::MEDIUM)
-                    })
-            };
-            let widths: Vec<f32> = chips
-                .iter()
-                .map(|&(fk, n)| chip_w(window, filter_label_in(f.scope, fk), Some(n)))
-                .collect();
-            let (on_fk, on_n) = chips.get(on).copied().unwrap_or((f.filter, 0));
-            let w = HeadWidths {
-                // A few pixels of slack for the rounding of the layout.
-                list: self.list_width(window, cx) - 4.,
-                title: tw(window, &title, 18., FontWeight::SEMIBOLD)
-                    + 6.
-                    + tw(window, &total, 13., FontWeight::NORMAL),
-                chips: widths,
-                on,
-                errors,
-                more: chip_w(window, more_label, None) + 6. + 12.,
-                more_errors: chip_w(window, more_label, None) + 6. + 6. + 6. + 12.,
-                more_on: chip_w(window, filter_label_in(f.scope, on_fk), Some(on_n)) + 6. + 12.,
-                search: n_all > 0 || !f.search.is_empty(),
-                create: (f.scope == Some(Kind::Air)).then(|| {
-                    (
-                        32. + 16. + 7. + 2. + tw(window, create_label, 13., FontWeight::SEMIBOLD),
-                        32.,
-                    )
-                }),
-                rest: if f.scope.is_none() && f.air { 12. + 30. } else { 0. }
-                    + 12.
-                    + 32.
-                    + 16.
-                    + 7.
-                    + tw(window, add_label, 13., FontWeight::BOLD),
-            };
-            head_fit(&w)
-        };
-
-        let mut head = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(px(34.))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme::font_display())
-                    .text_size(theme::fs(18.))
-                    .line_height(theme::fs(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .ml(px(-6.))
-                    .text_size(theme::fs(13.))
-                    .text_color(p.text_3)
-                    .child(total),
-            );
-        if !chips.is_empty() {
-            // One row at every width: the chips that do not fit wait behind «More».
-            let k = fit.chips.min(chips.len());
-            self.chips_shown = k;
-            // The window grew and every chip fits again: «More» and its menu go.
-            if k == chips.len()
-                && matches!(
-                    self.popup.as_ref().map(|x| &x.kind),
-                    Some(PopupKind::Filter)
-                )
-            {
-                self.close_popup(false, window, cx);
-            }
-            let mut row = div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(4.))
-                .ml(px(4.));
-            for &(fk, n) in &chips[..k] {
-                row = row.child(
-                    ui::chip(
-                        SharedString::from(format!("chip-{fk:?}")),
-                        filter_label_in(f.scope, fk),
-                        n,
-                        fk == f.filter,
-                        fk == Filter::Attention,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        this.model.update(cx, |m, cx| m.set_filter(fk, cx));
-                        // A chip is a Tab stop; a click on it leaves the keys with the rows it
-                        // filters, as a toolbar's buttons do.
-                        if !ev.is_keyboard() {
-                            window.focus(&this.focus, cx);
-                        }
-                    })),
-                );
-            }
-            if k < chips.len() {
-                let hidden_on = on >= k;
-                // The errors behind «More» light its dot unless they are the filter it shows.
-                let hidden_errors = errors.filter(|i| *i >= k && *i != on);
-                let (label, n) = if hidden_on {
-                    (filter_label_in(f.scope, chips[on].0), Some(chips[on].1))
-                } else {
-                    (more_label, None)
-                };
-                let open = matches!(
-                    self.popup.as_ref().map(|x| &x.kind),
-                    Some(PopupKind::Filter)
-                );
-                let card = self.popup_at(3, p, cx).map(|(card, ..)| card);
-                row = row.child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(
-                            ui::more_chip(
-                                "chip-more",
-                                label,
-                                n,
-                                hidden_on,
-                                hidden_errors.is_some(),
-                                p,
-                            )
-                            .when(!open, |d| {
-                                d.tooltip(tip(if hidden_errors.is_some() {
-                                    L(
-                                        "More filters; some torrents have errors",
-                                        "Другие фильтры; есть раздачи с ошибками",
-                                    )
-                                } else {
-                                    L("More filters", "Другие фильтры")
-                                }))
-                            })
-                            .on_click(cx.listener(
-                                move |this, ev: &ClickEvent, window, cx| {
-                                    if this.just_closed(PopupKind::Filter.slot(), ev) {
-                                        return;
-                                    }
-                                    if matches!(
-                                        this.popup.as_ref().map(|x| &x.kind),
-                                        Some(PopupKind::Filter)
-                                    ) {
-                                        this.close_popup(true, window, cx);
-                                    } else {
-                                        this.open_popup(PopupKind::Filter, window, cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .when_some(card, |this, card| {
-                            this.child(
-                                div().absolute().top(px(30.)).left_0().child(
-                                    deferred(
-                                        anchored().snap_to_window_with_margin(px(4.)).child(card),
-                                    )
-                                    .with_priority(2),
-                                ),
-                            )
-                        }),
-                );
-            }
-            head = head.child(row);
-        }
-        head = head.child(div().flex_1());
-        if n_all > 0 || !f.search.is_empty() {
-            // The shortcut's hint leaves a narrowed box: what the box is for comes first.
-            let hint = fit.search_w >= SEARCH_W - 2.;
-            let keys = crate::keys::shown("Ctrl+F");
-            let hint_w = 6. + 10. + text_width(window, &keys, theme::fs(10.5), FontWeight::MEDIUM);
-            let room = fit.search_w - 2. - 10. - 6. - 16. - 6. - if hint { hint_w } else { 0. };
-            let words = L("Find in the list", "Найти в списке");
-            let whole = text_width(window, words, theme::fs(13.), FontWeight::NORMAL) <= room;
-            let words = if whole { words } else { L("Find", "Найти") };
-            let state = self.ensure_search(words, window, cx);
-            let field = state.clone();
-            let focused = state.focus_handle(cx).is_focused(window);
-            let empty = state.read(cx).value().trim().is_empty();
-            head = head.child(
-                div()
-                    .id("list-search")
-                    .key_context(SEARCH)
-                    .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        if !field.focus_handle(cx).is_focused(window) {
-                            field.update(cx, |s, cx| s.focus(window, cx));
-                        }
-                        window.prevent_default();
-                    })
-                    .on_action(cx.listener(|this, _: &SearchEscape, window, cx| {
-                        this.model
-                            .update(cx, |m, cx| m.set_search(String::new(), cx));
-                        window.focus(&this.focus, cx);
-                    }))
-                    .flex_shrink_0()
-                    .w(px(fit.search_w))
-                    .h(theme::ctl(30.))
-                    .rounded(theme::r(6.))
-                    .bg(p.raise_2)
-                    .border_1()
-                    .border_color(if focused {
-                        p.line_2
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_color(p.text_3)
-                    .child(icon(glyph::SEARCH, 16.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::fs(13.))
-                            .text_color(p.text)
-                            .child(
-                                Input::new(&state)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .h(theme::ctl(26.))
-                                    .px_0()
-                                    .text_size(theme::fs(13.)),
-                            ),
-                    )
-                    .when(!focused && empty && hint, |this| {
-                        this.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(theme::r(4.))
-                                .bg(p.raise_3)
-                                .text_size(theme::fs(10.5))
-                                .line_height(theme::fs(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_3)
-                                .child(keys),
-                        )
-                    })
-                    .tooltip(tip(L(
-                        "Find by name (Ctrl+F)",
-                        "Найти по названию (Ctrl+F)",
-                    ))),
-            );
-        }
-        // An empty list has the same ways in, larger, in its middle: the header does not
-        // repeat them.
-        if f.all.is_empty() {
-            return head.into_any_element();
-        }
-        // Air only: the merged tab has its own way to seed (the round button beside Add), and
-        // Ctrl+Shift+N, the palette and the menus still create a .torrent there. Short of room
-        // it keeps only its icon.
-        if f.scope == Some(Kind::Air) {
-            let create = if fit.tight {
-                let (hover_bg, press) = (p.raise_3, anim::pressed(p.raise_3, p.text));
-                div()
-                    .id("list-create")
-                    .flex_shrink_0()
-                    .size(theme::ctl(32.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.line_2)
-                    .bg(p.raise_2)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(p.text)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(press))
-                    .child(icon(glyph::CREATE, 16.))
-            } else {
-                button(
-                    "list-create",
-                    Variant::Ghost,
-                    false,
-                    Some(glyph::CREATE),
-                    create_label,
-                    p,
-                )
-            };
-            head = head.child(
-                create
-                    .tooltip(tip(L(
-                        "Create a .torrent from your own folder",
-                        "Создать .torrent из своей папки",
-                    )))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model.update(cx, |m, cx| m.open_create(true, cx))
-                    })),
-            );
-        }
-        // One list with Air on has both ways in, the seeding one as a round button beside Add,
-        // so the header keeps room for its chips.
-        if f.scope.is_none() && f.air {
-            head = head.child(
-                icon_button("list-seed", glyph::AIR, p)
-                    .tooltip(tip(L(
-                        "Seed your own files through the VPN",
-                        "Раздать свои файлы через VPN",
-                    )))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.update(cx, |m, cx| {
-                            m.open_gate(
-                                Some(Gate {
-                                    kind: Kind::Air,
-                                    source: None,
-                                }),
-                                cx,
-                            )
-                        })
-                    })),
-            );
-        }
-        head.child(
-            button(
-                "list-add",
-                if mode == Kind::Air {
-                    Variant::Tint
-                } else {
-                    Variant::Primary
-                },
-                false,
-                Some(glyph::ADD),
-                add_label,
-                p,
-            )
-            .tooltip(tip(L("Ctrl+O", "Ctrl+O")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.model.update(cx, |m, cx| {
-                    m.open_gate(
-                        Some(Gate {
-                            kind: mode,
-                            source: None,
-                        }),
-                        cx,
-                    )
-                })
-            })),
-        )
-        .into_any_element()
-    }
-
-    fn render_controls(
-        &mut self,
-        f: &Frame,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // As tall as the view switch, so the bar of the picked ones that takes its place at a
-        // selection is exactly as tall and nothing under it moves.
-        let bar_h = controls_h();
-        let bar = div().flex().items_center().gap(px(10.)).h(px(bar_h));
-        // The bar of the picked ones rises in where the controls were; picked from the
-        // keyboard, it is simply there.
-        let picked = !f.picked.is_empty();
-        let shown = motion::tween_unless(
-            window,
-            cx,
-            "bulk-bar",
-            if picked { 1. } else { 0. },
-            motion::POP_IN,
-            self.kbd,
-        );
-        if picked {
-            return bar
-                .child(motion::rise_by(self.render_bulk(f, p, window, cx), shown, 6.))
-                .into_any_element();
-        }
-        let sort_open = matches!(self.popup.as_ref().map(|x| &x.kind), Some(PopupKind::Sort));
-        let cat_open = matches!(
-            self.popup.as_ref().map(|x| &x.kind),
-            Some(PopupKind::Category)
-        );
-        // A column of the table that the menu has no line for, and the order turned round, say so
-        // here too.
-        let sort_now = if f.order.turned {
-            format!("{} ↑", sort_label(f.order.by))
-        } else {
-            sort_label(f.order.by).to_owned()
-        };
-        let mut sort_labels: Vec<&str> = sorts_in(f.scope).into_iter().map(sort_label).collect();
-        sort_labels.push(&sort_now);
-        let sort_w = fit_width(window, &sort_labels);
-        let trackers = tracker_lines(self.model.read(cx), &self.cat);
-        let cat_w = (!f.cats.is_empty() || !trackers.is_empty()).then(|| {
-            let mut labels: Vec<String> = vec![Cat::All.label(), Cat::None.label()];
-            labels.extend(f.cats.iter().cloned());
-            labels.extend(trackers.iter().map(|(t, _)| t.label()));
-            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            fit_width(window, &refs)
-        });
-        let finds = f.scope != Some(Kind::Air);
-        let side_label = if f.side_open {
-            L("Hide summary", "Скрыть сводку")
-        } else {
-            L("Summary and queue", "Сводка и очередь")
-        };
-        let (rows_label, table_label) = (L("Rows", "Строки"), L("Table", "Таблица"));
-
-        // What fits in one row (`ctrl_fit`): the words of the buttons go first, then the
-        // selects narrow.
-        let fit = {
-            let tw = |window: &mut Window, s: &str, w: FontWeight| {
-                text_width(window, s, theme::fs(12.), w)
-            };
-            let quiet = |window: &mut Window, s: &str| {
-                (24. + 16. + 7. + tw(window, s, FontWeight::SEMIBOLD), 28.)
-            };
-            let seg =
-                |window: &mut Window, s: &str| 20. + 16. + 6. + tw(window, s, FontWeight::MEDIUM);
-            let mut tools = Vec::new();
-            if finds {
-                tools.push(quiet(window, L("Find torrents", "Найти торрент")));
-                tools.push(quiet(window, "RSS"));
-            }
-            let seg_full = 6. + 2. + seg(window, rows_label) + seg(window, table_label);
-            ctrl_fit(&CtrlWidths {
-                list: self.list_width(window, cx) - 4.,
-                sort: sort_w,
-                cat: cat_w,
-                tools,
-                side: (f.view == ViewMode::Table).then(|| quiet(window, side_label)),
-                seg: (seg_full, 6. + 2. + 2. * (20. + 16.)),
-            })
-        };
-
-        // An empty list has nothing to sort; the bar stays for Search, RSS and the view.
-        let mut bar = bar.when(!f.all.is_empty(), |bar| {
-            bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    .text_color(p.text_3)
-                    .child(icon(glyph::SORT, 16.))
-                    .child(self.select_with_popup(
-                        "list-sort",
-                        &sort_now,
-                        fit.sort_w,
-                        sort_open,
-                        PopupKind::Sort,
-                        p,
-                        cx,
-                    )),
-            )
-        });
-        if cat_w.is_some() && !f.all.is_empty() {
-            bar = bar.child(self.select_with_popup(
-                "list-cat",
-                &self.cat.label(),
-                fit.cat_w,
-                cat_open,
-                PopupKind::Category,
-                p,
-                cx,
-            ));
-        }
-        bar = bar.child(div().flex_1());
-        // Short of room these keep only their glyphs; the tooltips say what they are.
-        let quiet = |id: &'static str, g: char, label: &'static str, word: bool| {
-            if word {
-                button(id, Variant::Quiet, true, Some(g), label, p)
-            } else {
-                quiet_icon(id, g, p)
-            }
-        };
-        if finds {
-            bar = bar
-                .child(
-                    quiet(
-                        "list-tsearch",
-                        glyph::FIND,
-                        L("Find torrents", "Найти торрент"),
-                        fit.words,
-                    )
-                    .tooltip(tip(L(
-                        "Find torrents through search plugins and indexers",
-                        "Найти торренты через плагины поиска и индексаторы",
-                    )))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model.update(cx, |m, cx| m.open_search(true, cx))
-                    })),
-                )
-                .child(
-                    quiet("list-rss", glyph::RSS, "RSS", fit.words)
-                        .tooltip(tip(L(
-                            "RSS feeds and auto-download rules",
-                            "RSS-ленты и правила автозагрузки",
-                        )))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model.update(cx, |m, cx| m.open_rss(true, cx))
-                        })),
-                );
-        }
-        if f.view == ViewMode::Table {
-            bar = bar.child(
-                quiet("list-side", glyph::SIDE, side_label, fit.side_word)
-                    .when(!fit.side_word, |d| d.tooltip(tip(side_label)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model.update(cx, |m, cx| m.toggle_side(cx))
-                    })),
-            );
-        }
-        let seg = |id: &'static str, g, label, title, v: ViewMode, cx: &mut Context<Self>| {
-            seg_button(
-                id,
-                g,
-                if fit.seg_words { label } else { "" },
-                f.view == v,
-                p,
-            )
-            .tooltip(tip(title))
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.set_view(v, cx))),
-            )
-        };
-        bar.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .gap(px(2.))
-                .p(px(3.))
-                .rounded(theme::r(8.))
-                .bg(p.raise_2)
-                .child(seg(
-                    "list-rows",
-                    glyph::LIST,
-                    rows_label,
-                    L("Rows with details", "Строки с подробностями"),
-                    ViewMode::Rows,
-                    cx,
-                ))
-                .child(seg(
-                    "list-table",
-                    glyph::TABLE,
-                    table_label,
-                    L("Dense table with columns", "Плотная таблица со столбцами"),
-                    ViewMode::Table,
-                    cx,
-                )),
-        )
-        .into_any_element()
-    }
-
-    /// A select box and, while it is open (or on its way out), its choices under it.
-    #[allow(clippy::too_many_arguments)]
-    fn select_with_popup(
-        &self,
-        id: &'static str,
-        label: &str,
-        width: f32,
-        open: bool,
-        kind: PopupKind,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let card = self.popup_at(kind.slot(), p, cx).map(|(card, ..)| card);
-        div()
-            .relative()
-            .flex_shrink_0()
-            .child(select_box(id, label, width, open, p).on_click(cx.listener(
-                move |this, ev: &ClickEvent, window, cx| {
-                    if this.just_closed(kind.slot(), ev) {
-                        return;
-                    }
-                    if this.popup.as_ref().map(|x| &x.kind) == Some(&kind) {
-                        this.close_popup(true, window, cx);
-                    } else {
-                        this.open_popup(kind.clone(), window, cx);
-                    }
-                },
-            )))
-            .when_some(card, |this, card| {
-                this.child(
-                    div().absolute().top(px(30.)).left_0().child(
-                        deferred(anchored().snap_to_window_with_margin(px(4.)).child(card))
-                            .with_priority(2),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn render_bulk(
-        &mut self,
-        f: &Frame,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let picked: HashSet<_> = f.picked.iter().collect();
-        let list: Vec<&Torrent> = f
-            .all
-            .iter()
-            .copied()
-            .filter(|t| picked.contains(&t.info_hash))
-            .collect();
-        let size: u64 = list.iter().map(|t| t.selected_bytes).sum();
-        let n = list.len();
-        let count_text = match lang() {
-            Lang::En => format!("{n} selected"),
-            Lang::Ru => format!("Выбрано {n}"),
-        };
-        let size_text = bytes(size);
-        let (pause_l, resume_l, check_l, remove_l) = (
-            L("Pause", "Пауза"),
-            L("Resume", "Продолжить"),
-            L("Check", "Проверить"),
-            L("Remove…", "Убрать…"),
-        );
-        // The bar never runs past the column (Russian words in a 960 px window did): short of
-        // room the three commands keep only their glyphs, then «Remove» too and the size goes.
-        let level = {
-            let tw = |window: &mut Window, s: &str, size: f32, w: FontWeight| {
-                text_width(window, s, theme::fs(size), w)
-            };
-            let btn = |window: &mut Window, s: &str| {
-                24. + 16. + 7. + 2. + tw(window, s, 12., FontWeight::SEMIBOLD)
-            };
-            let quiet = |window: &mut Window, s: &str| {
-                24. + 16. + 7. + tw(window, s, 12., FontWeight::SEMIBOLD)
-            };
-            let fixed = 12. + 4. + 2. + 8. * 8. + 30. + 30.;
-            let head = tw(window, &count_text, 13., FontWeight::SEMIBOLD);
-            let size_w = tw(window, &size_text, 12., FontWeight::NORMAL);
-            let words = btn(window, pause_l) + btn(window, resume_l) + btn(window, check_l);
-            let remove_w = quiet(window, remove_l);
-            let room = self.list_width(window, cx) - 4.;
-            if fixed + head + size_w + words + remove_w <= room {
-                0
-            } else if fixed + head + size_w + 3. * 30. + remove_w <= room {
-                1
-            } else {
-                2
-            }
-        };
-        let cmd = |id: &'static str, g: char, label: &'static str| -> gpui_kit::Stateful<Div> {
-            if level == 0 {
-                button(id, Variant::Ghost, true, Some(g), label, p)
-            } else {
-                icon_button(id, g, p).tooltip(tip(label))
-            }
-        };
-        let remove = if level < 2 {
-            button(
-                "bulk-remove",
-                Variant::Quiet,
-                true,
-                Some(glyph::DELETE),
-                remove_l,
-                p,
-            )
-        } else {
-            icon_button("bulk-remove", glyph::DELETE, p).tooltip(tip(remove_l))
-        };
-        div()
-            .flex_1()
-            .h(px(controls_h()))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .pl(px(12.))
-            .pr(px(4.))
-            .rounded(theme::r(8.))
-            .bg(ui::mix_over(p.k, p.raise, 0.16))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(theme::fs(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(count_text),
-            )
-            .when(level < 2, |d| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme::fs(12.))
-                        .text_color(p.text_3)
-                        .child(size_text),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                cmd("bulk-pause", glyph::PAUSE, pause_l).on_click(cx.listener(|this, _, _, cx| {
-                    actions::run(&this.model, RowAct::Pause, None, cx)
-                })),
-            )
-            .child(
-                cmd("bulk-resume", glyph::PLAY, resume_l).on_click(cx.listener(|this, _, _, cx| {
-                    actions::run(&this.model, RowAct::Resume, None, cx)
-                })),
-            )
-            .child(
-                // As the row menu's check: "Confirm torrent recheck" asks first.
-                cmd("bulk-check", glyph::RECHECK, check_l).on_click(cx.listener(|this, _, _, cx| {
-                    actions::run(&this.model, RowAct::Check, None, cx)
-                })),
-            )
-            .child(
-                // An icon only: the bar has to fit a 960 px window.
-                icon_button("bulk-edit", glyph::EDIT, p)
-                    .tooltip(tip(L(
-                        "Category, tags, limits (Alt+Enter)",
-                        "Категория, метки, пределы (Alt+Enter)",
-                    )))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        actions::run(&this.model, RowAct::Edit, None, cx)
-                    })),
-            )
-            .child(
-                remove.on_click(cx.listener(|this, _, _, cx| {
-                    this.model.update(cx, |m, cx| {
-                        let picked: HashSet<_> = m.picked.iter().collect();
-                        let hashes: Vec<String> = m
-                            .list_torrents()
-                            .into_iter()
-                            .filter(|t| picked.contains(&t.info_hash))
-                            .map(|t| t.info_hash.clone())
-                            .collect();
-                        m.ask_remove(Some(hashes), cx)
-                    })
-                })),
-            )
-            .child(
-                icon_button("bulk-clear", glyph::CANCEL, p)
-                    .tooltip(tip(L("Clear selection (Esc)", "Снять выделение (Esc)")))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_picked(Vec::new(), cx))),
-            )
-    }
-
     /// The list has nothing yet (`Empty` of List.tsx); `scope`: its network, none in the one
     /// list.
     fn render_empty(
@@ -2185,18 +1503,8 @@ impl ListView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mode = scope.unwrap_or(Kind::Intake);
-        let picture = window.viewport_size().height.as_f32() >= hints::SHORT_WINDOW;
-        let gate = move |this: &mut Self, cx: &mut Context<Self>| {
-            this.model.update(cx, |m, cx| {
-                m.open_gate(
-                    Some(Gate {
-                        kind: mode,
-                        source: None,
-                    }),
-                    cx,
-                )
-            })
-        };
+        let picture = crate::chrome::room(window).height.as_f32() >= hints::SHORT_WINDOW;
+        let gate = move |this: &mut Self, cx: &mut Context<Self>| this.open_gate(mode, cx);
         let (title, text) = match scope {
             // What Air is, in a line («Вид и подсказки», round 13).
             Some(Kind::Air) => (
@@ -2274,12 +1582,22 @@ impl ListView {
                         Variant::Ghost,
                         false,
                         Some(glyph::FIND),
-                        L("Find a torrent", "Найти торрент"),
+                        L("Find torrents", "Найти торрент"),
                         p,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.update(cx, |m, cx| m.open_search(true, cx))
                     })),
+                )
+                .child(
+                    button("empty-rss", Variant::Quiet, false, Some(glyph::RSS), "RSS", p)
+                        .tooltip(tip(L(
+                            "RSS feeds and auto-download rules",
+                            "RSS-ленты и правила автозагрузки",
+                        )))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.open_rss(true, cx))
+                        })),
                 ),
         };
         let empty = div()
@@ -2366,34 +1684,85 @@ impl ListView {
             scope.push(self.cat.label());
         }
         let scope = scope.join(" · ");
-        let text = match (q.is_empty(), scope.is_empty(), lang()) {
-            (false, false, Lang::En) => format!("No matches for “{q}” in “{scope}”."),
-            (false, false, Lang::Ru) => format!("В «{scope}» ничего не найдено по запросу «{q}»."),
-            (false, true, Lang::En) => format!("No matches for “{q}”."),
-            (false, true, Lang::Ru) => format!("По запросу «{q}» ничего не найдено."),
-            (true, false, Lang::En) => format!("Nothing is in “{scope}” right now."),
-            (true, false, Lang::Ru) => format!("Сейчас в «{scope}» ничего нет."),
-            (true, true, _) => L("Nothing found.", "Ничего не нашлось.").to_owned(),
+        let text = match (q.is_empty(), scope.is_empty()) {
+            (false, false) => Lf!(
+                "No matches for “{q}” in “{scope}”.",
+                "В «{scope}» ничего не найдено по запросу «{q}».",
+            ),
+            (false, true) => Lf!("No matches for “{q}”.", "По запросу «{q}» ничего не найдено."),
+            (true, false) => Lf!(
+                "Nothing is in “{scope}” right now.",
+                "Сейчас в «{scope}» ничего нет.",
+            ),
+            (true, true) => L("Nothing found.", "Ничего не нашлось.").to_owned(),
         };
-        let hint = if q.is_empty() {
-            L(
-                "The filter hides the rest of the tab.",
-                "Остальное на вкладке скрыто фильтром.",
-            )
+        // Under another filter there may be some: that is not «not in the list».
+        let low = q.to_lowercase();
+        let query = find::Query::new(&low);
+        let aside = if q.is_empty() || scope.is_empty() {
+            0
         } else {
-            L(
-                "Try part of the name or at least 6 digits of the info hash.",
-                "Введите часть названия или хотя бы 6 символов хеша раздачи.",
-            )
+            f.all.iter().filter(|t| query.matches(t)).count()
         };
+        // Not here is where Search begins: the words go with it.
+        let seek = !q.is_empty() && aside == 0 && f.scope != Some(Kind::Air);
+        let hint = if q.is_empty() {
+            L("The filter hides the other torrents.", "Остальные раздачи скрыты фильтром.").to_owned()
+        } else if aside > 0 {
+            Lf!("Among all torrents: {aside}.", "Среди всех раздач нашлось: {aside}.")
+        } else if seek {
+            L(
+                "Your list has no such torrent. It may be on the internet.",
+                "В списке такого торрента нет. Возможно, он есть в интернете.",
+            )
+            .to_owned()
+        } else {
+            L("Try another part of the name.", "Попробуйте другую часть названия.").to_owned()
+        };
+        let words: String = if q.chars().count() > 28 {
+            q.chars().take(27).chain(['…']).collect()
+        } else {
+            q.to_owned()
+        };
+        let query = q.to_owned();
+        let seek = seek.then(|| {
+            let label = Lf!("Find torrents: “{words}”", "Найти торрент «{words}»");
+            button("list-seek", Variant::Primary, true, Some(glyph::FIND), label, p)
+                .debug_selector(|| "list-seek".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let query = query.clone();
+                    this.model.update(cx, |m, cx| m.search_for(query, cx));
+                }))
+        });
+        let (look, label) = if aside > 0 {
+            (Variant::Primary, L("Show what was found", "Показать найденное"))
+        } else {
+            (Variant::Ghost, L("Show all", "Показать все"))
+        };
+        let show = button("list-show-all", look, true, None, label, p)
+            .debug_selector(|| "list-show-all".into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // The category too: the filter alone could still show nothing.
+                this.cat = Cat::All;
+                cx.notify();
+                this.model.update(cx, |m, cx| {
+                    // What was looked for is there, only the filter goes.
+                    if aside == 0 {
+                        m.set_search(String::new(), cx);
+                    }
+                    m.set_filter(Filter::All, cx);
+                });
+            }));
         div()
             .id("list-none")
+            .flex_1()
             .flex()
             .flex_col()
             .items_center()
+            .justify_center()
             .gap(px(6.))
             .px(px(24.))
-            .py(px(28.))
+            .py(px(20.))
             .child(
                 div()
                     .size(theme::ctl(36.))
@@ -2423,25 +1792,7 @@ impl ListView {
                     .child(hint),
             )
             .child(
-                button(
-                    "list-show-all",
-                    Variant::Ghost,
-                    true,
-                    None,
-                    L("Show all", "Показать все"),
-                    p,
-                )
-                .mt(px(6.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    // List.tsx clears the search and the filter; the category goes too, or
-                    // "Show all" could still show nothing.
-                    this.cat = Cat::All;
-                    cx.notify();
-                    this.model.update(cx, |m, cx| {
-                        m.set_search(String::new(), cx);
-                        m.set_filter(Filter::All, cx);
-                    });
-                })),
+                div().mt(px(6.)).flex().flex_wrap().justify_center().gap(px(8.)).children(seek).child(show),
             )
             .into_any_element()
     }
@@ -2467,6 +1818,15 @@ fn put(to: &mut Div, child: impl IntoElement) {
 /// How high a row of the rows view is, at the user's density and text size.
 fn row_height() -> f32 {
     theme::row_h(theme::grow(theme::fit().tablo_row))
+}
+
+/// The row that stands where `gone` stood among the rows `was`: the next one that is still there,
+/// else the last one before it.
+pub(crate) fn heir(was: &[String], gone: &str, now: &[&Torrent]) -> Option<String> {
+    let i = was.iter().position(|h| h == gone)?;
+    let here: HashSet<&str> = now.iter().map(|t| t.info_hash.as_str()).collect();
+    let near = was[i..].iter().chain(was[..i].iter().rev());
+    near.into_iter().find(|h| here.contains(h.as_str())).cloned()
 }
 
 /// The categories of the open tab: those of Settings, then those only torrents have.
@@ -2515,177 +1875,6 @@ fn chip_list(scope: Option<Kind>, current: Filter, all: &[&Torrent]) -> Vec<(Fil
         .collect()
 }
 
-/// The search box of the header: wide, narrow, and the least it narrows to (it drops its hint
-/// below the narrow width).
-const SEARCH_W: f32 = 196.;
-const SEARCH_TIGHT: f32 = 156.;
-const SEARCH_MIN: f32 = 120.;
-
-/// How wide the header's parts are, in the user's font and text size.
-#[derive(Clone, Debug, Default)]
-struct HeadWidths {
-    list: f32,
-    /// The heading with its count.
-    title: f32,
-    /// Each chip in its order; the chosen one, and the errors' chip if it has any.
-    chips: Vec<f32>,
-    on: usize,
-    errors: Option<usize>,
-    /// «More» alone, with the errors' count, and showing the chosen filter instead.
-    more: f32,
-    more_errors: f32,
-    more_on: f32,
-    /// Whether there is a search box; "Create .torrent" whole and as an icon.
-    search: bool,
-    create: Option<(f32, f32)>,
-    /// Everything after those (the seed button, Add) with the gaps before them.
-    rest: f32,
-}
-
-/// What the header keeps.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct HeadFit {
-    /// "Create .torrent" keeps only its icon.
-    tight: bool,
-    /// How many chips show; the rest wait behind «More».
-    chips: usize,
-    search_w: f32,
-}
-
-/// The header stays one row at every width. Short of room the search box narrows and "Create
-/// .torrent" keeps only its icon; then the last chips go behind «More» (which shows the chosen
-/// filter when it is one of them); at the last the search box narrows to its least.
-fn head_fit(w: &HeadWidths) -> HeadFit {
-    let n = w.chips.len();
-    let total = |f: &HeadFit| -> f32 {
-        let chips = if n == 0 {
-            0.
-        } else {
-            let k = f.chips.min(n);
-            let shown = w.chips[..k].iter().sum::<f32>() + 4. * k.saturating_sub(1) as f32;
-            let more = if k == n {
-                0.
-            } else {
-                let gap = if k > 0 { 4. } else { 0. };
-                gap + if w.on >= k {
-                    // The chosen filter on «More», and the errors' dot beside it.
-                    w.more_on
-                        + if w.errors.is_some_and(|i| i >= k && i != w.on) {
-                            12.
-                        } else {
-                            0.
-                        }
-                } else if w.errors.is_some_and(|i| i >= k) {
-                    w.more_errors
-                } else {
-                    w.more
-                }
-            };
-            12. + 4. + shown + more
-        };
-        let search = if w.search { 12. + f.search_w } else { 0. };
-        let create = w
-            .create
-            .map_or(0., |(full, icon)| 12. + if f.tight { icon } else { full });
-        w.title + chips + 12. + search + create + w.rest
-    };
-    let mut f = HeadFit {
-        tight: false,
-        chips: n,
-        search_w: SEARCH_W,
-    };
-    if total(&f) <= w.list {
-        return f;
-    }
-    f.tight = true;
-    f.search_w = SEARCH_TIGHT;
-    while total(&f) > w.list && f.chips > 0 {
-        f.chips -= 1;
-    }
-    if w.search && total(&f) > w.list {
-        f.search_w = (SEARCH_TIGHT - (total(&f) - w.list)).max(SEARCH_MIN);
-    }
-    f
-}
-
-/// The height of the controls row: the view switch's (its text line and padding). The bar of
-/// the picked ones that takes its place is as tall.
-fn controls_h() -> f32 {
-    (theme::fs(18.).as_f32() + 12.).max(32.)
-}
-
-/// How wide the controls' parts are: the two selects as they fit their longest choice, the
-/// quiet buttons whole and as a glyph (Search and RSS; the summary's), the view switch with
-/// its words and without.
-#[derive(Clone, Debug, Default)]
-struct CtrlWidths {
-    list: f32,
-    sort: f32,
-    cat: Option<f32>,
-    tools: Vec<(f32, f32)>,
-    side: Option<(f32, f32)>,
-    seg: (f32, f32),
-}
-
-/// What the controls keep.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CtrlFit {
-    /// Search and RSS say their words; the summary's button does; the view switch does.
-    words: bool,
-    side_word: bool,
-    seg_words: bool,
-    sort_w: f32,
-    cat_w: f32,
-}
-
-/// A select narrowed past its longest choice cuts the shown one with "…", down to this.
-const SELECT_MIN: f32 = 110.;
-
-/// The controls stay one row and inside the list's card: Search and RSS keep only their
-/// glyphs, then the summary's button, then the view switch; at the last the selects narrow.
-fn ctrl_fit(w: &CtrlWidths) -> CtrlFit {
-    let mut f = CtrlFit {
-        words: true,
-        side_word: true,
-        seg_words: true,
-        sort_w: w.sort,
-        cat_w: w.cat.unwrap_or(0.),
-    };
-    let total = |f: &CtrlFit| -> f32 {
-        let pick = |(full, icon): (f32, f32), word: bool| if word { full } else { icon };
-        // The sort select has its glyph beside it.
-        12. + 6.
-            + f.sort_w
-            + w.cat.map_or(0., |_| 10. + f.cat_w)
-            + 10.
-            + w.tools.iter().map(|t| 10. + pick(*t, f.words)).sum::<f32>()
-            + w.side.map_or(0., |s| 10. + pick(s, f.side_word))
-            + 10.
-            + pick(w.seg, f.seg_words)
-    };
-    let steps: [fn(&mut CtrlFit); 3] = [
-        |f| f.words = false,
-        |f| f.side_word = false,
-        |f| f.seg_words = false,
-    ];
-    for drop in steps {
-        if total(&f) <= w.list {
-            return f;
-        }
-        drop(&mut f);
-    }
-    let over = total(&f) - w.list;
-    if over > 0. {
-        // The category gives first, then the sort.
-        let cat_least = f.cat_w.min(SELECT_MIN);
-        let cut = over.min(f.cat_w - cat_least);
-        f.cat_w -= cut;
-        let sort_least = f.sort_w.min(SELECT_MIN);
-        f.sort_w -= (over - cut).min(f.sort_w - sort_least);
-    }
-    f
-}
-
 /// How tall a popup of `entries` is drawn (`render_popup`): its border and padding, a 13 px
 /// line between 6 px of air for each choice, 9 px for each rule.
 fn menu_height(entries: &[Entry]) -> f32 {
@@ -2697,43 +1886,15 @@ fn menu_height(entries: &[Entry]) -> f32 {
     2. + 8. + items * (12. + line) + rules * 9.
 }
 
-/// The width of a select that fits its longest choice, as a native one does.
-fn fit_width(window: &mut Window, labels: &[&str]) -> f32 {
-    let mut f = font(theme::font_text());
-    f.weight = FontWeight::MEDIUM;
-    let widest = labels
-        .iter()
-        .map(|s| {
-            let run = TextRun {
-                len: s.len(),
-                font: f.clone(),
-                color: gpui_kit::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(
-                SharedString::from(s.to_string()),
-                theme::fs(12.),
-                &[run],
-                None,
-            );
-            f32::from(line.width)
-        })
-        .fold(0.0f32, f32::max);
-    // `select_box`: padding 10 + 8, the gap, the chevron (an 11 px glyph at the least), the
-    // border, and a pixel of air for rounding, so the longest choice is never cut short.
-    (widest + 10. + 8. + 6. + 11. + 2. + 1.).ceil()
-}
-
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _prof = crate::prof::probe("list");
         self.answer(window, cx);
         let p = theme::colors(cx);
         let snapshot = self.model.read(cx).snap.clone();
-        let torrents = snapshot.as_deref().map_or(&[][..], |s| &s.torrents);
-        let f = self.frame(torrents, window.scale_factor(), cx);
+        let f = self.frame(snapshot.as_ref(), window.scale_factor(), cx);
+
+        self.aim(&f.rows, &f.lines, &f.all, cx);
 
         // A row menu whose torrent went away closes.
         if let Some(Popup {
@@ -2773,8 +1934,6 @@ impl Render for ListView {
         }
 
         let header = self.render_header(&f, &p, window, cx);
-        // Always: Search and RSS are wanted most when there is nothing to download yet.
-        let controls = Some(self.render_controls(&f, &p, window, cx));
         // Air whose adapter was never chosen: the bar over the list says what to do.
         let adapter_bar = (f.scope != Some(Kind::Intake) && self.model.read(cx).needs_adapter())
             .then(|| {
@@ -2829,7 +1988,7 @@ impl Render for ListView {
             )
             .debug_selector(|| "intake-qb-go".into())
             .on_click(move |_, _, cx| model.update(cx, |m, cx| m.open_qb_import(cx)));
-            hints::qb_line(qb, go.into_any_element(), false, &p)
+            hints::qb_line(qb, go.into_any_element(), &self.model, false, &p)
         });
 
         let body: AnyElement = if f.all.is_empty() {
@@ -2853,11 +2012,24 @@ impl Render for ListView {
                 .flex_col()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                         this.kbd = false;
+                        this.hand.press();
+                        this.held.pressed_at = Some(ev.position);
                         window.focus(&this.focus, cx);
                     }),
                 )
+                // Before the row's own buttons, which keep the press to themselves.
+                .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.let_go_of(cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.let_go_of(cx)))
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                    this.hand.moves(ev.pressed_button.is_some(), Instant::now());
+                }))
+                .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<QueueMove>, _, cx| {
+                    let (hash, at) = (ev.drag(cx).0.clone(), ev.event.position);
+                    this.drag_moves(&hash, at, ev.bounds.contains(&at), cx)
+                }))
+                .on_drop(cx.listener(|this, m: &QueueMove, window, cx| this.drag_ends(&m.0, window, cx)))
                 .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step(false, false, cx)))
                 .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, false, cx)))
                 .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.step(false, true, cx)))
@@ -2875,6 +2047,19 @@ impl Render for ListView {
                 }))
                 .on_action(cx.listener(|this, _: &ExtendLast, _, cx| {
                     this.select_at(this.rows.len().saturating_sub(1), true, cx);
+                }))
+                .on_action(cx.listener(|this, _: &PagePrev, _, cx| this.page(false, false, cx)))
+                .on_action(cx.listener(|this, _: &PageNext, _, cx| this.page(true, false, cx)))
+                .on_action(cx.listener(|this, _: &ExtendPagePrev, _, cx| this.page(false, true, cx)))
+                .on_action(cx.listener(|this, _: &ExtendPageNext, _, cx| this.page(true, true, cx)))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    // In a box or on a button of a row the letters are theirs.
+                    if this.focus.is_focused(window)
+                        && let Some(letter) = jump::letter(&ev.keystroke)
+                    {
+                        this.type_letter(&letter, cx);
+                        cx.stop_propagation();
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &OpenRow, window, cx| {
                     // A button in a row has the focus: the key presses that.
@@ -2894,6 +2079,11 @@ impl Render for ListView {
                         cx.propagate();
                         return;
                     }
+                    // «Arch L…»: a Space inside a name being typed pauses nothing.
+                    if this.typed.typing(Instant::now()) {
+                        this.type_letter(" ", cx);
+                        return;
+                    }
                     let t = this
                         .cur_index(cx)
                         .and_then(|i| this.model.read(cx).torrent(&this.rows[i]).cloned());
@@ -2911,7 +2101,13 @@ impl Render for ListView {
                 }))
                 .on_action(cx.listener(|this, _: &PickAll, _, cx| this.pick_all(cx)))
                 .on_action(cx.listener(|this, _: &InvertPicked, _, cx| this.invert_picked(cx)))
-                .on_action(cx.listener(|this, _: &ClearPicked, _, cx| {
+                .on_action(cx.listener(|this, _: &ClearPicked, window, cx| {
+                    if this.held.let_go() {
+                        // Esc lets go of the drag, and of nothing else.
+                        cx.stop_active_drag(window);
+                        cx.notify();
+                        return;
+                    }
                     if this.model.read(cx).picked.is_empty() {
                         cx.propagate();
                     } else {
@@ -2966,8 +2162,7 @@ impl Render for ListView {
             .children(adapter_bar)
             .children(folder_line)
             .children(qb_line)
-            .child(header)
-            .children(controls)
+            .children(header)
             .child(body)
             .children(popup)
             .children(columns)

@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(not(target_family = "wasm"))]
 use aws_lc_rs::rand::SecureRandom as _;
 use parking_lot::Mutex;
 
@@ -112,7 +111,6 @@ enum Begin {
     Banned,
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// One sign-in check under way. Dropped before `finish` (the request was cancelled, the
 /// connection closed), it leaves nothing counted.
 struct Attempt<'a> {
@@ -124,7 +122,6 @@ struct Attempt<'a> {
     done: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Attempt<'_> {
     /// The check's result: a success forgets the address's failures, a failure counts and
     /// bans it once the limit is reached. True when it is banned now.
@@ -169,7 +166,6 @@ impl Attempt<'_> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if self.done || !self.tracked {
@@ -198,7 +194,6 @@ const MAX_FAILURE_ENTRIES: usize = 4096;
 /// Most PBKDF2 checks at once (each takes a core for a fraction of a second).
 const MAX_VERIFY_AT_ONCE: usize = 2;
 
-#[cfg(not(target_family = "wasm"))]
 pub struct Auth {
     sessions: Mutex<HashMap<String, Session>>,
     /// Bypass and Basic-auth clients by address; never looked up by a cookie.
@@ -209,7 +204,6 @@ pub struct Auth {
     attempt_done: tokio::sync::Notify,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Default for Auth {
     fn default() -> Self {
         Self {
@@ -236,7 +230,6 @@ pub fn ban_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn digest(parts: &[&str]) -> [u8; 32] {
     let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for p in parts {
@@ -256,7 +249,6 @@ pub enum LoginError {
     Banned,
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn new_sid() -> String {
     const ALNUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut bytes = [0u8; 32];
@@ -269,7 +261,6 @@ fn new_sid() -> String {
         .collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// 32 random letters and digits.
 pub fn random_token() -> String {
     new_sid()
@@ -289,7 +280,6 @@ fn client_expired(last: Instant, timeout_secs: u32) -> bool {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Auth {
     pub fn is_banned(&self, ip: IpAddr) -> bool {
         let key = ban_key(ip);

@@ -15,10 +15,10 @@ use crate::{
 };
 
 /// A folder of the test's own, gone with it.
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Temp {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("bolt-names-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -27,7 +27,7 @@ impl Temp {
 
     /// A .torrent called `name` with `files` ("Sample/a.mkv" and its size); one without a path is
     /// a torrent of a single file.
-    fn torrent(&self, name: &str, files: &[(&str, u64)]) -> Source {
+    pub(super) fn torrent(&self, name: &str, files: &[(&str, u64)]) -> Source {
         let text = |s: &str| [format!("{}:", s.len()).as_bytes(), s.as_bytes()].concat();
         let mut bytes = b"d4:infod".to_vec();
         match files {
@@ -45,8 +45,9 @@ impl Temp {
         bytes.extend(b"4:name");
         bytes.extend(text(name));
         let all: u64 = files.iter().map(|f| f.1).sum();
-        let pieces = all.div_ceil(1 << 14).max(1) as usize * 20;
-        bytes.extend(format!("12:piece lengthi16384e6:pieces{pieces}:").into_bytes());
+        let piece = if all > 1 << 30 { 1u64 << 26 } else { 1 << 14 };
+        let pieces = all.div_ceil(piece).max(1) as usize * 20;
+        bytes.extend(format!("12:piece lengthi{piece}e6:pieces{pieces}:").into_bytes());
         bytes.extend(vec![5u8; pieces]);
         bytes.extend(b"ee");
         let path = self.0.join(format!("{name}.torrent"));
@@ -54,7 +55,7 @@ impl Temp {
         Source::File(path.display().to_string())
     }
 
-    fn film(&self) -> Source {
+    pub(super) fn film(&self) -> Source {
         self.torrent("Film.2026", &FILM)
     }
 }
@@ -69,7 +70,7 @@ const FILM: [(&str, u64); 3] = [("Sample/film-sample.mkv", 7), ("film.mkv", 900)
 
 impl Win {
     /// The add dialog with the files of `source` in it.
-    fn add_dialog(&mut self, kind: Kind, source: Source, line: &'static str) {
+    pub(super) fn add_dialog(&mut self, kind: Kind, source: Source, line: &'static str) {
         // Room for the whole list over the buttons; a box tells of a click elsewhere only in the
         // window in front.
         self.cx.simulate_resize(gpui_kit::size(px(1200.), px(1100.)));
@@ -80,11 +81,11 @@ impl Win {
         self.tick_until("the files are listed", |w| w.drawn(line));
     }
 
-    fn here(&mut self, selector: &str) -> bool {
+    pub(super) fn here(&mut self, selector: &str) -> bool {
         bounds(self, selector.to_owned()).is_some()
     }
 
-    fn click_on(&mut self, selector: &str) {
+    pub(super) fn click_on(&mut self, selector: &str) {
         let at = bounds(self, selector.to_owned())
             .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
             .center();
@@ -92,7 +93,7 @@ impl Win {
         self.frames(2);
     }
 
-    fn right_click_on(&mut self, selector: &str) {
+    pub(super) fn right_click_on(&mut self, selector: &str) {
         let at = bounds(self, selector.to_owned()).expect("the line is drawn").center();
         self.cx.simulate_mouse_move(at, None, Modifiers::none());
         self.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
@@ -101,20 +102,20 @@ impl Win {
     }
 
     /// The name in the box of the line being renamed: the caret must be in it.
-    fn typed_name(&mut self) -> String {
+    pub(super) fn typed_name(&mut self) -> String {
         assert!(self.drawn("g-name-box"), "a name is being changed");
         let b = self.box_in_focus().expect("the caret is in the name's box");
         b.value(&mut self.cx)
     }
 
     /// Adds what the dialog shows and gives the paths of its files in the list.
-    fn added(&mut self, name: &str) -> Vec<String> {
+    pub(super) fn added(&mut self, name: &str) -> Vec<String> {
         self.click_at("g-start");
         self.wait(|m| m.gate.is_none());
         self.files_of(name)
     }
 
-    fn files_of(&mut self, name: &str) -> Vec<String> {
+    pub(super) fn files_of(&mut self, name: &str) -> Vec<String> {
         let hash = self.read(|m| {
             let all = &m.snap.as_ref().unwrap().torrents;
             all.iter().find(|t| t.original_name == name).map(|t| t.info_hash.clone())
@@ -286,27 +287,36 @@ fn a_click_elsewhere_takes_the_name_or_says_why_not(cx: &mut TestAppContext) {
     assert!(w.read(|m| m.gate.is_none()));
 }
 
-/// The mask goes by the names in the tree; what is ticked stays ticked through a rename.
+/// What is found goes by the names in the tree; what is ticked stays ticked through a rename.
 #[gpui_kit::test]
-fn the_mask_and_the_ticks_go_with_the_new_names(cx: &mut TestAppContext) {
+fn the_finder_and_the_ticks_go_with_the_new_names(cx: &mut TestAppContext) {
     let dir = Temp::new("mask");
     let mut w = open(cx, Look::Tablo);
-    w.add_dialog(Kind::Intake, dir.film(), "g-file-1");
+    let stills: Vec<String> = (0..7).map(|i| format!("Stills/{i}.jpg")).collect();
+    let files: Vec<(&str, u64)> =
+        FILM.into_iter().chain(stills.iter().map(|s| (s.as_str(), 1))).collect();
+    w.add_dialog(Kind::Intake, dir.torrent("Film.2026", &files), "g-file-1");
     w.click_on("g-ren-2");
     w.keys("ctrl-a");
     w.type_text("notes.txt");
     w.keys("enter");
-    let mask = w.find(&["mask: *.mkv, episode 0?, or /regex/", "маска: *.mkv, серия 0?, или /регулярное/"]);
-    w.click(&mask);
-    w.type_text("*.txt, film-*");
+    w.keys("ctrl-f");
+    w.frames(2);
+    w.type_text("*.txt, film-");
+    assert!(w.here("g-file-0") && w.here("g-file-2") && !w.here("g-file-1") && !w.here("g-file-3"));
     w.keys("enter");
+    // Esc closes the box: every file is in sight again, and the dialog stays.
+    w.keys("escape");
+    w.frames(2);
+    assert!(w.here("g-file-1") && w.read(|m| m.gate.is_some()));
     w.click_on("g-ren-Sample");
     w.type_text("S");
     w.keys("enter");
     w.click_on("g-ren-0");
     w.type_text("s");
     w.keys("enter");
-    assert_eq!(w.added("Film.2026"), ["S/s.mkv", "film.mkv", "notes.txt"]);
+    let added = w.added("Film.2026");
+    assert_eq!(added[..3], ["S/s.mkv", "film.mkv", "notes.txt"]);
     let hash = w.read(|m| m.selected.get(Kind::Intake).clone()).expect("the added one");
     let files = block_on(w.read(|m| m.backend()).files(&hash)).unwrap();
     let taken: Vec<u32> = files.iter().filter(|f| f.included).map(|f| f.index).collect();
@@ -320,7 +330,9 @@ fn one_file_and_one_folder_can_be_renamed_with_every_layout(cx: &mut TestAppCont
     let dir = Temp::new("one");
     let mut w = open(cx, Look::Tablo);
     let one = dir.torrent("disk.tar.gz", &[("", 40)]);
-    w.add_dialog(Kind::Intake, one, "g-file-0");
+    // One file has no list: the pencil beside the title gives its name a line.
+    w.add_dialog(Kind::Intake, one, "g-ren-0");
+    assert!(!w.here("g-file-0"));
     w.click_on("g-ren-0");
     w.type_text("backup");
     assert_eq!(w.typed_name(), "backup.tar.gz");
@@ -331,7 +343,7 @@ fn one_file_and_one_folder_can_be_renamed_with_every_layout(cx: &mut TestAppCont
     w.add_dialog(Kind::Intake, dir.torrent("Lone", &files), "g-dir-All");
     assert!(w.here("g-file-1"));
     let twisty = bounds(&mut w, "g-dir-All/B".into()).unwrap();
-    let at = gpui_kit::point(twisty.left() + px(26.), twisty.center().y);
+    let at = gpui_kit::point(twisty.left() + px(44.), twisty.center().y);
     w.cx.simulate_click(at, Modifiers::none());
     w.frames(2);
     assert!(w.here("g-file-0") && !w.here("g-file-1"), "B is closed");
@@ -349,36 +361,33 @@ fn one_file_and_one_folder_can_be_renamed_with_every_layout(cx: &mut TestAppCont
     w.keys("enter");
     assert!(w.drawn("g-name-err"));
     let twisty = bounds(&mut w, "g-dir-Whole/Z".into()).unwrap();
-    let at = gpui_kit::point(twisty.left() + px(26.), twisty.center().y);
+    let at = gpui_kit::point(twisty.left() + px(44.), twisty.center().y);
     w.cx.simulate_click(at, Modifiers::none());
     w.frames(2);
     assert!(!w.here("g-file-0") && !w.drawn("g-name-err"));
     assert_eq!(w.added("Lone"), ["Whole/Z/1.bin", "Whole/C/2.bin", "Whole/C/3.bin"]);
 }
 
-/// Several torrents in a row: each keeps the names given to it.
+/// Several torrents in one list: each keeps the names given to it.
 #[gpui_kit::test]
-fn each_torrent_of_a_queue_keeps_its_own_names(cx: &mut TestAppContext) {
+fn each_torrent_of_a_list_keeps_its_own_names(cx: &mut TestAppContext) {
     let dir = Temp::new("queue");
     let mut w = open(cx, Look::Tablo);
     w.cx.simulate_resize(gpui_kit::size(px(1200.), px(1100.)));
     w.cx.update(|window, _| window.activate_window());
     let two = ["First", "Second"].map(|n| dir.torrent(n, &[("a.bin", 1), ("b.bin", 2)]));
     w.update_model(|m, cx| m.receive_as(Kind::Intake, two.to_vec(), cx));
-    for (torrent, name) in [("First", "one"), ("Second", "two")] {
-        w.tick_until("its files", |w| {
-            w.read(|m| m.gate.as_ref().is_some_and(|g| g.source.as_ref().unwrap().key().contains(torrent)))
-                && w.drawn("g-file-0")
-        });
-        assert!(!w.here("g-back-0"), "{torrent} begins with its own names");
+    w.tick_until("both are read", |w| w.here("g-one-open-0") && w.here("g-one-open-1"));
+    for (i, name) in ["one", "two"].into_iter().enumerate() {
+        w.click_on(&format!("g-one-open-{i}"));
+        assert!(!w.here("g-back-0"), "it begins with its own names");
         w.click_on("g-ren-0");
         w.type_text(name);
-        w.keys("enter");
-        w.click_at("g-start");
-        w.tick_until("it is in the list", |w| {
-            w.read(|m| m.snap.as_ref().unwrap().torrents.iter().any(|t| t.original_name == torrent))
-        });
+        // The way back takes the name with it.
+        w.click_on("g-back");
+        assert!(!w.here("g-file-0") && w.here("g-one-0"));
     }
+    w.click_at("g-start");
     w.wait(|m| m.gate.is_none());
     assert_eq!(w.files_of("First"), ["one.bin", "b.bin"]);
     assert_eq!(w.files_of("Second"), ["two.bin", "b.bin"]);
@@ -422,6 +431,7 @@ fn files_that_are_there_already_are_told(cx: &mut TestAppContext) {
     w.add_dialog(Kind::Intake, dir.film(), "g-file-1");
     assert!(!w.drawn("g-there"));
     w.click_at("g-folder");
+    w.click_at("fm-pick");
     let to = picked.clone();
     w.cx.simulate_path_prompt_response(move |_| Some(vec![to]));
     w.tick_until("two are there", |w| w.here("g-there-1") && w.here("g-there-2"));
@@ -453,7 +463,13 @@ fn a_long_list_is_renamed_in_place(cx: &mut TestAppContext) {
     let names: Vec<String> = (0..6_000).map(|i| format!("Disc {}/{i:05}.flac", i / 1_000)).collect();
     let files: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 1)).collect();
     let mut w = open(cx, Look::Tablo);
-    w.add_dialog(Kind::Intake, dir.torrent("Box set", &files), "g-file-0");
+    w.add_dialog(Kind::Intake, dir.torrent("Box set", &files), "g-dir-root");
+    // Six folders, closed: thousands of lines are nobody's first look.
+    assert!(w.here("g-dir-Disc 5") && !w.here("g-file-0"));
+    let twisty = bounds(&mut w, "g-dir-Disc 0".into()).unwrap();
+    let at = gpui_kit::point(twisty.left() + px(26.), twisty.center().y);
+    w.cx.simulate_click(at, Modifiers::none());
+    w.frames(3);
     w.click_on("g-ren-2");
     w.type_text("intro");
     let list = bounds(&mut w, "g-file-2".into()).unwrap().center();

@@ -4,15 +4,6 @@
 use super::*;
 use std::fs;
 
-fn offline(root: &Path) -> Engine {
-    let config = Config {
-        data_dir: Some(root.join("state")),
-        ..Config::default()
-    };
-    let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-    Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-}
-
 fn bstr(b: &[u8]) -> Vec<u8> {
     [format!("{}:", b.len()).as_bytes(), b].concat()
 }

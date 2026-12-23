@@ -1,13 +1,14 @@
 # The pictures and short films of one release, off screen, into docs\media\releases\<version>.
 # Every version has its own: tools\release-art\<version>\media.psd1 says what to photograph in the demo window,
-# cards.html beside it lays that out (its cover is drawn for this version alone). docs\RELEASING.md has the whole story.
+# cards.html beside it lays that out, every <name>.js there is a drawn film (tools\films\release.py; cover.js is the cover), and
+# every <name>.film.html a film made of pieces (release-art\film.py). docs\RELEASING.md has the whole story.
 #
 #   tools\release-media.ps1 -Version 2.4.0                      # everything
 #   tools\release-media.ps1 -Version 2.4.0 -Only cover,stats
 #   tools\release-media.ps1 -Version 2.4.0 -Reuse               # draw the cards again from the shots already in -Work
 #
 # Pictures of the Mac's window are taken there (tools/mac/shots.sh, <version>/mac-views) and put into -Work first.
-# Needs Python 3.12 with Pillow and numpy, ffmpeg on PATH, Edge; for trophies also rlottie-python.
+# Needs Python 3.12 with Pillow and numpy, ffmpeg on PATH, Edge; for films of pieces also playwright, for trophies rlottie-python.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Exe,   # dist\bolttorrent.exe
@@ -21,13 +22,20 @@ $Only = @($Only | ForEach-Object { $_ -split "," })
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $Exe) { $Exe = Join-Path $root "dist\bolttorrent.exe" }
 $art = Join-Path $PSScriptRoot "release-art\$Version"
-if (-not (Test-Path "$art\cards.html")) { throw "no tools\release-art\$Version\cards.html: this version has no pictures yet (docs\RELEASING.md)" }
+$cards, $films = (Test-Path "$art\cards.html"), (Test-Path "$art\*.js")
+if (-not $cards -and -not $films) { throw "tools\release-art\$Version has neither <name>.js nor cards.html: this version has no pictures yet (docs\RELEASING.md)" }
+if ($films) {   # they are drawn from code and need nothing from the window
+    $more = @("--webp"); if (-not $Only.Count -or $Only -contains "cover") { $more += "--cover" }
+    & py -3.12 -X utf8 "$PSScriptRoot\films\release.py" $Version @Only @more
+    if ($LASTEXITCODE) { throw "release.py failed" }
+}
+if (-not $cards) { return }
 if (-not $Work) { $Work = Join-Path $env:TEMP "bolttorrent-release-$Version" }
 $Exe, $Work = $Exe, $Work | ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_) }
 $media = Import-PowerShellDataFile "$art\media.psd1"
 $utf8 = New-Object Text.UTF8Encoding $false
 
-# A profile of its own, so nobody's settings show in the pictures (as in tools\readme-media.ps1).
+# A profile of its own, so nobody's settings show in the pictures.
 $clean = Join-Path $Work "profile"
 New-Item -ItemType Directory -Force (Join-Path $clean "bolttorrent") | Out-Null
 [IO.File]::WriteAllText((Join-Path $clean "bolttorrent\window.json"),
@@ -68,4 +76,9 @@ try {
     [IO.File]::WriteAllText("$Work\films.json", ($films | ConvertTo-Json -Depth 4), $utf8)
     & py -3.12 -I -X utf8 "$PSScriptRoot\release-art\render.py" $Version --work $Work --out "$root\docs\media\releases\$Version" "--only=$($Only -join ",")"
     if ($LASTEXITCODE) { throw "render.py failed" }
+    # the films made of pieces: they are drawn from code and need nothing from the window
+    if (Test-Path "$art\*.film.html") {
+        & py -3.12 -I -X utf8 "$PSScriptRoot\release-art\film.py" $Version --out "$root\docs\media\releases\$Version" "--only=$($Only -join ",")"
+        if ($LASTEXITCODE) { throw "film.py failed" }
+    }
 } finally { $env:APPDATA = $appData; Pop-Location }

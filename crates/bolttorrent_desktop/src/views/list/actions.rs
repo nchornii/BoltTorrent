@@ -8,7 +8,9 @@
 //! save (`batch`); other commands run one call after another (`bulk`). The failures of either
 //! come back as one toast.
 
-use std::sync::Arc;
+use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc, time::Duration};
+
+use futures::future::{Either, select};
 
 use gpui_kit::{
     App, AsyncApp, ClipboardItem, Context, Entity, InteractiveElement, Task,
@@ -16,16 +18,16 @@ use gpui_kit::{
 };
 
 use crate::{
-    api::{AfterDone, Backend, Batch, Call, Kind, Torrent},
-    i18n::{L, Lang, lang},
+    api::{AfterDone, Backend, Batch, Call, Kind, StartupStep, Torrent},
+    i18n::{L, Lf},
     keys,
-    model::{AppModel, Gate, SettingsSection, ToastTone},
+    model::{AppModel, Gate, SettingsSection, ToastAction, ToastTone},
 };
 
 use super::{
     dht_search::can_search_dht,
     menu::{RowAct, can_force, can_order, can_super_seed, playable},
-    sort::starts,
+    sort::{pauses, rests, starts},
 };
 
 actions!(
@@ -67,7 +69,7 @@ actions!(
         /// Ctrl+Alt+P / Ctrl+Alt+R: every torrent of the open tab
         PauseAll,
         ResumeAll,
-        /// Ctrl+Shift+O: several magnet or http(s) links at once
+        /// Ctrl+Shift+O: the page of Ctrl+O, the caret in its box, for links of downloads
         AddLinks,
         /// The link (or links) on the clipboard
         AddFromClipboard,
@@ -75,14 +77,16 @@ actions!(
         ShowEvents,
         /// «Здоровье Эфира»
         ShowHealth,
-        /// Help → Check for updates: Settings → General → «Обновления», looking
+        /// Help → Check for updates; once there is one, its news
         LookForUpdates,
+        /// Help → What's new: the news of the version that runs
+        ShowNews,
         /// What happens when every download is done
         AfterDoneNothing,
         AfterDoneSleep,
         AfterDoneShutdown,
         AfterDoneQuit,
-        /// Settings → Speed, Settings → Connections (queue and seeding)
+        /// Settings → Speed, Settings → Queue and seeding
         OpenSpeedSettings,
         OpenQueueSettings,
         /// Copy → Comment, Copy → Content path
@@ -213,6 +217,7 @@ pub fn wire<E: InteractiveElement, V: 'static>(
         ShowEvents => |m: &Entity<AppModel>, cx: &mut Context<V>| m.update(cx, |m, cx| m.open_events(cx)),
         ShowHealth => |m: &Entity<AppModel>, cx: &mut Context<V>| m.update(cx, |m, cx| m.open_health(true, cx)),
         LookForUpdates => |m: &Entity<AppModel>, cx: &mut Context<V>| m.update(cx, |m, cx| m.look_for_updates(cx)),
+        ShowNews => |m: &Entity<AppModel>, cx: &mut Context<V>| m.update(cx, |m, cx| m.open_whats_new(cx)),
         AfterDoneNothing => |m: &Entity<AppModel>, cx: &mut Context<V>| set_after_done(m, AfterDone::Nothing, cx),
         AfterDoneSleep => |m: &Entity<AppModel>, cx: &mut Context<V>| set_after_done(m, AfterDone::Sleep, cx),
         AfterDoneShutdown => |m: &Entity<AppModel>, cx: &mut Context<V>| set_after_done(m, AfterDone::Shutdown, cx),
@@ -319,10 +324,56 @@ pub(crate) fn batch<V: 'static>(
     let model = model.clone();
     let call = make(&model.read(cx).backend());
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
-        let result = call.await;
+        let result = answered(call, &model.downgrade(), cx).await;
         model.update(cx, |m, cx| report_batch(m, what, result, ok, cx));
     })
     .detach();
+}
+
+/// How long a command on several torrents is waited for without a word.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// What a command came to. While the engine is busy with something else its rows say what waits
+/// (`Torrent::asked`); for several, one note says that they are taken, and what comes before them
+/// (issue #50).
+async fn answered(
+    call: Call<Batch>,
+    model: &WeakEntity<AppModel>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<Batch> {
+    let patience = cx.background_executor().timer(PATIENCE);
+    match select(call, patience).await {
+        Either::Left((result, _)) => result,
+        Either::Right((_, call)) => {
+            let _ = model.update(cx, |m, cx| {
+                if let Some(text) = taken_text(m) {
+                    m.toast(text, ToastTone::Info, None, None, cx);
+                }
+            });
+            call.await
+        }
+    }
+}
+
+/// How many torrents wait for what was asked of them; None for one, whose row says it.
+fn taken_text(m: &AppModel) -> Option<String> {
+    let snap = m.snap.as_deref()?;
+    let n = snap.torrents.iter().filter(|t| t.asked.is_some()).count();
+    if n < 2 {
+        return None;
+    }
+    let loads = snap.startup.as_ref().is_some_and(|s| s.step != StartupStep::Checking);
+    Some(if loads {
+        Lf!(
+            "Accepted, torrents in line: {n}. The list is still loading, they go in between",
+            "Принято, раздач на очереди: {n}. Список ещё открывается, они пойдут вперемежку с ним",
+        )
+    } else {
+        Lf!(
+            "Accepted, torrents in line: {n}. They start once BoltTorrent is free",
+            "Принято, раздач на очереди: {n}. Очередь дойдёт, когда программа освободится",
+        )
+    })
 }
 
 /// `batch` from inside the model (a question's answer, the palette): the model is the one being
@@ -336,7 +387,7 @@ pub(crate) fn batch_in(
 ) {
     let call = make(&m.backend());
     cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
-        let result = call.await;
+        let result = answered(call, &this, cx).await;
         let _ = this.update(cx, |m, cx| report_batch(m, what, result, ok, cx));
     })
     .detach();
@@ -364,6 +415,22 @@ pub(crate) fn report_batch(
     match batch_trouble(m, what, &batch) {
         Some(text) => m.toast(text, ToastTone::Error, None, None, cx),
         None if left.is_some() => return,
+        None if !batch.own_pause.is_empty() => {
+            let n = batch.own_pause.len();
+            let text = Lf!(
+                "Still paused, as you left them: {n}",
+                "На паузе остались остановленные отдельно: {n}",
+            );
+            let hashes = batch.own_pause;
+            let too = ToastAction {
+                label: L("Resume them too", "Продолжить и их").to_owned(),
+                run: Rc::new(move |m: &mut AppModel, cx: &mut Context<AppModel>| {
+                    let hashes = hashes.clone();
+                    batch_in(m, pause_what(false), |b| b.set_paused(hashes, false), None, cx);
+                }),
+            };
+            m.toast(text, ToastTone::Info, None, Some(too), cx)
+        }
         None => match unlimited_text(m, &batch.unlimited).or(ok) {
             Some(ok) => m.toast(ok, ToastTone::Ok, None, None, cx),
             None => return,
@@ -371,29 +438,22 @@ pub(crate) fn report_batch(
     };
 }
 
-pub(super) fn l2(en: String, ru: String) -> String {
-    match lang() {
-        Lang::En => en,
-        Lang::Ru => ru,
-    }
-}
-
 /// What a command could not be done to: how many of how many, and the first one's reason.
 pub(crate) fn batch_trouble(m: &AppModel, what: &str, batch: &Batch) -> Option<String> {
     let (hash, why) = batch.failed.first()?;
     let why = crate::present::engine_text(why);
-    let why = why.trim_end_matches('.');
+    let why = why.trim_end_matches(crate::i18n::STOPS);
     let (n, total) = (batch.failed.len(), batch.failed.len() + batch.done.len());
     if total == 1 {
-        return Some(format!("{what}: {}.", crate::present::after_colon(why)));
+        return Some(format!("{what}{colon}{}{end}", crate::present::after_colon(why), colon = crate::i18n::colon(), end = crate::i18n::stop().trim_end()));
     }
     let first = match m.torrent(hash) {
-        Some(t) => l2(format!("“{}”: ", t.name), format!("«{}»: ", t.name)),
+        Some(t) => Lf!("“{name}”: ", "«{name}»: ", name = t.name),
         None => String::new(),
     };
-    Some(l2(
-        format!("{what}: failed for {n} of {total}. {first}{why}."),
-        format!("{what}: не получилось для {n} из {total}. {first}{why}."),
+    Some(Lf!(
+        "{what}: failed for {n} of {total}. {first}{why}.",
+        "{what}: не получилось для {n} из {total}. {first}{why}.",
     ))
 }
 
@@ -402,12 +462,12 @@ pub(crate) fn batch_trouble(m: &AppModel, what: &str, batch: &Batch) -> Option<S
 fn left_text(batch: &Batch) -> Option<String> {
     let (_, first) = batch.left.first()?;
     let text = crate::present::engine_text(first);
-    let text = text.trim_end_matches('.');
+    let text = text.trim_end_matches(crate::i18n::STOPS);
     Some(match batch.left.len() - 1 {
         0 => format!("{text}."),
-        more => l2(
-            format!("{text}. Other torrents with files left: {more}."),
-            format!("{text}. Ещё раздач, от которых остались файлы: {more}."),
+        more => Lf!(
+            "{text}. Other torrents with files left: {more}.",
+            "{text}. Ещё раздач, от которых остались файлы: {more}.",
         ),
     })
 }
@@ -417,14 +477,12 @@ fn left_text(batch: &Batch) -> Option<String> {
 fn unlimited_text(m: &AppModel, hashes: &[String]) -> Option<String> {
     let first = hashes.first()?;
     Some(match (m.torrent(first), hashes.len()) {
-        (Some(t), 1) => l2(
-            format!("“{}” seeds on with no limit. You can set a new one in its options", t.name),
-            format!("«{}» раздаётся дальше, без лимита. Новый можно задать в её настройках", t.name),
+        (Some(t), 1) => Lf!(
+            "“{name}” seeds on with no limit. You can set a new one in its options",
+            "«{name}» раздаётся дальше, без предела. Новый можно задать в её настройках",
+            name = t.name,
         ),
-        (_, n) => l2(
-            format!("Seeding on with no limit: {n}"),
-            format!("Раздаются дальше, без лимита: {n}"),
-        ),
+        (_, n) => Lf!("Seeding on with no limit: {n}", "Раздаются дальше, без предела: {n}"),
     })
 }
 
@@ -486,17 +544,34 @@ pub(crate) fn bulk_in(
 /// Removes torrents from the list without asking (their files stay): "Confirm when
 /// removing" is off.
 pub(crate) fn remove_now(m: &AppModel, hashes: Vec<String>, cx: &mut Context<AppModel>) {
-    let ok = match lang() {
-        Lang::En => format!("Removed from the list: {}", hashes.len()),
-        Lang::Ru => format!("Убрано из списка: {}", hashes.len()),
-    };
-    batch_in(
-        m,
-        L("Couldn't remove", "Не удалось убрать"),
-        |b| b.remove_many(hashes, false),
-        Some(ok),
-        cx,
-    );
+    let names = names_of(m, &hashes);
+    let call = m.backend().remove_many(hashes, false);
+    cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
+        let result = call.await;
+        let _ = this.update(cx, |m, cx| told_removed(m, result, names, cx));
+    })
+    .detach();
+}
+
+/// Torrents of the list with their names, for `told_removed`: they are asked for before it goes.
+pub(crate) fn names_of(m: &AppModel, hashes: &[String]) -> Vec<(String, String)> {
+    let all = m.snap.as_deref().map_or(&[][..], |s| &s.torrents);
+    let by: HashMap<&str, &Torrent> = all.iter().map(|t| (t.info_hash.as_str(), t)).collect();
+    let named = |h: &String| by.get(h.as_str()).map(|t| (h.clone(), t.name.clone()));
+    hashes.iter().filter_map(named).collect()
+}
+
+/// After a removal without the files: what failed, and what went, with the way back.
+pub(crate) fn told_removed(
+    m: &mut AppModel,
+    result: anyhow::Result<Batch>,
+    names: Vec<(String, String)>,
+    cx: &mut Context<AppModel>,
+) {
+    let done: HashSet<String> =
+        result.iter().flat_map(|b| b.done.iter().cloned()).collect();
+    report_batch(m, L("Couldn't remove", "Не удалось убрать"), result, None, cx);
+    m.removed(names.into_iter().filter(|(h, _)| done.contains(h)).collect(), cx);
 }
 
 /// The toast after a command on `total` torrents.
@@ -520,12 +595,10 @@ pub(crate) fn report(
             let why = crate::present::after_colon(&crate::present::engine_text(&format!(
                 "{first:#}"
             )));
-            let text = match lang() {
-                Lang::En => format!("{what}: failed for {n} of {total}. The first: {why}"),
-                Lang::Ru => {
-                    format!("{what}: не получилось для {n} из {total}. Первая причина: {why}")
-                }
-            };
+            let text = Lf!(
+                "{what}: failed for {n} of {total}. The first: {why}",
+                "{what}: не получилось для {n} из {total}. Первая причина: {why}",
+            );
             m.toast(text, ToastTone::Error, None, None, cx);
         }
     }
@@ -533,12 +606,19 @@ pub(crate) fn report(
 
 /// Pauses a running torrent, resumes a paused or finished one, lets a failed one try again.
 pub(crate) fn toggle_pause<V: 'static>(model: &Entity<AppModel>, t: &Torrent, cx: &mut Context<V>) {
+    if rests(t) {
+        return reveal(model, t, cx);
+    }
     set_paused(model, vec![t.info_hash.clone()], !starts(t), cx);
 }
 
 /// Space on a row: what its button does, to every picked row when it is one of them.
 pub(crate) fn toggle_row<V: 'static>(model: &Entity<AppModel>, t: &Torrent, cx: &mut Context<V>) {
-    let act = if starts(t) { RowAct::Resume } else { RowAct::Pause };
+    let act = match starts(t) {
+        _ if rests(t) => RowAct::OpenFolder,
+        true => RowAct::Resume,
+        false => RowAct::Pause,
+    };
     run(model, act, Some(&t.info_hash), cx);
 }
 
@@ -605,14 +685,28 @@ pub(crate) fn play<V: 'static>(model: &Entity<AppModel>, t: &Torrent, cx: &mut C
     .detach();
 }
 
-pub(crate) fn move_in_queue<V: 'static>(
+/// Moves downloads in the queue by the engine's calls, one after another (`queue::steps`).
+pub(crate) fn move_in_line<V: 'static>(
     model: &Entity<AppModel>,
-    hash: &str,
-    pos: u32,
+    calls: Vec<(String, u32)>,
     cx: &mut Context<V>,
 ) {
-    let h = hash.to_owned();
-    call(model, queue_what(), move |b| b.move_in_queue(&h, pos), cx).detach();
+    if calls.is_empty() {
+        return;
+    }
+    let model = model.clone();
+    let b = model.read(cx).backend();
+    cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| {
+        let total = calls.len();
+        let mut errors = Vec::new();
+        for (h, to) in &calls {
+            if let Err(e) = b.move_in_queue(h, *to).await {
+                errors.push(e);
+            }
+        }
+        model.update(cx, |m, cx| report(m, queue_what(), total, &errors, None, cx));
+    })
+    .detach();
 }
 
 fn queue_what() -> &'static str {
@@ -622,31 +716,31 @@ fn queue_what() -> &'static str {
     )
 }
 
-/// "Add magnet link": one link on the clipboard goes to the add dialog, several to "Add links",
-/// none opens the add dialog on its first step.
+/// Classic's «Ссылка»: the links on the clipboard go to the add dialog; with none it asks for one.
 pub(crate) fn add_from_clipboard<V: 'static>(model: &Entity<AppModel>, cx: &mut Context<V>) {
-    let model = model.clone();
-    crate::pick::clipboard(cx, move |text, cx| {
-        let text = text.unwrap_or_default();
-        let (links, _) = crate::views::dialogs::links::parse_links(&text);
-        model.update(cx, |m, cx| match links.len() {
-            0 => {
-                let gate = Gate {
-                    kind: m.mode,
-                    source: None,
-                };
-                m.open_gate(Some(gate), cx)
-            }
-            1 => m.receive(links, cx),
-            _ => {
-                let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
-                m.open_links(Some(text.join("\n")), cx)
-            }
-        });
+    let text = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
+    let (links, _) = crate::views::dialogs::links::parse_links(&text);
+    model.update(cx, |m, cx| match links.len() {
+        0 => {
+            let gate = Gate {
+                kind: m.mode,
+                source: None,
+            };
+            m.open_gate(Some(gate), cx)
+        }
+        1 => m.receive(links, cx),
+        _ => {
+            let text: Vec<&str> = links.iter().map(|s| s.key()).collect();
+            m.open_links(Some(text.join("\n")), cx)
+        }
     });
 }
 
-/// Every torrent of the open tab paused, or every one paused by hand resumed.
+/// Every torrent of the open tab paused, or those that were paused so resumed (all that are
+/// paused, when none was).
 pub(crate) fn pause_all<V: 'static>(model: &Entity<AppModel>, pause: bool, cx: &mut Context<V>) {
     let scope = model.read(cx).scope();
     batch(model, pause_what(pause), |b| b.pause_all(scope, pause), None, cx);
@@ -671,11 +765,9 @@ fn copy<V: 'static>(model: &Entity<AppModel>, text: String, said: String, cx: &m
 
 /// "Name copied" for one, "Names copied: 3" for several.
 fn copied(n: usize, one: (&str, &str), many: (&str, &str)) -> String {
-    match (lang(), n) {
-        (Lang::En, 1) => one.0.to_owned(),
-        (Lang::Ru, 1) => one.1.to_owned(),
-        (Lang::En, n) => format!("{}: {n}", many.0),
-        (Lang::Ru, n) => format!("{}: {n}", many.1),
+    match n {
+        1 => L(one.0, one.1).to_owned(),
+        n => format!("{}{colon}{n}", L(many.0, many.1), colon = crate::i18n::colon()),
     }
 }
 
@@ -688,6 +780,16 @@ pub(crate) fn run_row<V: 'static>(
     cx: &mut Context<V>,
 ) {
     run(model, act, Some(hash), cx);
+}
+
+fn say_only_torrents<V: 'static>(model: &Entity<AppModel>, name: &str, cx: &mut Context<V>) {
+    let text = Lf!(
+        "“{name}” came from a link. This command is only for torrents.",
+        "«{name}» скачан по ссылке. Эта команда только для торрентов.",
+    );
+    model.update(cx, |m, cx| {
+        m.toast(text, ToastTone::Info, None, None, cx);
+    });
 }
 
 /// Runs a command on its targets (see the module's comment).
@@ -703,9 +805,20 @@ pub(crate) fn run<V: 'static>(
         let t = anchor(m, hash, &all);
         (all, t)
     };
-    let Some(t) = t else {
+    let Some(mut t) = t else {
         return;
     };
+    let mut all = all;
+    if !super::menu::for_a_file(act) {
+        // Picked together with torrents, a file from a link (issue #46) is left out.
+        all.retain(|x| x.direct.is_none());
+        if t.direct.is_some() {
+            match all.first() {
+                Some(torrent) => t = torrent.clone(),
+                None => return say_only_torrents(model, &t.name, cx),
+            }
+        }
+    }
     let h = t.info_hash.clone();
     let hashes = |keep: &dyn Fn(&Torrent) -> bool| -> Vec<String> {
         all.iter()
@@ -714,7 +827,7 @@ pub(crate) fn run<V: 'static>(
             .collect()
     };
     match act {
-        RowAct::Pause => set_paused(model, hashes(&|x| !starts(x)), true, cx),
+        RowAct::Pause => set_paused(model, hashes(&pauses), true, cx),
         RowAct::Resume => set_paused(model, hashes(&starts), false, cx),
         RowAct::Details => model.update(cx, |m, cx| m.open_details(Some(h), None, cx)),
         RowAct::DetailsWindow => {
@@ -940,13 +1053,14 @@ pub(crate) fn run<V: 'static>(
                 model.update(cx, |m, cx| crate::views::dialogs::use_folder::download_rest(m, h, cx));
             }
         }
-        RowAct::QueueUp => {
-            let pos = t.queue_pos.unwrap_or(0);
-            if pos > 0 {
-                move_in_queue(model, &h, pos - 1, cx)
-            }
+        RowAct::QueueUp | RowAct::QueueDown => {
+            let taken = hashes(&super::queue::in_line);
+            let m = model.read(cx);
+            let line = super::queue::line(&m.torrents_of(Kind::Intake));
+            let line: Vec<String> = line.iter().map(|t| t.info_hash.clone()).collect();
+            let goal = super::queue::stepped(&line, &taken, act == RowAct::QueueUp);
+            move_in_line(model, super::queue::steps(&line, &taken, &goal), cx);
         }
-        RowAct::QueueDown => move_in_queue(model, &h, t.queue_pos.unwrap_or(0) + 1, cx),
         RowAct::QueueTop | RowAct::QueueBottom => {
             let top = act == RowAct::QueueTop;
             let mut queued: Vec<(u32, String)> = all
@@ -983,7 +1097,7 @@ pub(crate) fn run<V: 'static>(
 pub(crate) fn content_path(t: &Torrent) -> std::path::PathBuf {
     let folder = std::path::Path::new(&t.folder);
     let own = folder.join(&t.original_name);
-    if !t.original_name.is_empty() && (cfg!(target_family = "wasm") || own.exists()) {
+    if !t.original_name.is_empty() && own.exists() {
         own
     } else {
         folder.to_path_buf()
@@ -1061,11 +1175,20 @@ fn copy_magnets<V: 'static>(model: &Entity<AppModel>, hashes: Vec<String>, cx: &
             if !links.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(links.join("\n")));
             }
-            let said = copied(
-                links.len(),
-                ("Magnet link copied", "Magnet-ссылка скопирована"),
-                ("Magnet links copied", "Скопировано magnet-ссылок"),
-            );
+            // A file from a link (issue #46) gives the link it came from.
+            let said = if links.iter().all(|l| l.starts_with("magnet:")) {
+                copied(
+                    links.len(),
+                    ("Magnet link copied", "Magnet-ссылка скопирована"),
+                    ("Magnet links copied", "Скопировано magnet-ссылок"),
+                )
+            } else {
+                copied(
+                    links.len(),
+                    ("Link copied", "Ссылка скопирована"),
+                    ("Links copied", "Скопировано ссылок"),
+                )
+            };
             report(
                 m,
                 L(
@@ -1143,7 +1266,7 @@ mod tests {
             let picked: Vec<String> = picked.iter().map(|s| s.to_string()).collect();
             pick(list.iter().collect(), &picked, selected, hash)
                 .into_iter()
-                .map(|t| t.info_hash)
+                .map(|t| t.info_hash.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(targets(&["a", "c"], Some("c"), Some("a")), ["a", "c"]);

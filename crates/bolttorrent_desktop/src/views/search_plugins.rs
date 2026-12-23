@@ -1,34 +1,22 @@
-//! Search plugins (qBittorrent's "Search plugins…" window): which Python runs them, the
-//! installed plugins with their version, site and a tick to switch each on or off, and
-//! installing from a file or a link, uninstalling and checking the official index for newer
-//! versions. A plugin is a program of someone else's: the first install asks the owner to
-//! confirm that once. Opened from Search, Settings → Search and the palette
+//! «Где искать» (qBittorrent's "Search plugins…" window, grown): every source Search asks, with a
+//! switch each: the built-in Internet Archive, the sites added by qBittorrent's search plugins, the
+//! owner's Jackett and Prowlarr. Plugins are installed here from a file or a link, removed and
+//! compared with the official ones. A plugin is a program of someone else's: the first install asks
+//! the owner to confirm that once. Opened from Search, Settings → Search and the palette
 //! (`AppModel::plugins_open`).
 
-use crate::theme::KeyStop as _;
-use std::rc::Rc;
 
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::{
-    AnyElement, AppContext as _, AsyncApp, Context, Div, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
-    Window, div, prelude::FluentBuilder as _, px,
-};
+use gpui_kit::component::input::InputState;
+use gpui_kit::{AsyncApp, Context, Entity, PathPromptOptions, Subscription, WeakEntity, Window};
 
+use crate::views::after::After as _;
 use crate::{
-    api::{Kind, PluginSettings, PluginUpdated, PluginsView, PythonState, SearchPlugin},
-    app::CloseTop,
-    i18n::L,
+    api::{Call, Indexer, PluginSettings, PluginUpdated, PluginsView, PythonState, SearchPlugin},
+    i18n::{L, Lf},
     model::{AppModel, ToastAction, ToastTone},
-    theme::{self, Palette, glyph},
     views::{
-        dialogs::{
-            Btn, DialogFocus, Frame, Shown, Size, btn, dialog, field_err, glyph_el, input_frame,
-            scroll_thumb, tinted, tip, wait,
-        },
-        rss::{cell, empty_state, ibtn, l2, th, thead, trow},
-        search::PYTHON_DOWNLOAD,
+        dialogs::{DialogFocus, Shown},
+        popup::Popup,
     },
 };
 
@@ -39,10 +27,14 @@ enum Pending {
     Link,
 }
 
-/// The columns' default widths: version and site (qBittorrent 5.4 can fit them to what they
-/// hold).
-const W_VERSION: f32 = 84.;
-const W_SITE: f32 = 260.;
+/// What the open menu is of.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Menu {
+    /// The ways to add a site, and what is done with all of them.
+    Add,
+    /// A site, by its plugin's id.
+    Site(String),
+}
 
 /// What "Check for updates" came to: the note about what is updated (or that nothing is newer),
 /// and the one about what could not be.
@@ -60,33 +52,17 @@ fn update_texts(done: &[PluginUpdated], plugins: &[SearchPlugin]) -> (Option<Str
         (true, true) => Some(L("All plugins are up to date", "Все плагины свежие").to_owned()),
         (true, false) => None,
         _ => {
-            let list = list.join(", ");
-            Some(l2(format!("Updated: {list}"), format!("Обновлено: {list}")))
+            let list = list.join(crate::i18n::comma());
+            Some(Lf!("Updated: {list}", "Обновлено: {list}"))
         }
     };
     let names: Vec<String> = failed.iter().map(|u| name(u)).collect();
     let failed = failed.first().and_then(|u| u.error.as_deref()).map(|e| {
-        let names = names.join(", ");
+        let names = names.join(crate::i18n::comma());
         let why = crate::present::engine_text(e);
-        l2(
-            format!("Not updated: {names}. {why}"),
-            format!("Не обновлено: {names}. {why}"),
-        )
+        Lf!("Not updated: {names}. {why}", "Не обновлено: {names}. {why}")
     });
     (updated, failed)
-}
-
-/// A column as wide as its longest text (about 0.57 em a letter at 13 px), within limits.
-pub fn fit_width(texts: &[&str], header: &str, min: f32, max: f32) -> f32 {
-    let longest = texts
-        .iter()
-        .map(|t| t.chars().count())
-        .chain(std::iter::once(header.chars().count()))
-        .max()
-        .unwrap_or(0) as f32;
-    (longest * theme::fs(13.).as_f32() * 0.57 + 24.)
-        .clamp(min, max)
-        .round()
 }
 
 pub struct PluginsDialog {
@@ -105,10 +81,10 @@ pub struct PluginsDialog {
     /// the next frame.
     link_done: bool,
     pending: Option<Pending>,
-    /// Version and site columns as wide as their texts.
-    fitted: bool,
-    header_menu: bool,
-    scroll: ScrollHandle,
+    /// The owner's Torznab indexers.
+    indexers: Option<Vec<Indexer>>,
+    popup: Option<Popup>,
+    menu: Menu,
     _subs: Vec<Subscription>,
     /// A plugin «Удалить» was pressed on: hidden from the list, uninstalled when its toast's
     /// «Вернуть» has had its time (`UNDO_FOR`), and the number of that press.
@@ -148,9 +124,9 @@ impl PluginsDialog {
             link_err: None,
             link_done: false,
             pending: None,
-            fitted: false,
-            header_menu: false,
-            scroll: ScrollHandle::new(),
+            indexers: None,
+            popup: None,
+            menu: Menu::Add,
             _subs: Vec::new(),
             going: None,
             goings: 0,
@@ -158,7 +134,7 @@ impl PluginsDialog {
     }
 
     fn close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.header_menu) || self.pending.take().is_some() {
+        if self.popup.take().is_some() || self.pending.take().is_some() {
             cx.notify();
             return;
         }
@@ -175,33 +151,32 @@ impl PluginsDialog {
     }
 
     fn load(&mut self, fresh_python: bool, cx: &mut Context<Self>) {
-        let call = self.model.read(cx).backend().search_plugins(fresh_python);
+        let b = self.model.read(cx).backend();
+        let call: Call<(PluginsView, Vec<Indexer>)> =
+            Box::pin(futures::future::try_join(b.search_plugins(fresh_python), b.indexers()));
         let task = self.model.update(cx, |m, cx| {
             m.act(
                 L(
-                    "Couldn't read the search plugins",
-                    "Не удалось прочитать поисковые плагины",
+                    "Couldn't read where to search",
+                    "Не удалось прочитать, где искать",
                 ),
                 call,
                 cx,
             )
         });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let v = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.failed = v.is_none();
-                if v.is_some() {
-                    this.view = v;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        cx.after(task, move |this, v, cx| {
+            this.failed = v.is_none();
+            if let Some((view, indexers)) = v {
+                this.view = Some(view);
+                this.indexers = Some(indexers);
+            }
+            cx.notify();
+        });
     }
 
     fn toast(&self, text: String, tone: ToastTone, cx: &mut Context<Self>) {
         self.model
-            .update(cx, |m, cx| m.toast(text, tone, None, None, cx));
+            .update(cx, |m, cx| m.say(text, tone, cx));
     }
 
     fn set_enabled(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
@@ -240,40 +215,28 @@ impl PluginsDialog {
         let name = plugin.display_name().to_owned();
         self.going = Some((plugin, n));
         let weak = cx.entity().downgrade();
-        let back = ToastAction {
-            label: L("Undo", "Вернуть").to_owned(),
-            run: Rc::new(move |_: &mut AppModel, cx: &mut Context<AppModel>| {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.going.as_ref().is_some_and(|(_, k)| *k == n) {
-                        this.going = None;
-                        cx.notify();
-                    }
-                });
-            }),
-        };
+        let back = ToastAction::new(L("Undo", "Вернуть"), move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.going.as_ref().is_some_and(|(_, k)| *k == n) {
+                    this.going = None;
+                    cx.notify();
+                }
+            });
+        });
         self.model.update(cx, |m, cx| {
             m.toast(
-                l2(
-                    format!("\u{201c}{name}\u{201d} removed"),
-                    format!("«{name}» удалён"),
-                ),
+                Lf!("\u{201c}{name}\u{201d} removed", "«{name}» удалён"),
                 ToastTone::Info,
                 Some(UNDO_FOR),
                 Some(back),
                 cx,
             );
         });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(u64::from(UNDO_FOR)))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some((plugin, _)) = this.going.take_if(|(_, k)| *k == n) {
-                    this.uninstall(plugin, cx);
-                }
-            });
-        })
-        .detach();
+        cx.after_time(std::time::Duration::from_secs(u64::from(UNDO_FOR)), move |this, cx| {
+            if let Some((plugin, _)) = this.going.take_if(|(_, k)| *k == n) {
+                this.uninstall(plugin, cx);
+            }
+        }).detach();
         cx.notify();
     }
 
@@ -347,12 +310,12 @@ impl PluginsDialog {
     }
 
     fn pick_file(&mut self, cx: &mut Context<Self>) {
-        let rx = crate::pick::own_files(PathPromptOptions {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        }, cx);
+        });
         let model = self.model.clone();
         cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match rx.await {
@@ -391,31 +354,24 @@ impl PluginsDialog {
                 cx,
             )
         });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                if let Some(p) = got {
-                    // Removed a moment ago and installed again: it stays.
-                    this.going.take_if(|(old, _)| old.id == p.id);
-                    let (name, v) = (p.display_name().to_owned(), p.version.clone());
-                    this.toast(
-                        l2(
-                            format!("\u{201c}{name}\u{201d} {v} installed"),
-                            format!("«{name}» {v} установлен"),
-                        ),
-                        ToastTone::Ok,
-                        cx,
-                    );
-                    if this.link_open {
-                        this.link_open = false;
-                        this.link_done = true;
-                    }
+        cx.after(task, move |this, got, cx| {
+            this.busy = false;
+            if let Some(p) = got {
+                // Removed a moment ago and installed again: it stays.
+                this.going.take_if(|(old, _)| old.id == p.id);
+                let (name, v) = (p.display_name().to_owned(), p.version.clone());
+                this.toast(
+                    Lf!("\u{201c}{name}\u{201d} {v} installed", "«{name}» {v} установлен"),
+                    ToastTone::Ok,
+                    cx,
+                );
+                if this.link_open {
+                    this.link_open = false;
+                    this.link_done = true;
                 }
-                this.load(false, cx);
-            });
-        })
-        .detach();
+            }
+            this.load(false, cx);
+        });
         cx.notify();
     }
 
@@ -461,34 +417,30 @@ impl PluginsDialog {
                 cx,
             )
         });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let done = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                if let Some(done) = done {
-                    let plugins = this.view.as_ref().map_or(&[][..], |v| v.plugins.as_slice());
-                    let (updated, failed) = update_texts(&done, plugins);
-                    if let Some(text) = updated {
-                        this.toast(text, ToastTone::Ok, cx);
-                    }
-                    if let Some(text) = failed {
-                        this.toast(text, ToastTone::Error, cx);
-                    }
+        cx.after(task, move |this, done, cx| {
+            this.busy = false;
+            if let Some(done) = done {
+                let plugins = this.view.as_ref().map_or(&[][..], |v| v.plugins.as_slice());
+                let (updated, failed) = update_texts(&done, plugins);
+                if let Some(text) = updated {
+                    this.toast(text, ToastTone::Ok, cx);
                 }
-                this.load(false, cx);
-            });
-        })
-        .detach();
+                if let Some(text) = failed {
+                    this.toast(text, ToastTone::Error, cx);
+                }
+            }
+            this.load(false, cx);
+        });
         cx.notify();
     }
 
     fn choose_python(&mut self, cx: &mut Context<Self>) {
-        let rx = crate::pick::paths(PathPromptOptions {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-        }, cx);
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.into_iter().next()
@@ -529,39 +481,28 @@ pub fn python_line(v: &PluginsView) -> (String, Option<String>, bool) {
     let min = &py.min;
     match py.state {
         PythonState::Ok => (
-            l2(
-                format!("Python {}", py.version.clone().unwrap_or_default()),
-                format!("Python {}", py.version.clone().unwrap_or_default()),
-            ),
+            Lf!("Python {version}", "Python {version}", version = py.version.clone().unwrap_or_default()),
             py.exe.clone(),
             true,
         ),
         PythonState::TooOld => (
-            l2(
-                format!(
-                    "Python {} is too old: plugins need {min} or later",
-                    py.version.clone().unwrap_or_default()
-                ),
-                format!(
-                    "Python {} слишком старый: плагинам нужен {min} или новее",
-                    py.version.clone().unwrap_or_default()
-                ),
+            Lf!(
+                "Python {version} is too old: plugins need {min} or later",
+                "Python {version} слишком старый: плагинам нужен {min} или новее",
+                version = py.version.clone().unwrap_or_default(),
             ),
             py.exe.clone(),
             false,
         ),
         PythonState::BadPath => (
-            l2(
-                "The chosen python.exe doesn't run".into(),
-                "Выбранный python.exe не запускается".into(),
-            ),
+            L("The chosen python.exe doesn't run", "Выбранный python.exe не запускается").to_owned(),
             py.exe.clone(),
             false,
         ),
         PythonState::Missing => (
-            l2(
-                format!("Python isn't installed: plugins need Python {min} or later"),
-                format!("Python не установлен: плагинам нужен Python {min} или новее"),
+            Lf!(
+                "Python isn't installed: plugins need Python {min} or later",
+                "Python не установлен: плагинам нужен Python {min} или новее",
             ),
             Some(
                 L(
@@ -575,661 +516,12 @@ pub fn python_line(v: &PluginsView) -> (String, Option<String>, bool) {
     }
 }
 
-impl PluginsDialog {
-    fn python_block(&self, v: &PluginsView, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let (line, small, ok) = python_line(v);
-        let (border, icon) = if ok {
-            (p.green.opacity(0.5), p.green)
-        } else {
-            (p.amber.opacity(0.55), p.amber)
-        };
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(10.))
-            .mb(px(12.))
-            .rounded(theme::r(8.))
-            .border_1()
-            .border_color(border)
-            .child(theme::icon(glyph::PUZZLE, 20., icon))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(line),
-                    )
-                    .when_some(small, |d, s| {
-                        d.child(
-                            div()
-                                .text_size(theme::fs(12.))
-                                .line_height(theme::fs(16.))
-                                .text_color(p.text_3)
-                                .child(s),
-                        )
-                    }),
-            )
-            .when(!ok, |d| {
-                d.child(
-                    btn(
-                        "pl-py-get",
-                        Btn::Primary,
-                        Size::Sm,
-                        Some(glyph::DOWNLOAD),
-                        L("Install Python", "Установить Python"),
-                        false,
-                        p,
-                    )
-                    .on_click(|_, _, cx| cx.open_url(PYTHON_DOWNLOAD)),
-                )
-            })
-            .child(
-                btn(
-                    "pl-py-again",
-                    Btn::Ghost,
-                    Size::Sm,
-                    Some(glyph::REFRESH),
-                    L("Look again", "Найти снова"),
-                    false,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
-            )
-            .child(
-                btn(
-                    "pl-py-pick",
-                    Btn::Quiet,
-                    Size::Sm,
-                    Some(glyph::FOLDER_OPEN),
-                    L("Choose python.exe\u{2026}", "Выбрать python.exe\u{2026}"),
-                    false,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.choose_python(cx))),
-            )
-    }
-
-    fn warning(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(12.))
-            .mb(px(12.))
-            .rounded(theme::r(8.))
-            .bg(p.amber.opacity(0.12))
-            .border_1()
-            .border_color(p.amber.opacity(0.4))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_color(p.amber)
-                    .child(glyph_el(glyph::WARNING, 16.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(L(
-                                "A plugin runs on this computer with your rights",
-                                "Плагин работает на этом компьютере с вашими правами",
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
-                    .text_color(p.text_2)
-                    .child(L(
-                        "A search plugin is a Python program written by someone else. BoltTorrent runs it as it is: it can read and change your files and reach the internet like any program you start. Install plugins only from people you trust, such as qBittorrent's list of plugins.",
-                        "Поисковый плагин — программа на Python, написанная другим человеком. BoltTorrent запускает её как есть: она может читать и менять ваши файлы и ходить в интернет, как любая программа. Ставьте плагины только из источников, которым доверяете, например из списка плагинов qBittorrent.",
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        btn(
-                            "pl-warn-ok",
-                            Btn::Primary,
-                            Size::Sm,
-                            None,
-                            L("I understand, continue", "Понятно, продолжить"),
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.accept_warning(window, cx))),
-                    )
-                    .child(
-                        btn(
-                            "pl-warn-no",
-                            Btn::Ghost,
-                            Size::Sm,
-                            None,
-                            L("Cancel", "Отмена"),
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pending = None;
-                            cx.notify();
-                        })),
-                    ),
-            )
-    }
-
-    fn link_row(&self, window: &Window, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let Some(s) = self.link.clone() else {
-            return div();
-        };
-        let focused = s.read(cx).focus_handle(cx).is_focused(window);
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .mb(px(12.))
-            // Esc in the box gives up the link, not the whole window (whichever of the box's Esc
-            // and the window's comes first).
-            .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_link(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTop, window, cx| this.close_link(window, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        input_frame(focused, self.link_err.is_some(), p)
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .font_family(theme::font_mono())
-                            .child(
-                                Input::new(&s)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .h(px(28.))
-                                    .px_0()
-                                    .text_size(theme::fs(12.)),
-                            ),
-                    )
-                    .child(
-                        btn(
-                            "pl-link-go",
-                            Btn::Primary,
-                            Size::Md,
-                            Some(glyph::DOWNLOAD),
-                            L("Install", "Установить"),
-                            self.busy,
-                            p,
-                        )
-                        .when(!self.busy, |b| {
-                            b.on_click(cx.listener(|this, _, _, cx| this.install_link(cx)))
-                        }),
-                    )
-                    .child(
-                        btn(
-                            "pl-link-no",
-                            Btn::Ghost,
-                            Size::Md,
-                            None,
-                            L("Cancel", "Отмена"),
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.close_link(window, cx))),
-                    ),
-            )
-            .when_some(self.link_err.clone(), |d, e| d.child(field_err(e, p)))
-    }
-
-    fn table(&self, v: &PluginsView, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        if v.plugins.is_empty() {
-            return empty_state(
-                glyph::PUZZLE,
-                L("No search plugins yet", "Поисковых плагинов пока нет"),
-                L(
-                    "A plugin teaches Search one more site. qBittorrent's plugins work here unchanged: install a plugin's .py file, or paste a link to one from qBittorrent's list of search plugins.",
-                    "Плагин учит Поиск ещё одному сайту. Плагины qBittorrent работают здесь без изменений: установите файл плагина .py или вставьте ссылку на него из списка поисковых плагинов qBittorrent.",
-                ),
-                None,
-                p,
-            )
-            .into_any_element();
-        }
-        let versions: Vec<&str> = v.plugins.iter().map(|x| x.version.as_str()).collect();
-        let sites: Vec<&str> = v.plugins.iter().map(|x| x.url.as_str()).collect();
-        let (wv, ws) = if self.fitted {
-            (
-                fit_width(&versions, L("Version", "Версия"), 64., 160.),
-                fit_width(&sites, L("Site", "Сайт"), 80., 420.),
-            )
-        } else {
-            (W_VERSION, W_SITE)
-        };
-        const W_ON: f32 = 44.;
-        const W_ACT: f32 = 44.;
-        let head = thead(p)
-            .id("pl-head")
-            .child(th(L("On", "Вкл."), Some(W_ON), false))
-            .child(th(L("Name", "Название"), None, false))
-            .child(th(L("Version", "Версия"), Some(wv), false))
-            .child(th(L("Site", "Сайт"), Some(ws), false))
-            .child(div().w(px(W_ACT)).flex_shrink_0())
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.header_menu = !this.header_menu;
-                    cx.notify();
-                }),
-            );
-        let mut body = div()
-            .id("pl-rows")
-            .track_scroll(&self.scroll)
-            .key_scroll(&self.scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        let going = self.going.as_ref().map(|(g, _)| g.id.clone());
-        for (i, x) in v.plugins.iter().enumerate() {
-            // Removed a moment ago: gone from the list while «Вернуть» is offered.
-            if going.as_ref() == Some(&x.id) {
-                continue;
-            }
-            let (id, on) = (x.id.clone(), x.enabled);
-            let gone = x.clone();
-            let name = div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if on { p.text } else { p.text_2 })
-                        .child(x.display_name().to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::fs(12.))
-                        .text_color(if x.error.is_some() { p.red } else { p.text_3 })
-                        .child(match &x.error {
-                            Some(e) => {
-                                l2(format!("Doesn't load: {e}"), format!("Не загружается: {e}"))
-                            }
-                            None => format!("{}.py", x.id),
-                        }),
-                );
-            body = body.child(
-                trow(("pl-r", i), p)
-                    .child(
-                        cell(Some(W_ON), false).child(
-                            div()
-                                .id(("pl-on", i))
-                                .cursor_pointer()
-                                .key_stop()
-                                .child(theme::check_box(on, false, p))
-                                .tooltip(tip(if on {
-                                    L(
-                                        "Searches: click to switch off",
-                                        "Ищет: нажмите, чтобы выключить",
-                                    )
-                                } else {
-                                    L(
-                                        "Off: click to switch on",
-                                        "Выключен: нажмите, чтобы включить",
-                                    )
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_enabled(id.clone(), !on, cx)
-                                })),
-                        ),
-                    )
-                    .child(cell(None, false).child(name))
-                    .child(cell(Some(wv), false).font_features(theme::tnum()).child(
-                        if x.version.is_empty() {
-                            "\u{2014}".to_owned()
-                        } else {
-                            x.version.clone()
-                        },
-                    ))
-                    .child(
-                        cell(Some(ws), false).child(
-                            div()
-                                .id(("pl-site", i))
-                                .truncate()
-                                .text_color(p.text_2)
-                                .child(x.url.clone())
-                                .tooltip(tip(x.url.clone())),
-                        ),
-                    )
-                    .child(
-                        cell(Some(W_ACT), true).child(
-                            ibtn(
-                                ("pl-del", i),
-                                glyph::DELETE,
-                                28.,
-                                l2(
-                                    format!("Uninstall {}", x.display_name()),
-                                    format!("Удалить {}", x.display_name()),
-                                ),
-                                false,
-                                p,
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove(gone.clone(), cx)),
-                            ),
-                        ),
-                    ),
-            );
-        }
-        let hover = p.raise_2;
-        let item = |id: &'static str, label: &str, fitted: bool, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(theme::r(5.))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .key_stop()
-                .hover(move |s| s.bg(hover))
-                .child(label.to_owned())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.fitted = fitted;
-                    this.header_menu = false;
-                    cx.notify();
-                }))
-        };
-        let menu = self.header_menu.then(|| {
-            div()
-                .id("pl-head-menu")
-                .absolute()
-                .top(px(30.))
-                .left(px(40.))
-                .p(px(4.))
-                .bg(p.menu)
-                .border_1()
-                .border_color(p.line_2)
-                .rounded(theme::r(8.))
-                .shadow(p.shadow_sm())
-                .text_size(theme::fs(13.))
-                .occlude()
-                .child(item(
-                    "pl-fit",
-                    L(
-                        "Resize columns to their contents",
-                        "Подогнать ширину колонок",
-                    ),
-                    true,
-                    cx,
-                ))
-                .child(item(
-                    "pl-unfit",
-                    L("Default column widths", "Ширина колонок по умолчанию"),
-                    false,
-                    cx,
-                ))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.header_menu = false;
-                    cx.notify();
-                }))
-        });
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(head)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(body)
-                    .children(scroll_thumb(&self.scroll, p.line_2)),
-            )
-            .children(menu)
-            .into_any_element()
-    }
-}
-
-impl Render for PluginsDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.model.read(cx).plugins_open;
-        let opened = self.focus.sync(open, window, cx);
-        if self.link.is_none() {
-            let s = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("https://raw.githubusercontent.com/\u{2026}/engines/name.py")
-            });
-            self._subs
-                .push(cx.subscribe(&s, |this, _, ev: &InputEvent, cx| match ev {
-                    InputEvent::PressEnter { .. } => this.install_link(cx),
-                    InputEvent::Change => {
-                        this.link_err = None;
-                        cx.notify();
-                    }
-                    _ => {}
-                }));
-            self.link = Some(s);
-        }
-        if std::mem::take(&mut self.link_done)
-            && let Some(s) = &self.link
-        {
-            s.update(cx, |s, cx| s.set_value("", window, cx));
-            if open {
-                let h = self.focus.handle.clone();
-                window.defer(cx, move |window, cx| window.focus(&h, cx));
-            }
-        }
-        if !open && self.shown {
-            self.shown = false;
-            self.pending = None;
-            self.header_menu = false;
-            self.link_open = false;
-        }
-        let Some(at) = self.presence.tick_open(open, window, cx) else {
-            return div().into_any_element();
-        };
-        if open && (opened || !self.shown) {
-            self.shown = true;
-            self.load(false, cx);
-        }
-        let p = tinted(&theme::colors(cx), Kind::Intake);
-        let body_h = (window.viewport_size().height.as_f32() - 260.).clamp(300., 520.);
-        let body: AnyElement = match self.view.clone() {
-            None if self.failed => empty_state(
-                glyph::WARNING,
-                L(
-                    "Couldn't read the search plugins",
-                    "Не удалось прочитать поисковые плагины",
-                ),
-                L(
-                    "BoltTorrent's engine didn't answer. Try again in a moment.",
-                    "Движок BoltTorrent не ответил. Повторите через минуту.",
-                ),
-                None,
-                &p,
-            )
-            .into_any_element(),
-            None => wait(
-                "pl-wait",
-                L("Reading the plugins\u{2026}", "Читаем плагины\u{2026}"),
-                &p,
-            )
-            .into_any_element(),
-            Some(v) => {
-                let mut b = div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.python_block(&v, &p, cx));
-                if self.pending.is_some() {
-                    b = b.child(self.warning(&p, cx));
-                }
-                if self.link_open {
-                    b = b.child(self.link_row(window, &p, cx));
-                }
-                b.child(self.table(&v, &p, cx)).into_any_element()
-            }
-        };
-        let idle = !self.busy && self.view.is_some();
-        let n = self.view.as_ref().map_or(0, |v| v.plugins.len());
-        let on = self
-            .view
-            .as_ref()
-            .map_or(0, |v| v.plugins.iter().filter(|x| x.enabled).count());
-        let footer = vec![
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(theme::fs(13.))
-                .font_features(theme::tnum())
-                .text_color(p.text_2)
-                .when(self.busy, |d| {
-                    d.child(L("Working\u{2026}", "Выполняем\u{2026}"))
-                })
-                .when(!self.busy && n > 0, |d| {
-                    d.child(l2(
-                        format!("{on} of {n} on"),
-                        format!("Включено {on} из {n}"),
-                    ))
-                })
-                .into_any_element(),
-            btn(
-                "pl-file",
-                Btn::Ghost,
-                Size::Md,
-                Some(glyph::FOLDER_OPEN),
-                L("Install from file\u{2026}", "Из файла\u{2026}"),
-                !idle,
-                &p,
-            )
-            .when(idle, |b| {
-                b.on_click(cx.listener(|this, _, window, cx| this.ask(Pending::File, window, cx)))
-            })
-            .tooltip(tip(L(
-                "Install a plugin from a .py file",
-                "Установить плагин из файла .py",
-            )))
-            .into_any_element(),
-            btn(
-                "pl-link",
-                Btn::Ghost,
-                Size::Md,
-                Some(glyph::LINK),
-                L("Install from link\u{2026}", "По ссылке\u{2026}"),
-                !idle,
-                &p,
-            )
-            .when(idle, |b| {
-                b.on_click(cx.listener(|this, _, window, cx| this.ask(Pending::Link, window, cx)))
-            })
-            .tooltip(tip(L(
-                "Install a plugin from a link",
-                "Установить плагин по ссылке",
-            )))
-            .into_any_element(),
-            btn(
-                "pl-update",
-                Btn::Ghost,
-                Size::Md,
-                Some(glyph::REFRESH),
-                L("Check for updates", "Проверить обновления"),
-                !(idle && n > 0),
-                &p,
-            )
-            .when(idle && n > 0, |b| {
-                b.on_click(cx.listener(|this, _, _, cx| this.check_updates(cx)))
-            })
-            .tooltip(tip(L(
-                "Compares with qBittorrent's official plugins and installs newer versions",
-                "Сверяет с официальными плагинами qBittorrent и ставит новые версии",
-            )))
-            .into_any_element(),
-            btn(
-                "pl-close",
-                Btn::Primary,
-                Size::Md,
-                None,
-                L("Close", "Закрыть"),
-                false,
-                &p,
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
-            .into_any_element(),
-        ];
-        dialog(
-            Frame {
-                id: "plugins",
-                width: 860.,
-                title: L("Search plugins", "Поисковые плагины").into(),
-                sub: Some(
-                    L(
-                        "Plugins in qBittorrent's format, run by your Python over the regular network. Right-click the list's header to fit its columns.",
-                        "Формат qBittorrent; плагины запускает ваш Python в обычной сети. Правый щелчок по шапке подгоняет колонки.",
-                    )
-                    .into(),
-                ),
-                body: div()
-                    .h(px(body_h))
-                    .flex()
-                    .flex_col()
-                    .child(body)
-                    .into_any_element(),
-                footer: Some(footer),
-                at,
-                body_scrolls: false,
-            },
-            &self.focus.handle,
-            &p,
-            window,
-            cx,
-            Rc::new(|this: &mut Self, window, cx| this.close(window, cx)),
-        )
-    }
-}
+mod sources;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::PythonStatus;
-
-    #[test]
-    fn columns_fit_their_texts_within_limits() {
-        let narrow = fit_width(&["1.2"], "Version", 64., 160.);
-        let wide = fit_width(
-            &["https://www.publicdomaintorrents.info"],
-            "Site",
-            80.,
-            420.,
-        );
-        assert!(narrow >= 64. && narrow < wide);
-        assert_eq!(fit_width(&[&"x".repeat(500)], "Site", 80., 420.), 420.);
-    }
 
     /// What was updated is told also when another plugin failed.
     #[test]
@@ -1255,12 +547,12 @@ mod tests {
         assert!(update_texts(&[bad], &plugins).0.is_none());
     }
 
-    /// The plugins window in a headless window on the demo engine (`rss::ui`).
+    /// The plugins window in a headless window on the demo engine (`rss::ui_tests`).
     mod ui {
-        use gpui_kit::{ClipboardItem, TestAppContext};
+        use gpui_kit::{ClipboardItem, Focusable as _, TestAppContext};
 
         use super::*;
-        use crate::views::rss::ui::open;
+        use crate::views::rss::ui_tests::open;
 
         #[gpui_kit::test]
         fn a_pasted_link_goes_in_and_esc_closes_only_its_box(cx: &mut TestAppContext) {

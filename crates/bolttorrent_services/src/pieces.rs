@@ -37,6 +37,12 @@ impl Services {
             .await
     }
 
+    /// The folder for parts of files left out (`Engine::set_parts_folder`).
+    pub async fn set_parts_folder(&self, folder: Option<String>) -> Result<()> {
+        let folder = folder.map(|f| f.trim().to_owned()).filter(|f| !f.is_empty());
+        self.state.engine.set_parts_folder(folder.map(PathBuf::from)).await
+    }
+
     /// The ending of unfinished files (`Engine::set_incomplete_suffix`).
     pub async fn set_incomplete_suffix(&self, suffix: String) -> Result<()> {
         self.state.engine.set_incomplete_suffix(suffix).await

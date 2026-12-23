@@ -176,13 +176,19 @@ struct Line {
 #[derive(Clone, Debug)]
 enum Item {
     Group(Place, Vec<Item>),
+    /// The paints of one group all go over the same path, the back one first.
     Draw {
         outlines: Vec<Track<Outline>>,
-        ink: Ink,
-        opacity: Track<f32>,
-        /// None: filled.
-        line: Option<Line>,
+        coats: Vec<Coat>,
     },
+}
+
+#[derive(Clone, Debug)]
+struct Coat {
+    ink: Ink,
+    opacity: Track<f32>,
+    /// None: filled.
+    line: Option<Line>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,29 +340,38 @@ fn items(v: &Value) -> Option<Vec<Item>> {
 fn group(it: &Value) -> Option<Item> {
     let list = it.as_array()?;
     let kind = |v: &Value| v.get("ty").and_then(Value::as_str).map(str::to_owned);
-    let find = |names: &[&str]| {
+    let all = |names: &'static [&str]| {
         list.iter()
-            .find(|v| kind(v).is_some_and(|k| names.contains(&k.as_str())))
+            .filter(move |v| kind(v).is_some_and(|k| names.contains(&k.as_str())))
     };
-    let Some(style) = find(&["fl", "gf", "st", "gs"]) else {
-        return Some(Item::Group(place(find(&["tr"])?)?, items(it)?));
+    let trim = match all(&["tm"]).next() {
+        Some(tm) => Some((track(tm.get("s")?, scalar)?, track(tm.get("e")?, scalar)?)),
+        None => None,
     };
+    // Lottie lists the front coat first.
+    let coats = all(&["fl", "gf", "st", "gs"])
+        .rev()
+        .map(|style| coat(style, trim.clone()))
+        .collect::<Option<Vec<_>>>()?;
+    if coats.is_empty() {
+        return Some(Item::Group(place(all(&["tr"]).next()?)?, items(it)?));
+    }
     let outlines = list
         .iter()
         .filter(|v| kind(v).as_deref() == Some("sh"))
         .map(|v| track(v.get("ks")?, outline))
         .collect::<Option<Vec<_>>>()?;
-    let name = kind(style)?;
+    Some(Item::Draw { outlines, coats })
+}
+
+fn coat(style: &Value, trim: Option<(Track<f32>, Track<f32>)>) -> Option<Coat> {
+    let name = style.get("ty")?.as_str()?;
     let ink = if name.starts_with('g') {
         gradient(style)?
     } else {
         Ink::Flat(track(style.get("c")?, nums)?)
     };
     let line = if name == "st" || name == "gs" {
-        let trim = match find(&["tm"]) {
-            Some(tm) => Some((track(tm.get("s")?, scalar)?, track(tm.get("e")?, scalar)?)),
-            None => None,
-        };
         Some(Line {
             width: track(style.get("w")?, scalar)?,
             cap: match style.get("lc")?.as_i64()? {
@@ -374,8 +389,7 @@ fn group(it: &Value) -> Option<Item> {
     } else {
         None
     };
-    Some(Item::Draw {
-        outlines,
+    Some(Coat {
         ink,
         opacity: track(style.get("o")?, scalar)?,
         line,
@@ -621,51 +635,53 @@ fn draw(pix: &mut Pixmap, item: &Item, t: f32, at: Transform, opacity: f32, mask
                 draw(pix, i, t, at, opacity, mask);
             }
         }
-        Item::Draw {
-            outlines,
-            ink,
-            opacity: own,
-            line,
-        } => {
-            let opacity = opacity * (*own.at(t) / 100.).clamp(0., 1.);
-            if opacity <= 0. {
+        Item::Draw { outlines, coats } => {
+            let seen = |c: &Coat| opacity * (*c.opacity.at(t) / 100.).clamp(0., 1.);
+            if coats.iter().all(|c| seen(c) <= 0.) {
                 return;
             }
-            let Some(shader) = shader(ink, t, opacity) else {
-                return;
-            };
-            let paint = Paint {
-                shader,
-                anti_alias: true,
-                ..Paint::default()
-            };
             let now: Vec<Cow<'_, Outline>> = outlines.iter().map(|o| o.at(t)).collect();
-            let whole = || path(now.iter().map(|o| o.as_ref()));
-            let Some(line) = line else {
-                if let Some(p) = whole() {
-                    pix.fill_path(&p, &paint, FillRule::Winding, at, mask);
-                }
+            let Some(whole) = path(now.iter().map(|o| o.as_ref())) else {
                 return;
             };
-            let shape = match &line.trim {
-                Some((from, to)) => {
-                    let (from, to) = (*from.at(t) / 100., *to.at(t) / 100.);
-                    if to - from >= 0.9999 {
-                        whole()
-                    } else {
-                        trimmed(&now, from, to)
-                    }
+            for coat in coats {
+                let opacity = seen(coat);
+                if opacity <= 0. {
+                    continue;
                 }
-                None => whole(),
-            };
-            let stroke = Stroke {
-                width: *line.width.at(t),
-                line_cap: line.cap,
-                line_join: line.join,
-                ..Stroke::default()
-            };
-            if let Some(p) = shape {
-                pix.stroke_path(&p, &paint, &stroke, at, mask);
+                let Some(shader) = shader(&coat.ink, t, opacity) else {
+                    continue;
+                };
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                let Some(line) = &coat.line else {
+                    pix.fill_path(&whole, &paint, FillRule::Winding, at, mask);
+                    continue;
+                };
+                let part = match &line.trim {
+                    Some((from, to)) => {
+                        let (from, to) = (*from.at(t) / 100., *to.at(t) / 100.);
+                        if to - from >= 0.9999 {
+                            None
+                        } else {
+                            match trimmed(&now, from, to) {
+                                Some(part) => Some(part),
+                                None => continue,
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let stroke = Stroke {
+                    width: *line.width.at(t),
+                    line_cap: line.cap,
+                    line_join: line.join,
+                    ..Stroke::default()
+                };
+                pix.stroke_path(part.as_ref().unwrap_or(&whole), &paint, &stroke, at, mask);
             }
         }
     }

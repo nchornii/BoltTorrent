@@ -1,11 +1,12 @@
 //! The long history behind the speed charts: what span each chart shows, and a copy of the
 //! engine's history for it that grows with every second the window hears of.
 
-use gpui_kit::{AsyncApp, Context, WeakEntity};
+use gpui_kit::Context;
 
+use crate::views::after::After as _;
 use crate::{
     api::{ChartSpan, History, Sample, Snapshot},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::AppModel,
 };
 
@@ -16,6 +17,8 @@ pub enum ChartAt {
     Tile,
     /// Classic's «Скорость» tab; without a span it shows its five minutes.
     Pane,
+    /// The graph at the foot of Classic's sidebar; without a span it shows its three minutes.
+    Side,
 }
 
 /// The spans by name, as a menu says them.
@@ -59,9 +62,12 @@ impl AppModel {
     /// The spans past the half hour some chart shows.
     fn long_spans(&self) -> Vec<ChartSpan> {
         let mut out = vec![self.prefs.charts.tile];
-        out.extend(self.prefs.charts.pane);
+        for span in [self.prefs.charts.pane, self.prefs.charts.side].into_iter().flatten() {
+            if !out.contains(&span) {
+                out.push(span);
+            }
+        }
         out.retain(|s| *s != ChartSpan::HalfHour);
-        out.dedup();
         out
     }
 
@@ -74,26 +80,22 @@ impl AppModel {
             return self.show_chart(at, span, cx);
         };
         let call = self.backend().history(long);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |m, cx| {
-                if m.chart_turn != turn {
-                    return;
+        cx.after(call, move |m, got, cx| {
+            if m.chart_turn != turn {
+                return;
+            }
+            match got {
+                Ok(h) => {
+                    m.trends.push((long, h));
+                    m.show_chart(at, span, cx);
                 }
-                match got {
-                    Ok(h) => {
-                        m.trends.push((long, h));
-                        m.show_chart(at, span, cx);
-                    }
-                    Err(e) => m.failed(
-                        L("Couldn't load the chart", "Не удалось загрузить график"),
-                        &e,
-                        cx,
-                    ),
-                }
-            });
-        })
-        .detach();
+                Err(e) => m.failed(
+                    L("Couldn't load the chart", "Не удалось загрузить график"),
+                    &e,
+                    cx,
+                ),
+            }
+        });
     }
 
     fn show_chart(&mut self, at: ChartAt, span: Option<ChartSpan>, cx: &mut Context<Self>) {
@@ -108,14 +110,22 @@ impl AppModel {
                 self.prefs.charts.tile = span;
             }
             ChartAt::Pane => charts.pane = span,
+            ChartAt::Side => charts.side = span,
         }
         let wanted = self.long_spans();
         self.trends.retain(|(s, _)| wanted.contains(s));
-        // The demo has no window.json of its own.
-        if let Some(path) = self.prefs_path() {
-            let saved = self.prefs.charts.save_to(&path);
-            self.prefs_saved(saved, cx);
-        }
+        self.keep_charts(cx);
+    }
+
+    /// Classic's speed tab: all torrents together, or the one picked.
+    pub fn set_pane_all(&mut self, all: bool, cx: &mut Context<Self>) {
+        self.prefs.charts.pane_all = all;
+        self.keep_charts(cx);
+    }
+
+    fn keep_charts(&mut self, cx: &mut Context<Self>) {
+        let charts = self.prefs.charts;
+        self.keep(|path| charts.save_to(path), cx);
         cx.notify();
     }
 
@@ -124,20 +134,16 @@ impl AppModel {
     pub(crate) fn load_trends(&mut self, cx: &mut Context<Self>) {
         for span in self.long_spans() {
             let call = self.backend().history(span);
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let Ok(h) = call.await else { return };
-                let _ = this.update(cx, |m, cx| {
-                    if !m.long_spans().contains(&span) {
-                        return;
-                    }
-                    match m.trends.iter_mut().find(|(s, _)| *s == span) {
-                        Some((_, old)) => *old = h,
-                        None => m.trends.push((span, h)),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            cx.after_ok(call, move |m, h, cx| {
+                if !m.long_spans().contains(&span) {
+                    return;
+                }
+                match m.trends.iter_mut().find(|(s, _)| *s == span) {
+                    Some((_, old)) => *old = h,
+                    None => m.trends.push((span, h)),
+                }
+                cx.notify();
+            });
         }
     }
 
@@ -155,10 +161,7 @@ impl AppModel {
     /// The chosen span in words, for the commands («График скорости: неделя»).
     pub fn chart_command(span: ChartSpan) -> String {
         let name = span_name(span);
-        match lang() {
-            Lang::En => format!("Speed chart: {}", name.to_lowercase()),
-            Lang::Ru => format!("График скорости: {}", name.to_lowercase()),
-        }
+        Lf!("Speed chart: {name}", "График скорости: {name}", name = name.to_lowercase())
     }
 }
 

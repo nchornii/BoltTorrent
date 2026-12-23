@@ -1,7 +1,9 @@
 """Writes every trophy into the window's assets as `<key>.tgs` (Lottie JSON, gzip: Telegram's own
-format), and checks what the window's small player and Telegram expect of them.
+format), and `<key>_in.tgs` beside it for one that has an entrance of its own; and checks what the
+window's small player and Telegram expect of them.
 
-    py -3.12 tools\\trophies\\build.py
+    py -3.12 tools\\trophies\\build.py              all of them
+    py -3.12 tools\\trophies\\build.py whale ant    only these
 """
 import os
 import sys
@@ -39,17 +41,22 @@ def check(key, doc, size):
 
 
 def main():
-    missing = [k for k in art.ORDER if k not in art.ALL]
+    only = sys.argv[1:]
+    missing = [k for k in [*art.ORDER, *only] if k not in art.ALL]
     problems = [f"{k}: not drawn" for k in missing]
     os.makedirs(OUT, exist_ok=True)
     output = {}
-    for key in art.ALL:
-        t = art.build(key)
-        data = t.tgs()
-        problems += check(key, t.lottie(), len(data))
-        output[key] = data
+    for key in only or art.ALL:
+        if key not in art.ALL:
+            continue
+        for name, act in art.files(key).items():
+            t = art.build(key, act)
+            data = t.tgs()
+            problems += check(name, t.lottie(), len(data))
+            output[name] = data
+    known = {name for key in art.ALL for name in art.files(key)}
     for name in os.listdir(OUT):
-        if name.endswith(".tgs") and name[:-4] not in art.ALL:
+        if name.endswith(".tgs") and name[:-4] not in known:
             problems.append(f"{name}: no such trophy")
     # Validate the entire set before replacing anything. A failed morph must
     # leave the working collection intact for the running build.

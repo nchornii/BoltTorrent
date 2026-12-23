@@ -2,13 +2,15 @@ use std::{any::TypeId, collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
     api::TorrentIdOrHash,
-    bitv::{BitV, DiskBackedBitV, PendingFlushes, part_filename, read_part},
+    bitv::{
+        BitV, DiskBackedBitV, PendingFlushes, part_filename, read_part, remove_if_there, write_whole,
+    },
     bitv_factory::BitVFactory,
     chunk_tracker::Unread,
     session::TorrentId,
     spawn_utils::BlockingSpawner,
     storage::filesystem::FilesystemStorageFactory,
-    torrent_state::ManagedTorrentHandle,
+    torrent_state::{ManagedTorrentHandle, SavedBorders},
     type_aliases::BF,
 };
 use anyhow::{Context, bail};
@@ -247,6 +249,7 @@ impl JsonSessionPersistenceStore {
                 self.finish_flushes_of(t.info_hash).await;
                 let bitv = self.bitv_filename(&t.info_hash);
                 let _ = tokio::fs::remove_file(part_filename(&bitv)).await;
+                forget_claims(&borders_filename(&bitv)).await;
                 files.push(bitv);
             }
             for tf in files {
@@ -265,6 +268,29 @@ impl JsonSessionPersistenceStore {
 
         Ok(())
     }
+}
+
+/// The bitfield goes, and what it claimed of border pieces with it. The sums of their parts are the
+/// torrent's own, and stay (BoltTorrent, issue #54).
+async fn forget_claims(borders: &std::path::Path) {
+    let Ok(bytes) = tokio::fs::read(borders).await else { return };
+    let mut saved: SavedBorders = serde_json::from_slice(&bytes).unwrap_or_default();
+    if saved.lacking.is_empty() && !saved.is_empty() {
+        return;
+    }
+    saved.doubt();
+    let kept = match (saved.is_empty(), serde_json::to_vec(&saved)) {
+        (false, Ok(bytes)) => write_whole(borders, &bytes),
+        _ => remove_if_there(borders),
+    };
+    if let Err(e) = kept {
+        warn!("error forgetting border pieces: {e:#}");
+    }
+}
+
+/// `<hash>.border`, next to `<hash>.bitv` (BoltTorrent, issue #54).
+fn borders_filename(bitv: &std::path::Path) -> PathBuf {
+    bitv.with_extension("border")
 }
 
 #[async_trait::async_trait]
@@ -295,6 +321,7 @@ impl BitVFactory for JsonSessionPersistenceStore {
         let filename = self.bitv_filename(&h);
         self.finish_flushes_of(h).await;
         let part = tokio::fs::remove_file(part_filename(&filename)).await;
+        forget_claims(&borders_filename(&filename)).await;
         match tokio::fs::remove_file(&filename).await {
             // The torrent had the other file.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && part.is_ok() => Ok(()),
@@ -367,6 +394,30 @@ impl BitVFactory for JsonSessionPersistenceStore {
                 .with_context(|| format!("error constructing MmapBitV from file {filename:?}"))?
                 .into_dyn(),
         )
+    }
+
+    async fn load_borders(&self, id: TorrentIdOrHash) -> anyhow::Result<SavedBorders> {
+        let filename = borders_filename(&self.bitv_filename(&self.to_hash(id).await?));
+        match tokio::fs::read(&filename).await {
+            // One that is damaged only says less: its pieces are downloaded.
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                warn!(?filename, "not what is known of border pieces, ignoring it: {e:#}");
+                SavedBorders::default()
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SavedBorders::default()),
+            Err(e) => Err(e).with_context(|| format!("error reading {filename:?}")),
+        }
+    }
+
+    async fn store_borders(&self, id: TorrentIdOrHash, borders: &SavedBorders) -> anyhow::Result<()> {
+        let filename = borders_filename(&self.bitv_filename(&self.to_hash(id).await?));
+        let bytes = (!borders.is_empty()).then(|| serde_json::to_vec(borders)).transpose()?;
+        self.spawner
+            .block_in_place_with_semaphore(|| match &bytes {
+                Some(bytes) => write_whole(&filename, bytes),
+                None => remove_if_there(&filename),
+            })
+            .await
     }
 
     async fn finish_flushing(&self) {

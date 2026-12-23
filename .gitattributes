@@ -5,6 +5,7 @@
 *.webp binary
 *.mp4 binary
 *.ico binary
+*.icns binary
 *.ttf binary
 *.exe binary
 *.torrent binary

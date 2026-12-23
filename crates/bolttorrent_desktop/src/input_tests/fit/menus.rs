@@ -33,15 +33,22 @@ fn spots(f: &Frame, words: &Words, scene: &Scene) -> Vec<Spot> {
             button,
         });
     };
+    // The lines of a menu that the scene opened are not picked, neither for themselves nor for what
+    // lies under them: one of them may start something that never ends here.
+    let menus: Vec<&scene::Panel> = match scene.presses().next() {
+        Some(_) => f.panels.iter().filter(|p| p.fill > 0.9 && p.seen.h() > 60. && p.seen.w() < f.size.0 * 0.7).collect(),
+        None => Vec::new(),
+    };
+    let covered = |at: &Rect| menus.iter().any(|p| p.seen.holds(at));
     for t in f.texts.iter().filter(|t| t.alpha > 0.05) {
         let (name, at) = (format!("«{}»", t.text), t.rows[0].at);
         spot(name.clone(), at, MouseButton::Right);
         // The title bar with its menus and chips, the status bar with its limits.
-        if at.b < 48. || at.t > f.size.1 - 40. {
+        if (at.b < 48. || at.t > f.size.1 - 40.) && !covered(&at) {
             spot(name, at, MouseButton::Left);
         }
     }
-    for i in &f.icons {
+    for i in f.icons.iter().filter(|i| !menus.iter().any(|p| p.order > i.order && p.seen.holds(&i.at))) {
         let name = i.name.rsplit('/').next().unwrap_or_default().trim_end_matches(".svg");
         if OPENS_A_LIST.contains(&name) {
             spot(format!("the icon {name}"), i.at, MouseButton::Left);
@@ -150,6 +157,8 @@ impl Glass {
             faults.retain(|x| !before.texts.iter().any(|t| t.text.as_ref() == x.text));
             // A press may bring another row's details too: they do not scroll under an open menu.
             faults.retain(|x| x.order >= order || x.cut != Some(Cut::Height));
+            // A list that scrolls ends where it ends: a hair of the next line is no text cut off.
+            faults.retain(|x| x.at.h() > 2. || x.cut != Some(Cut::Height));
             let (cut, mut faults): (Vec<_>, Vec<_>) = faults.into_iter().partition(|x| x.cut.is_some());
             faults.extend(self.not_scrolled_away(&f, cut));
             if scenes::ask().is_some() && !faults.is_empty() {
@@ -184,7 +193,7 @@ fn the_menus_fit() {
     let each = |s: &Scene| s.0.contains("scenario=") && s.0.contains("pick=");
     scenes.retain(|s| Pane::of(s) != Pane::Mini && !s.0.contains("toast=") && (scenes::ask().is_some() || !each(s)));
     let all = Mutex::new(BTreeMap::new());
-    on_all_cores(&shared(&scenes, 12), |(lang, some), letters| {
+    on_all_cores(&shared(&scenes, 12, &crate::i18n::checked()), |(lang, some), letters| {
         let mut g = Glass::new(&scenes[some[0]], *lang, letters.clone());
         for &n in some {
             let spots = g.spots(&scenes[n]);
@@ -208,7 +217,7 @@ fn the_menus_fit() {
     let (found, menus) = (Mutex::new(BTreeMap::new()), Mutex::new(BTreeSet::new()));
     // Some forty presses for a window: one scene may have three hundred.
     let mut jobs: Vec<(Lang, Presses)> = Vec::new();
-    for (lang, some) in shared(&scenes, usize::MAX) {
+    for (lang, some) in shared(&scenes, usize::MAX, &crate::i18n::checked()) {
         let mut left = 0;
         for n in some {
             for spots in all[&(lang.as_str(), n)].chunks(40) {

@@ -1,5 +1,8 @@
-//! The table of a remote server's torrents: the same columns in both looks, as many as fit.
-//! Only the rows in sight are built, so a server with thousands of them stays smooth.
+//! The table of a remote server's torrents: the same columns in both looks, as many as fit, and
+//! each look's cells as its own table has them: in Tablo the state's icon stands before the name,
+//! what is not there is an empty cell, and the units step back; in Classic the icon is in the
+//! status and a dash holds the place. Only the rows in sight are built, so a server with
+//! thousands of them stays smooth.
 
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
@@ -13,7 +16,7 @@ use crate::{
     format::{bytes, eta, percent, ratio, speed, when},
     i18n::L,
     prefs::Look,
-    theme::{self, KeyStop as _, Palette, glyph, mix},
+    theme::{self, KeyStop as _, Words as _, Palette, glyph},
     views::{
         classic::ui as cl,
         dialogs::{Btn, Size, btn, scroll_thumb, svg_btn},
@@ -44,6 +47,15 @@ pub(super) fn unix_now() -> u64 {
     u64::try_from(crate::clock::local().timestamp()).unwrap_or_default()
 }
 
+/// The state's icon before a name in Tablo, and the gap after it.
+const ICON: f32 = 16.;
+const ICON_GAP: f32 = 9.;
+
+/// "4,2" and "ГБ", or "МБ/с".
+fn split(text: &str) -> (&str, &str) {
+    text.split_once('\u{a0}').unwrap_or((text, ""))
+}
+
 /// «12 (340)»: connected, and in the whole swarm.
 fn pair(here: u64, all: u64) -> String {
     if all > 0 { format!("{here} ({all})") } else { here.to_string() }
@@ -55,7 +67,17 @@ impl RemoteScreen {
             .view
             .as_ref()
             .map_or((false, false), |v| (v.transfer.queueing, !v.categories.is_empty()));
-        let cols = Col::fit(self.table_w, cl::text_scale(), queue, categories);
+        let mut cols = Col::fit(self.table_w, cl::text_scale(), queue, categories);
+        if self.look == Look::Tablo {
+            // The state's icon stands before the name there: so does its room.
+            for (c, w) in &mut cols {
+                match c {
+                    Col::Name => *w += ICON + 6.,
+                    Col::Status => *w -= ICON + 6.,
+                    _ => {}
+                }
+            }
+        }
         let head = self.render_head(&cols, p, cx);
         let n = self.derived.rows.len();
         let body = if n == 0 {
@@ -68,8 +90,7 @@ impl RemoteScreen {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
+                .col()
                 .children(shown.before());
             let now = unix_now();
             for i in shown.range.clone() {
@@ -84,8 +105,7 @@ impl RemoteScreen {
                 .into_any_element()
         };
         panel(self.look, p)
-            .id("rq-table")
-            .debug_selector(|| "rq-table".into())
+            .named("rq-table")
             .flex_1()
             .key_context(LIST)
             .track_focus(&self.table_focus)
@@ -188,9 +208,7 @@ impl RemoteScreen {
                     .w(px(w))
                     .h_full()
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .row(4.)
                     .when(c.right(), |d| d.justify_end())
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -294,40 +312,79 @@ impl RemoteScreen {
     }
 
     fn cell(&self, c: Col, w: f32, t: &RemoteTorrent, now: u64, p: &Palette, window: &mut Window) -> AnyElement {
-        let none = || div().text_color(p.faint).child("—").into_any_element();
+        let tablo = self.look == Look::Tablo;
+        let none = || match self.look {
+            Look::Tablo => div().into_any_element(),
+            Look::Classic => div().text_color(p.faint).child("—").into_any_element(),
+        };
         let text = |s: String| div().child(s).into_any_element();
         let soft = |s: String| div().text_color(p.text_2).child(s).into_any_element();
+        // A figure with its unit, paler in Tablo: the units stand in a box of one width, so the
+        // figures end on one line.
+        let amount = |s: String, room: f32| {
+            if !tablo {
+                return div().child(s).into_any_element();
+            }
+            let (number, unit) = split(&s);
+            div()
+                .flex()
+                .items_baseline()
+                .child(number.to_owned())
+                .child(
+                    div()
+                        .ml(px(4.))
+                        .w(px(room * cl::text_scale()))
+                        // On the line of the figure: by its own box a smaller letter hangs
+                        // a pixel under it.
+                        .relative()
+                        .top((theme::fs(11.) - theme::fs(12.5)) * 0.65)
+                        .text_size(theme::fs(11.))
+                        .text_color(p.text_3)
+                        .child(unit.to_owned()),
+                )
+                .into_any_element()
+        };
+        const BYTES: f32 = 17.;
+        const SPEED: f32 = 28.;
         let lk = words::look(t, p);
         match c {
             Col::Queue => if t.queue > 0 { soft(t.queue.to_string()) } else { none() },
             Col::Name => {
-                let cut = cl::text_w(window, &t.name, theme::fs(12.5).as_f32()) > w;
+                let room = if tablo { w - ICON - ICON_GAP } else { w };
+                let cut = cl::figures_w(window, &t.name, theme::fs(12.5).as_f32()) > room;
                 let name = t.name.clone();
-                div()
+                let name = div()
                     .id(SharedString::from(format!("rq-name-{}", t.hash)))
                     .min_w_0()
                     .truncate()
                     .font_weight(if self.look == Look::Tablo { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if t.status.failed() { p.red } else { p.text })
                     .child(name.clone())
-                    .when(cut, |d| d.tooltip(cl::tip(name)))
+                    .when(cut, |d| d.tooltip(cl::tip(name)));
+                if !tablo {
+                    return name.into_any_element();
+                }
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(ICON_GAP))
+                    .child(theme::svg_icon_as(lk.icon, ICON, lk.color, lk.solid).flex_shrink_0())
+                    .child(name)
                     .into_any_element()
             }
-            Col::Size => if t.size > 0 { text(bytes(t.size)) } else { none() },
+            Col::Size => if t.size > 0 { amount(bytes(t.size), BYTES) } else { none() },
             Col::Progress => {
                 let share = t.progress.clamp(0., 1.);
                 if self.look == Look::Classic {
-                    let track = cl::tok(p).track;
-                    let fill = if lk.dim { mix(lk.color, track, 0.55) } else { lk.color };
-                    return cl::progress(share as f32, percent(share), fill, w, p).into_any_element();
+                    let ink = cl::bar_ink(lk.color, lk.dim, share as f32);
+                    return cl::progress(share as f32, percent(share), ink, w, window, p).into_any_element();
                 }
                 let still = t.status.stopped() || t.status == RemoteStatus::Queued;
                 let num_w = 40. * cl::text_scale();
                 div()
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .row(8.)
                     .child(
                         div()
                             .flex_1()
@@ -357,15 +414,19 @@ impl RemoteScreen {
                 div()
                     .id(SharedString::from(format!("rq-status-{}", t.hash)))
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(theme::svg_icon_as(lk.icon, 16., lk.color, lk.solid))
+                    .row(6.)
+                    .when(!tablo, |d| {
+                        d.child(theme::svg_icon_as(lk.icon, 16., lk.color, lk.solid))
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(if t.status.failed() { p.red } else { p.text })
+                            .text_color(match (t.status.failed(), tablo) {
+                                (true, _) => p.red,
+                                (false, true) => p.text_2,
+                                (false, false) => p.text,
+                            })
                             .child(lk.word),
                     )
                     .when(forced, |d| d.child(theme::svg_icon("fast-forward", 12., p.text_3)))
@@ -378,23 +439,25 @@ impl RemoteScreen {
             Col::Peers => soft(pair(t.peers, t.peers_all)),
             Col::Down | Col::Up => {
                 let (v, color) = if c == Col::Down { (t.down_speed, p.blue_text) } else { (t.up_speed, p.green) };
-                if v == 0 {
-                    none()
-                } else {
-                    div().text_color(color).child(speed(v)).into_any_element()
+                match (v, tablo) {
+                    (0, _) => none(),
+                    (_, true) => div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(amount(speed(v), SPEED))
+                        .into_any_element(),
+                    (_, false) => div().text_color(color).child(speed(v)).into_any_element(),
                 }
             }
             Col::Eta => match t.eta {
                 Some(s) if t.progress < 1. && !t.status.stopped() => text(eta(s)),
                 _ => none(),
             },
+            Col::Ratio if tablo && t.ratio <= 0. => none(),
             Col::Ratio => text(ratio(t.ratio)),
             Col::Category if t.category.is_empty() => none(),
             Col::Category => div()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.))
+                .row(6.)
                 .child(div().flex_shrink_0().size(px(7.)).rounded_full().bg(cl::cat_color(&t.category, p)))
                 .child(div().min_w_0().truncate().child(t.category.clone()))
                 .into_any_element(),
@@ -431,8 +494,7 @@ impl RemoteScreen {
             .debug_selector(|| "rq-empty".into())
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .col()
             .items_center()
             .justify_center()
             .gap(px(6.))
@@ -450,8 +512,7 @@ impl RemoteScreen {
                 div()
                     .max_w(px(420.))
                     .text_center()
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
+                    .text(13., 19.)
                     .text_color(p.text_2)
                     .child(text),
             )

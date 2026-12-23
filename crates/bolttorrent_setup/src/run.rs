@@ -16,7 +16,7 @@ use bolttorrent_winint::{
 
 use crate::{
     error::SetupError,
-    i18n::L,
+    i18n::{L, Lf},
     payload::{FileEntry, Payload, sha256_of},
     plan::{Action, Plan, Request, Step},
     selfremove::{RUN_ONCE, RUN_ONCE_VALUE},
@@ -252,10 +252,7 @@ impl Run<'_> {
                     Undo::Rename { from, .. } => from.display().to_string(),
                     Undo::Keys(_) | Undo::Value { .. } => "registry".to_owned(),
                 };
-                let text = format!(
-                    "{} {what}: {e}",
-                    L("Could not put back", "Не удалось вернуть")
-                );
+                let text = Lf!("Could not put back {what}: {e}", "Не удалось вернуть {what}: {e}");
                 (self.on)(Event::Note(text.clone()));
                 self.out.notes.push(text);
             }
@@ -781,24 +778,18 @@ impl Run<'_> {
         let data = &self.sys.paths.data;
         if self.sys.fs.exists(data) {
             self.sys.fs.trash(data).map_err(|e| {
-                SetupError::Other(format!(
-                    "{} {}: {e}",
-                    L(
-                        "Your list and settings stay in",
-                        "Список и настройки остались в",
-                    ),
-                    data.display()
+                SetupError::Other(Lf!(
+                    "Your list and settings stay in {folder}: {e}",
+                    "Список и настройки остались в {folder}: {e}",
+                    folder = data.display(),
                 ))
             })?;
         }
         if let Some(dir) = elsewhere {
-            self.note(format!(
-                "{} {}",
-                L(
-                    "config.toml kept your list in another folder, which stays:",
-                    "По config.toml список хранился в\u{a0}другой папке, она осталась:",
-                ),
-                dir.display()
+            self.note(Lf!(
+                "config.toml kept your list in another folder, which stays: {folder}",
+                "По config.toml список хранился в\u{a0}другой папке, она осталась: {folder}",
+                folder = dir.display(),
             ));
         }
         Ok(())
@@ -823,13 +814,10 @@ impl Run<'_> {
         }
         if fs.exists(&dir) && fs.remove_dir(&dir).is_err() {
             if foreign {
-                self.note(format!(
-                    "{} {}",
-                    L(
-                        "The folder keeps files that are not BoltTorrent's:",
-                        "В папке остались файлы, которые не относятся к BoltTorrent:",
-                    ),
-                    dir.display()
+                self.note(Lf!(
+                    "The folder keeps files that are not BoltTorrent's: {folder}",
+                    "В папке остались файлы, которые не относятся к BoltTorrent: {folder}",
+                    folder = dir.display(),
                 ));
             } else {
                 self.out.leftovers.push(dir);

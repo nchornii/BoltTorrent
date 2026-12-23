@@ -1,27 +1,36 @@
 //! The Statistics screen (Ctrl+3), in Tablo and in Classic: what went out and what came in, or
 //! one of the two alone, over a period picked beside it. Four figures with their change against
-//! the period before in words, the chart by the hour, the day or the month, the records beside
-//! the line of the ratio (or of one direction's total), the hours of the week beside the top
-//! torrents, the categories and trackers, the calendar and the badges. The daily history exports
-//! as CSV. The direction and the period are the model's (`Prefs::stats`): the command palette
-//! and the window of its own share them.
+//! the period before in words; the chart by the hour, the day or the month; the awards; what the
+//! last month came to (one direction: how its total grew) beside the torrents that give the most;
+//! the calendar beside the hours of the week; the records and the line of the ratio. The
+//! daily history exports as CSV. The direction and the period are the model's (`Prefs::stats`):
+//! the command palette and the window of its own share them.
 //!
 //! The numbers come from `stats/data.rs`; the chart from `stats/chart.rs`; the panels under it
-//! from `stats/tiles.rs`, the calendar from `stats/calendar.rs`.
+//! from `stats/tiles.rs`, the calendar from `stats/calendar.rs`, the list of the best from
+//! `stats/best.rs`, the month from `stats/month.rs`, and its picture from `stats/picture.rs`. The
+//! awards are in `stats/badge.rs` (the card), `stats/shelf.rs` (which ones) and `stats/stage.rs`
+//! (where their trophies play: a view of its own over the page).
 
 mod badge;
+mod best;
 mod calendar;
 mod chart;
 mod data;
+pub mod month;
+pub mod month_dialog;
+mod picture;
+mod shelf;
+mod stage;
 mod tiles;
 mod ui;
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::{cell::Cell, rc::Rc};
 
-use chrono::{Datelike as _, Days, NaiveDate, Timelike as _};
+use chrono::{Days, NaiveDate, Timelike as _};
 use gpui_kit::{
-    AsyncApp, Bounds, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    AppContext as _, AsyncApp, Bounds, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px, relative,
@@ -31,7 +40,7 @@ use bolttorrent_core::DailyArchive;
 use crate::{
     api::DayTotal,
     format::{self, parse_ymd},
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, Gate, ToastTone},
     motion,
     prefs::Flow,
@@ -41,8 +50,8 @@ use crate::{
 
 use self::{
     chart::ChartMotion,
-    data::{History, Period, Rank, Span},
-    tiles::{hour_text, short_date},
+    data::{History, Period, Span},
+    tiles::hour_text,
     ui::{Skin, segmented},
 };
 use super::{
@@ -54,8 +63,8 @@ use super::{
 pub fn flow_label(flow: Flow) -> &'static str {
     match flow {
         Flow::All => L("All", "Всё"),
-        Flow::Up => L("Sent", "Отдача"),
-        Flow::Down => L("Received", "Загрузка"),
+        Flow::Up => L("Sent", "Отдано"),
+        Flow::Down => L("Received", "Скачано"),
     }
 }
 
@@ -77,19 +86,7 @@ fn summarize(days: &[DayTotal], archive: &DailyArchive, today: NaiveDate) -> (Da
 
 /// "10 Nov – 9 Dec 2026", "3–9 Dec 2026": the days a period covers.
 fn span_text(span: Span) -> String {
-    let start = if span.start.year() == span.end.year() {
-        short_date(span.start)
-    } else {
-        format!("{} {}", short_date(span.start), span.start.year())
-    };
-    let end = format!("{} {}", short_date(span.end), span.end.year());
-    if span.start == span.end {
-        return end;
-    }
-    if data::month_start(span.start) == data::month_start(span.end) {
-        return format!("{}–{end}", span.start.day());
-    }
-    format!("{start} – {end}")
+    format::days_year(span.start, span.end)
 }
 
 /// What a figure tile says under its number.
@@ -158,8 +155,7 @@ fn figure_tile(
                     .overflow_hidden()
                     .line_clamp(3)
                     .text_ellipsis()
-                    .text_size(theme::fs(11.))
-                    .line_height(theme::fs(14.5))
+                    .text(11., 14.5)
                     .tooltip(crate::views::dialogs::tip(whole))
                     .child(words),
             )
@@ -181,7 +177,9 @@ pub struct StatsView {
     /// The square of the year grid under the pointer.
     day_hover: Option<usize>,
     year_bounds: Rc<Cell<Bounds<Pixels>>>,
-    rank: Rank,
+    /// The list of the best: what it is by, and its rows.
+    best: best::Best,
+    month: month::MonthPick,
     /// `--stats-hover` was applied: the pointer owns the hovers from then on.
     start_hover_taken: bool,
     /// The page's focus: its switches take the keyboard with Tab. When the page goes while
@@ -195,6 +193,8 @@ pub struct StatsView {
     /// Shown in the main window: the toolbar offers a window of its own. False in that
     /// window (`views::popout`).
     pub docked: bool,
+    /// Where the trophies of the awards play. The window lays it over the page (`trophies`).
+    stage: Entity<stage::Stage>,
 }
 
 /// `--stats-hover <column>[,<weekday 1-7>,<hour>]`.
@@ -210,6 +210,7 @@ fn start_hover(s: &str) -> (Option<usize>, Option<(usize, usize)>) {
 impl StatsView {
     pub fn new(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let stage = cx.new(|cx| stage::Stage::new(model.clone(), cx));
         Self {
             model,
             seen: None,
@@ -221,14 +222,40 @@ impl StatsView {
             hours_last: None,
             day_hover: None,
             year_bounds: Rc::default(),
-            rank: Rank::default(),
+            best: Default::default(),
+            month: Default::default(),
             start_hover_taken: false,
             focus: cx.focus_handle(),
             held_focus: false,
             focus_back: None,
             scroll: ScrollHandle::new(),
             docked: true,
+            stage,
         }
+    }
+
+    /// The page as its window hangs it up: laid out once for each change of its own, and taken
+    /// as it was while something else in the window moves, the trophies first of all.
+    pub fn page(this: &Entity<Self>) -> impl IntoElement + use<> {
+        let style = gpui_kit::StyleRefinement::default().w_full().flex_1().min_h_0();
+        this.clone().cached(style)
+    }
+
+    /// The trophies, to be laid over the page in the same window: right after what holds it, and
+    /// under everything that may cover it.
+    pub fn trophies(&self) -> impl IntoElement + use<> {
+        self.stage.clone()
+    }
+
+    /// Who plays now, and at which frame.
+    #[cfg(test)]
+    pub fn on_stage(&self, cx: &gpui_kit::App) -> Vec<(super::achievements::art::Place, u32)> {
+        self.stage.read(cx).playing()
+    }
+
+    /// A window of the automatic checks, never in front.
+    pub fn off_screen(&self, cx: &mut Context<Self>) {
+        self.stage.update(cx, |s, _| s.offscreen = true);
     }
 
     /// Once the page is drawn: if it goes away while it holds the focus, the focus returns to
@@ -271,11 +298,6 @@ impl StatsView {
         }
     }
 
-    pub(super) fn set_rank(&mut self, rank: Rank, cx: &mut Context<Self>) {
-        self.rank = rank;
-        cx.notify();
-    }
-
     /// Asks where to save the daily history as CSV (the direction shown) and writes it there.
     fn export(&mut self, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
@@ -287,7 +309,7 @@ impl StatsView {
             Flow::Down => "daily-received",
         };
         let name = format!("bolttorrent-{what}-{}.csv", crate::clock::local().format("%Y-%m-%d"));
-        let rx = crate::pick::own_place(&downloads_dir(), &name, cx);
+        let rx = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
         let model = self.model.clone();
         cx.spawn(async move |_, cx: &mut AsyncApp| {
             let what = L(
@@ -305,15 +327,12 @@ impl StatsView {
             let shown = path.to_string_lossy().into_owned();
             let written = cx
                 .background_executor()
-                .spawn(async move { crate::pick::write(&path, csv) })
+                .spawn(async move { std::fs::write(&path, csv) })
                 .await;
             model.update(cx, |m, cx| match written {
                 Ok(()) => {
-                    let text = match lang() {
-                        Lang::En => format!("Saved: {shown}"),
-                        Lang::Ru => format!("Сохранено: {shown}"),
-                    };
-                    m.toast(text, ToastTone::Ok, None, None, cx);
+                    let text = Lf!("Saved: {shown}", "Сохранено: {shown}");
+                    m.say(text, ToastTone::Ok, cx);
                 }
                 Err(e) => m.failed(what, &e.into(), cx),
             });
@@ -393,9 +412,7 @@ impl StatsView {
             .h(px(32.))
             .when(words, |d| d.px(px(12.)))
             .when(!words, |d| d.w(px(32.)).justify_center())
-            .flex()
-            .items_center()
-            .gap(px(7.))
+            .row(7.)
             .rounded(theme::r(radius + 2.))
             .border_1()
             .border_color(p.line_2)
@@ -415,7 +432,7 @@ impl StatsView {
             .tooltip(crate::views::dialogs::tip(if words {
                 what.to_owned()
             } else {
-                format!("{}. {what}", L("Export CSV", "Экспорт в CSV"))
+                Lf!("Export CSV. {what}", "Экспорт в CSV. {what}")
             }));
         div()
             .flex()
@@ -429,13 +446,10 @@ impl StatsView {
                 div()
                     .flex_1()
                     .flex_basis(px(if words { words_need } else { icon_need } * k - 20.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
+                    .row(12.)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .rest()
                             .overflow_hidden()
                             .text_ellipsis()
                             .text_size(theme::fs(12.))
@@ -497,7 +511,7 @@ impl StatsView {
         };
         let since = |date: Option<NaiveDate>| {
             date.map_or_else(String::new, |date| {
-                format!("{} {} {}", L("since", "с"), short_date(date), date.year())
+                Lf!("since {day}", "с {day}", day = format::day_month_year(date))
             })
         };
         // A total: how it changed, else what there is to say about a history too young for it.
@@ -522,15 +536,11 @@ impl StatsView {
             None => {
                 // Over the days that have history; said in words when they are fewer than the
                 // period's.
-                let a_day = format!(
-                    "≈ {} {}",
-                    format::bytes(now / kept),
-                    L("a day", "в день")
-                );
+                let a_day = Lf!("≈ {size} a day", "≈ {size} в день", size = format::bytes(now / kept));
                 Foot::Text(if kept == span.days() {
                     a_day
                 } else {
-                    format!("{a_day}, {} {}", L("over", "за"), days(kept))
+                    Lf!("{a_day}, over {days}", "{a_day}, за {days}", days = days(kept))
                 })
             }
         };
@@ -539,18 +549,8 @@ impl StatsView {
             let total = flow.of(up, down);
             let was = prev.map(|s| flow.of(s.up, s.down));
             let kept_total = flow.of(sum.up, sum.down);
-            let ran = if flow == Flow::Up {
-                L("seeding on", "раздача шла")
-            } else {
-                L("downloading on", "загрузки шли")
-            };
             let average = if today {
                 let begun = (h.clock.floor() as u64 + 1).min(24);
-                let ran = if flow == Flow::Up {
-                    L("seeding in", "раздача шла")
-                } else {
-                    L("downloading in", "загрузки шли")
-                };
                 let hours = format::count(
                     h.active_hours(flow) as u64,
                     ["hour", "hours"],
@@ -560,18 +560,18 @@ impl StatsView {
                     id: "stats-average",
                     title: L("An average hour", "В среднем за час"),
                     value: bytes((kept_total as f64 / h.clock.max(1.)) as u64),
-                    foot: Foot::Text(format!("{ran} {hours} {}\u{a0}{begun}", L("of", "из"))),
+                    foot: Foot::Text(if flow == Flow::Up {
+                        Lf!("seeding in {hours} of\u{a0}{begun}", "раздача шла {hours} из\u{a0}{begun}")
+                    } else {
+                        Lf!("downloading in {hours} of\u{a0}{begun}", "загрузки шли {hours} из\u{a0}{begun}")
+                    }),
                 }
             } else {
                 Figure {
                     id: "stats-average",
                     title: L("An average day", "В среднем за день"),
                     value: bytes(kept_total / kept),
-                    foot: Foot::Text(format!(
-                        "{ran} {} {}\u{a0}{kept}",
-                        days(h.ran(span, flow).0),
-                        L("of", "из")
-                    )),
+                    foot: Foot::Text(calendar::ran_on(flow, days(h.ran(span, flow).0), kept)),
                 }
             };
             let hour = h.best_hour(span, flow);
@@ -584,7 +584,7 @@ impl StatsView {
                         Foot::Text(format!("{}{}", chart::hour_name(b.hour), record(told.hour)))
                     }
                     Some(b) => Foot::Text(format!("{}{}", hour_text(&b), record(told.hour))),
-                    None => Foot::Text(tiles::quiet(period, flow).trim_end_matches('.').into()),
+                    None => Foot::Text(tiles::quiet(period, flow).trim_end_matches(crate::i18n::STOPS).into()),
                 },
             };
             let other = if today {
@@ -594,10 +594,10 @@ impl StatsView {
                     title: L("A usual day", "Обычный день"),
                     value: usual.map_or_else(blank, |(v, _)| bytes(v)),
                     foot: Foot::Text(match usual {
-                        Some((_, n)) => format!(
-                            "{} {}",
-                            L("the average over", "в среднем за"),
-                            format::count(n, ["day", "days"], ["день", "дня", "дней"])
+                        Some((_, n)) => Lf!(
+                            "the average over {days}",
+                            "в среднем за {days}",
+                            days = format::count(n, ["day", "days"], ["день", "дня", "дней"]),
                         ),
                         None => L("known from tomorrow", "будет известен завтра").into(),
                     }),
@@ -615,7 +615,7 @@ impl StatsView {
                             record(told.day)
                         )),
                         None => {
-                            Foot::Text(tiles::quiet(period, flow).trim_end_matches('.').into())
+                            Foot::Text(tiles::quiet(period, flow).trim_end_matches(crate::i18n::STOPS).into())
                         }
                     },
                 }
@@ -664,7 +664,7 @@ impl StatsView {
                 (blank(), why.to_owned())
             },
             |peak| {
-                let date = short_date(format::local(peak.at_unix).date_naive());
+                let date = format::day_month(format::local(peak.at_unix).date_naive());
                 let at = format!("{date} {}", format::clock(peak.at_unix, false));
                 (
                     format::speed_parts(peak.bytes_per_sec),
@@ -728,8 +728,7 @@ fn wrap_at(px: f32) -> Pixels {
 /// A panel's share of a row: it grows from `basis` and wraps below it.
 fn cell(basis: f32, grow: f32, child: Div) -> Div {
     div()
-        .flex()
-        .flex_col()
+        .col()
         .flex_grow(grow)
         .flex_shrink(1.)
         .flex_basis(wrap_at(basis))
@@ -755,18 +754,18 @@ impl Render for StatsView {
         }
 
         // Everything is read out of the model first: the panels need `cx` for their listeners.
-        let (daily, archive, snap, achievements, modal, prefs) = {
+        let (daily, archive, given, snap, achievements, modal, prefs) = {
             let m = self.model.read(cx);
             (
                 m.daily.clone(),
                 m.daily_archive.clone(),
+                m.given.clone(),
                 m.snap.clone(),
                 m.awards(),
                 m.modal_open(),
                 m.prefs.stats.clone(),
             )
         };
-        let torrents = snap.as_deref().map_or(&[][..], |s| s.torrents.as_slice());
         let (totals, streak) = summarize(&daily, &archive, today);
         let history = History::new(&daily, &archive, today).at(clock);
         let flow = prefs.flow;
@@ -784,6 +783,7 @@ impl Render for StatsView {
             self.hours_last = None;
             self.day_hover = None;
             self.chart_motion.forget_pointer();
+            self.drop_months();
         }
         self.seen = Some((period, flow));
         let moved = history.moved(flow);
@@ -817,7 +817,7 @@ impl Render for StatsView {
         } else {
             0.
         };
-        let room = window.viewport_size().width - px(side);
+        let room = crate::chrome::room(window).width - px(side);
         let pairs = room - px(24.) < wrap_at(150.) * 4. + px(30.);
         let figures = row().children(
             self.figures(&facts, &skin)
@@ -852,11 +852,10 @@ impl Render for StatsView {
             .rev()
             .find(|(_, d)| d.air.is_none() && (d.up > 0 || d.down > 0))
             .map(|(date, _)| {
-                format!(
-                    "{} {} {}",
-                    L("The days before", "Дни до"),
-                    short_date(*date + Days::new(1)),
-                    L("kept no split by network", "хранятся без разбивки по сетям")
+                Lf!(
+                    "The days before {day} kept no split by network",
+                    "Дни до {day} хранятся без разбивки по сетям",
+                    day = format::day_month(*date + Days::new(1)),
                 )
             });
         let chart = chart::chart(
@@ -872,6 +871,7 @@ impl Render for StatsView {
                 first_day,
                 quiet,
                 unsplit_until,
+                since: history.since().unwrap_or(today),
             },
             &mut self.chart_motion,
             &skin,
@@ -888,36 +888,45 @@ impl Render for StatsView {
         });
         if period == Period::All {
             if let Some(since) = history.since().filter(|since| *since < first) {
-                dates = format!(
-                    "{dates}, {} {} {}",
-                    L("totals since", "итоги с"),
-                    short_date(since),
-                    since.year()
-                );
+                dates = Lf!("{dates}, totals since {day}", "{dates}, итоги с {day}", day = format::day_month_year(since));
             }
         } else if moved && first > span.start {
-            dates = format!("{dates}, {}", L("no history before", "раньше данных нет"));
+            dates = Lf!("{dates}, no history before", "{dates}, раньше данных нет");
         }
         let toolbar = self.toolbar((period, flow), dates, moved, &skin, window, cx);
-        let wide = room >= wrap_at(1160.);
-        let badges = div()
-            .flex()
-            .flex_grow(1.)
-            .flex_shrink(1.)
-            .flex_basis(wrap_at(if skin.classic { 430. } else { 380. }))
-            .min_w(wrap_at(360.))
-            .child(badge::tile(&achievements, &self.model, self.docked, skin.panel(), wide, &p));
+        self.stage.read(cx).slots.clear();
+        let air = snap.as_deref().and_then(|s| s.air_reach.up_since_unix);
+        let awards = badge::card(
+            &badge::Page {
+                list: &achievements,
+                now: shelf::Now {
+                    streak,
+                    air: air.map_or(0, |since| (now.timestamp().max(0) as u64).saturating_sub(since)),
+                },
+                model: &self.model,
+                stage: &self.stage,
+                docked: self.docked,
+                width: (room - px(24.)).as_f32(),
+            },
+            &skin,
+            cx,
+        );
 
         let page = div()
             .id("stats")
             .track_focus(&self.focus)
+            // Esc in the menu of months closes the menu, not what is around the page.
+            .on_action(cx.listener(|this, _: &crate::app::CloseTop, _, cx| {
+                if !this.close_months(cx) {
+                    cx.propagate();
+                }
+            }))
             .track_scroll(&self.scroll)
             .key_scroll(&self.scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(10.))
             .p(px(12.))
             .child(toolbar);
@@ -927,12 +936,12 @@ impl Render for StatsView {
             window.request_animation_frame();
         }
         let framed = |page: gpui_kit::Stateful<Div>| {
+            // The page is laid out by itself in the room it has (`StatsView::page`).
             div()
                 .relative()
-                .flex_1()
+                .size_full()
                 .min_h_0()
-                .flex()
-                .flex_col()
+                .col()
                 .child(page)
                 .children(thumb)
         };
@@ -940,12 +949,14 @@ impl Render for StatsView {
         if !moved {
             // Nothing has ever moved: the figures and the chart stand as the frame they will
             // fill, the chart saying what comes and how to start, so the first byte changes
-            // what is below them and moves nothing; the badges are something to aim at.
-            return framed(page.child(figures).child(chart).child(row().child(badges)));
+            // what is below them and moves nothing; the awards are something to aim at.
+            return framed(page.child(figures).child(chart).child(awards));
         }
 
         let kept_from = (history.since() < history.first()).then_some(first);
-        let records = tiles::records(&records, told, flow, kept_from, &skin);
+        // One direction has no line of a ratio beside them: they stand in two columns.
+        let columns = if flow != Flow::All && room >= wrap_at(760.) { 2 } else { 1 };
+        let records = tiles::records(&records, told, flow, kept_from, columns, &skin);
         let line_id = if flow == Flow::All {
             "stats-ratio-line"
         } else {
@@ -998,11 +1009,6 @@ impl Render for StatsView {
             &skin,
             cx,
         );
-        // Beside the map the list is some 45 % of the page; under it, in a narrow one, all of it.
-        let w = self.scroll.bounds().size.width.as_f32();
-        let roomy = w < 850. || w >= ui::em(12., 84.).as_f32();
-        let top = tiles::top(torrents, self.rank, flow, roomy, &skin, window, cx);
-        let places = tiles::places(torrents, flow, &skin);
         let calendar = calendar::calendar(
             calendar::CalendarArgs {
                 history: &history,
@@ -1014,33 +1020,46 @@ impl Render for StatsView {
             &skin,
             cx,
         );
+        let best = best::card(
+            self,
+            (snap.clone(), given.clone()),
+            &history,
+            period,
+            flow,
+            &skin,
+            window,
+            cx,
+        );
+        let line = line.debug_selector(|| line_id.to_owned());
+        let records = records.debug_selector(|| "stats-records".to_owned());
+        // Everything: the month's summary has the first place under the chart, and the line of the
+        // ratio stands with the records. One direction: how its total grew has that place.
+        let (first, last) = if flow == Flow::All {
+            let torrents = snap.as_deref().map_or(&[][..], |s| s.torrents.as_slice());
+            let month =
+                month::tile(self, &history, &given.months, torrents, &skin, window, cx);
+            (month.unwrap_or_else(|| skin.panel()), Some(line))
+        } else {
+            (line, None)
+        };
 
         framed(
             page.child(figures)
                 .child(chart)
+                .child(awards)
+                .child(row().child(cell(400., 1., first)).child(cell(400., 1., best)))
+                .child(row().child(calendar).child(cell(430., 1., hours)))
                 .child(
                     row()
-                        .child(cell(
-                            380.,
-                            1.,
-                            records.debug_selector(|| "stats-records".to_owned()),
-                        ))
-                        .child(cell(
-                            380.,
-                            1.,
-                            line.debug_selector(|| line_id.to_owned()),
-                        )),
-                )
-                .child(
-                    row()
-                        .child(cell(440., 1.2, hours))
-                        .child(cell(380., 1., top)),
-                )
-                .children(places.map(|places| row().child(places)))
-                .child(row().child(calendar).child(badges)),
+                        .child(cell(LAST, 1., records))
+                        .children(last.map(|line| cell(LAST, 1., line))),
+                ),
         )
     }
 }
+
+/// The width the last row's panels begin from: the records and the ratio.
+const LAST: f32 = 340.;
 
 /// What the screen will show, before anything has moved, and the way to start: said inside
 /// the chart, so the page has the shape it will have. In the Statistics window of its own
@@ -1054,9 +1073,7 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
         .mt(px(6.))
         .h(px(30.))
         .px(px(12.))
-        .flex()
-        .items_center()
-        .gap(px(7.))
+        .row(7.)
         .rounded(theme::r(if skin.classic { 8. } else { 11. }))
         .border_1()
         .border_color(p.line_2)
@@ -1085,10 +1102,8 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
             }
         });
     div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
+        .rest()
+        .col()
         .items_center()
         .justify_center()
         .gap(px(4.))
@@ -1108,8 +1123,7 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
             div()
                 .w_full()
                 .max_w(px(620.))
-                .text_size(theme::fs(12.))
-                .line_height(theme::fs(18.))
+                .text(12., 18.)
                 .text_color(p.text_2)
                 .child(L(
                     "BoltTorrent counts what is sent and received every day and every hour. Add a torrent: the first numbers come within a minute, the records and the hours of the week fill in over the days.",
@@ -1121,6 +1135,7 @@ fn intro(skin: &Skin, model: &Entity<AppModel>, docked: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
     use super::*;
 
     fn date(s: &str) -> NaiveDate {

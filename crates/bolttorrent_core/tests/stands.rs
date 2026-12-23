@@ -1,6 +1,5 @@
 //! How long a download has stood (`TorrentRow::stalled_secs`) and Air's hours
 //! (`AirReach::hours`), on a real engine over loopback.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -55,8 +54,11 @@ async fn a_download_without_peers_stands_across_a_restart_until_bytes_come() {
 
     // A pause does.
     engine.set_paused(&hash, true).await.unwrap();
-    let r = row(&engine, &hash);
-    assert_eq!((r.stalled_secs, r.running_secs), (0, 0));
+    wait_until("both begin again", 20, || {
+        let r = row(&engine, &hash);
+        (r.stalled_secs, r.running_secs) == (0, 0)
+    })
+    .await;
     engine.set_paused(&hash, false).await.unwrap();
     wait_until("it stands again", 20, || row(&engine, &hash).stalled_secs >= 2).await;
 

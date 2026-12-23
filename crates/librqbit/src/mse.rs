@@ -199,7 +199,15 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
 
 /// HASH('req2', SKEY), which the receiving side uses to find the torrent.
 pub(crate) fn req2_hash(info_hash: &Id20) -> [u8; 20] {
+    #[cfg(test)]
+    REQ2_HASHES.set(REQ2_HASHES.get() + 1);
     sha1(&[b"req2", &info_hash.0])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many of them were made: a connection must not cost one for each torrent.
+    pub(crate) static REQ2_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct DhKeys {

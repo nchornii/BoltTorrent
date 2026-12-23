@@ -147,3 +147,62 @@ fn the_first_http_source_is_a_click_from_the_trackers(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// Issue #56: Classic's wide pane has the trackers as a table with the seeds and the peers in
+/// columns of their own; a press on a column's name orders them, and that is kept. A narrow pane and
+/// Tablo have the line under the name.
+#[gpui_kit::test]
+fn classics_trackers_are_a_table_that_sorts(cx: &mut TestAppContext) {
+    use crate::{
+        layout::{PaneDock, TrackerKey, TrackerOrder},
+        model::DetailsTab,
+    };
+    let start = StartOptions::default;
+    let mut w = open_with(cx, Look::Classic, Scenario::Trackers, Prefs::default(), start());
+    let many = |w: &mut Win| {
+        let hash = w.read(|m| {
+            let s = m.snap.as_ref().unwrap();
+            s.torrents.iter().find(|t| t.trackers.len() == 5).map(|t| t.info_hash.clone()).unwrap()
+        });
+        w.update_model(|m, cx| m.open_details(Some(hash), Some(DetailsTab::Trackers), cx));
+        w.frames(3);
+    };
+    many(&mut w);
+    assert!(w.drawn("dt-verdict") && w.drawn("dt-announce") && w.drawn("dt-new-trackers"));
+    let top = |w: &mut Win, i: usize| {
+        let sel: &'static str = format!("dt-tr-row-{i}").leak();
+        w.cx.debug_bounds(sel).expect("a row").top()
+    };
+    // By name at first: bt4, open, moeking, opentrackr, torrent.eu.
+    let rows = |w: &mut Win| {
+        let mut all: Vec<usize> = (0..5).collect();
+        all.sort_by_key(|i| top(w, *i));
+        all
+    };
+    assert_eq!(rows(&mut w), [0, 1, 2, 3, 4]);
+    w.click_at("dt-tr-th-Seeds");
+    w.frames(1);
+    // The most first; the one that reports none and the one that fails after those.
+    assert_eq!(rows(&mut w), [3, 1, 4, 0, 2]);
+    w.click_at("dt-tr-th-Seeds");
+    w.frames(1);
+    assert_eq!(rows(&mut w), [4, 1, 3, 0, 2]);
+    let kept = TrackerOrder { by: TrackerKey::Seeds, turned: true };
+    assert_eq!(w.read(|m| m.prefs.layout.trackers), kept);
+    // The numbers end where their column's name does.
+    let right = |w: &mut Win, sel: &'static str| w.cx.debug_bounds(sel).unwrap().right();
+    assert_eq!(right(&mut w, "dt-tr-seeds-3"), right(&mut w, "dt-tr-th-Seeds"));
+    assert_eq!(right(&mut w, "dt-tr-peers-3"), right(&mut w, "dt-tr-th-Peers"));
+    w.click_at("dt-tr-th-Status");
+    w.frames(1);
+    assert_eq!(rows(&mut w)[..2], [2, 4], "the broken first, then the one asked now");
+
+    // Beside the table of torrents there is no room for it.
+    w.update_model(|m, cx| m.edit_layout(|l| l.classic.pane = PaneDock::Right, cx));
+    w.frames(3);
+    assert!(w.drawn("dt-verdict") && !w.drawn("dt-tr-th-Seeds") && w.drawn("dt-tr-line-0"));
+
+    let mut w = open_with(cx, Look::Tablo, Scenario::Trackers, Prefs::default(), start());
+    many(&mut w);
+    assert!(w.drawn("dt-verdict") && !w.drawn("dt-tr-th-Seeds") && w.drawn("dt-tr-line-0"));
+}

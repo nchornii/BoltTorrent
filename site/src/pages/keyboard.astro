@@ -1,0 +1,83 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import Window from '../app/Window.astro';
+import { keyGroups } from '../data/keys';
+import { combos, kept } from '../data/keyboard-board';
+import { board, caps } from '../draw/keyboard-board';
+import '../styles/keyboard.css';
+
+const total = combos.windows.length, count = (v: number) => ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight'][v] ?? String(v);
+let n = 0;
+const groups = keyGroups.map((g) => ({ t: g.t, rows: g.keys.map((k) => ({ d: k.d, id: n, w: combos.windows[n], m: combos.mac[n++] })) }));
+const ctrl = combos.windows.filter((c) => c.mods.join() === 'Control'), withCtrl = ctrl.length;
+---
+<Sheet title="Keyboard" description={`All ${total} shortcuts of BoltTorrent on a keyboard you can press, for Windows, Linux and the Mac, and a drill of ten questions with a stopwatch.`}>
+  <div class="p-kb" id="p-kb">
+    <script is:inline>document.getElementById('p-kb').dataset.os = document.documentElement.dataset.os === 'mac' ? 'mac' : 'windows';</script>
+    <section class="kb-top" id="board" aria-labelledby="h1">
+      <div class="kb-head">
+        <h1 id="h1"><span class="kb-fine">Hold</span><span class="kb-coarse">Tap</span> <span class="hl" id="kb-hold"><span class="w">Ctrl</span><span class="m">Command</span></span> and look.</h1>
+        <fieldset class="pair" id="kb-os"><legend>The system of the keyboard</legend>
+          <label><input type="radio" name="kb-os" value="windows" checked /><span>Windows, Linux</span></label><label><input type="radio" name="kb-os" value="mac" /><span>Mac</span></label>
+        </fieldset>
+      </div>
+
+      <div class="kb-read" id="kb-read" data-live>
+        <p class="kb-say" role="status"><span class="kb-combo"><kbd>Ctrl</kbd></span><span class="kb-mean">{withCtrl} keys do something with it. Press one.</span></p>
+        <div class="kb-aux" hidden><span class="kb-time" aria-hidden="true">0:00.0</span><button type="button" class="btn" id="kb-hint">Show me</button><button type="button" class="btn" id="kb-stop">Stop</button></div>
+      </div>
+
+      <div class="kb-board big" id="kb-board" tabindex="0" role="group" aria-label="A drawing of a keyboard. While it has the focus, shortcuts are answered here. Escape gives them back to the browser." set:html={board(true)} />
+      <ul class="kb-now" id="kb-now" data-live>{ctrl.map((c) => <li><kbd>{c.parts.at(-1)}</kbd><span>{c.d}</span></li>)}</ul>
+
+      <div class="kb-strip">
+        <div class="kb-who">
+          <fieldset class="pair" id="kb-who"><legend>Where your shortcuts go</legend>
+            <label><input type="radio" name="kb-who" value="browser" checked /><span>Keys to the browser</span></label><label><input type="radio" name="kb-who" value="board" /><span>Keys to the drawing</span></label>
+          </fieldset>
+          <p>Click the drawing, or hold <span class="w">Ctrl</span><span class="m">Command</span> for half a second, and shortcuts are answered here. <kbd>Esc</kbd> gives them back to the browser. <kbd>Tab</kbd> always moves on.</p>
+        </div>
+        <div class="kb-start">
+          <button type="button" class="btn solid" id="kb-go">Start the drill</button>
+          <p><span id="kb-best" data-live>Ten questions against the clock. A mistake costs two seconds.</span> <span class="w">{count(kept.windows.length)} shortcuts are not asked, such as Ctrl+1 or Ctrl+Shift+N: the browser wants them for itself.</span><span class="m">{count(kept.mac.length)} shortcuts are not asked, such as ⌘1 or ⇧⌘N: the browser wants them for itself.</span></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="kb-all" id="all" aria-labelledby="h-all">
+      <div class="cols">
+        <h2 class="ink" id="h-all">All {total} of them.</h2>
+        <p class="ink lead"><span class="kb-fine">Point at a line and see where it lies. Point at a key and see what it is good for.</span><span class="kb-coarse">Tap a line and see where it lies.</span></p>
+        <aside class="kb-side">
+          <div class="kb-board small" id="kb-small" tabindex="0" role="group" aria-label="A small keyboard. Up and down walk through the shortcuts." set:html={board(false)} />
+          <p class="kb-cap" id="kb-cap" role="status" data-live></p>
+        </aside>
+        <div class="kb-list">
+          {groups.map((g) => (
+            <section>
+              <h3>{g.t}</h3>
+              <ul>
+                {g.rows.map((r) => <li id={`k${r.id}`} data-id={r.id}><span class="t">{r.d}</span><span class="w ks" set:html={caps(r.w)} /><span class="m ks" set:html={caps(r.m)} /></li>)}
+              </ul>
+            </section>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="kb-one" aria-labelledby="h-one">
+      <div class="cols">
+        <div class="kb-one-t ink">
+          <h2 id="h-one">Or learn only one.</h2>
+          <p class="lead"><kbd class="w">Ctrl+P</kbd><kbd class="m">⌘P</kbd> opens the command palette. Type what you want: a command, a setting or a torrent. If a command has a shortcut, it stands beside it, so you learn the others on the way.</p>
+          <p>The program has this list too, in Settings, Shortcuts. <a href="/features/">Features</a> says what the commands are for. If your fingers come from another program, read <a href="/from-qbittorrent/">From qBittorrent</a>.</p>
+        </div>
+        <figure><Window view="palette" alt="The command palette over the list: a field to type in, and commands with their keys on the right" lazy /></figure>
+      </div>
+    </section>
+  </div>
+</Sheet>
+<script>
+  import '../scripts/keyboard/board';
+  import '../scripts/keyboard/list';
+</script>

@@ -89,7 +89,7 @@ impl SettingsView {
             )
             .hint(L(
                 "One amount for all torrents. What was read stays there for a minute at most.",
-                "Одна на все торренты. Прочитанное лежит в\u{a0}ней не\u{a0}дольше минуты",
+                "Одна на все раздачи. Прочитанное лежит в\u{a0}ней не\u{a0}дольше минуты",
             ))
             .unit(L("MB", "МБ"))
             .empty("64")
@@ -120,8 +120,8 @@ impl SettingsView {
         ui::Group::new(L("Reading for upload", "Чтение для отдачи"))
             .icon("hard-drive")
             .about(L(
-                "Fewer and longer disk reads when many peers download from you. To see what it saves, click the session totals at the bottom of the window",
-                "Меньше чтений с\u{a0}диска, и\u{a0}они длиннее, когда у\u{a0}вас качают многие. Что это даёт, видно по щелчку на итогах сессии внизу окна",
+                "Helps when you seed to many peers from a hard disk. Click the session totals at the bottom of the window to see what it saves",
+                "Помогает, если вы раздаёте многим с\u{a0}жёсткого диска. Щёлкните итоги сессии внизу окна, чтобы увидеть пользу",
             ))
             .row(row)
             .row(memory)

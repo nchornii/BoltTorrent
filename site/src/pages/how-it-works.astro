@@ -1,0 +1,132 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import { look, steps, words } from '../data/how-it-works';
+import { begun, trial } from '../scripts/how-it-works/sim';
+import '../styles/how-it-works.css';
+
+// The numbers of the text are counted here, by the simulation that runs on the page.
+const now = begun(), LEAVES = 100, hundred = (o: 'rare' | 'row') => Array.from({ length: 100 }, (_, n) => trial(1 + n, o, LEAVES).whole);
+const lanes = [
+  { k: 'rare', t: 'The rarest piece first', cells: hundred('rare') },
+  { k: 'row', t: 'In order, from the front', cells: hundred('row') },
+];
+// In which order the pieces of two files are asked for: the taller the bar, the earlier.
+const files = [14, 10], first = [0, files[0]], ends = first.flatMap((f, k) => [f, f + files[k] - 1]), rest = (list: number[]) => [...list, ...Array.from({ length: 24 }, (_, i) => i).filter((i) => !list.includes(i))];
+const own = first.flatMap((f, k) => [f, f + files[k] - 1, ...Array.from({ length: files[k] - 2 }, (_, i) => f + 1 + i)]);
+const orders = [{ t: 'Left alone', list: own }, { t: 'First and last pieces first', list: rest(ends) }, { t: 'Sequential order', list: rest([]) }];
+const ticks = Array.from({ length: 25 }, (_, i) => 60 + i * 10);
+---
+<Sheet title="How a torrent works" description="A real, small BitTorrent swarm to play with: take the seed out, choose which pieces are asked for first, send a broken one. Then what BoltTorrent does at each step, and what the words mean.">
+  <div class="p-how">
+    <section class="sw" id="swarm" aria-labelledby="h1">
+      <div class="sw-stage">
+        <div class="sw-fig"></div>
+        <p class="sw-count" data-live><span class="huge sw-have">{now.you.n}</span><span>of the 80 pieces are yours. <br />You gave <span class="sw-gave">{now.you.gave} pieces</span>.</span></p>
+        <h1 id="h1">A swarm <br />you can take <br />the <span class="hl lit">seed</span> out of.</h1>
+        <div class="sw-lead">
+          <p>Each rail is a computer, each place on it one of the 80 pieces of a file. A piece goes straight along its column to somebody who lacks it.</p>
+          <p>Lemon is yours, also on the rails of others. Pull the seed out by hand, or press a name to send it away.</p>
+        </div>
+      </div>
+      <div class="sw-panel no-print">
+        <div class="sw-line" data-live><p class="sw-news">Five peers, the seed and you, in the middle of their work.</p><p class="sw-only">Only with the seed: <b>{now.onlySeed}</b></p></div>
+        <p class="vh sw-loud" aria-live="polite" data-live></p>
+        <div class="sw-tries" role="group" aria-label="Experiments">
+          <p>Set the scene</p>
+          <button type="button" data-try="rare" aria-pressed="false"><b>The seed leaves early</b><span>Everybody asks for the rarest piece</span></button>
+          <button type="button" data-try="row" aria-pressed="false"><b>It leaves at the same moment</b><span>But everybody asks from the front</span></button>
+          <button type="button" data-try="none" aria-pressed="false"><b>Nobody has it all</b><span>Five peers with a part each, no seed</span></button>
+          <button type="button" data-do="new"><b>New swarm</b><span>From nothing</span></button>
+        </div>
+        <div class="sw-knobs">
+          <button type="button" class="sw-go" data-do="start">Start</button>
+          <fieldset><legend>Speed</legend><div class="pair"><label><input type="radio" name="sw-pace" value="slow" checked /><span>Slow</span></label><label><input type="radio" name="sw-pace" value="fast" /><span>Fast</span></label></div></fieldset>
+          <fieldset class="wide"><legend>Everybody asks for</legend><div class="pair"><label><input type="radio" name="sw-order" value="rare" checked /><span>The rarest</span></label><label><input type="radio" name="sw-order" value="row" /><span>The next one</span></label></div></fieldset>
+          <button type="button" data-do="seed">Take the seed out</button>
+          <button type="button" data-do="add">Add a peer</button>
+          <button type="button" data-do="spoil">Damage a piece</button>
+          <fieldset><legend>You give at once</legend><div class="pair"><label><input type="radio" name="sw-give" value="0" /><span>0</span></label><label><input type="radio" name="sw-give" value="1" /><span>1</span></label><label><input type="radio" name="sw-give" value="2" checked /><span>2</span></label></div></fieldset>
+        </div>
+      </div>
+    </section>
+
+    <section class="hu" id="hundred" aria-labelledby="h-hu">
+      <div class="cols">
+        <h2 class="ink" id="h-hu">How long the seed is needed.</h2>
+        <div class="hu-text ink">
+          <p>One run can be luck, so here are a hundred of each. In every one the seed leaves after it has given away a certain number of pieces, and a cell is filled if everybody still gets the whole file.</p>
+          <p set:html={look('Asking for the [[rarest|rarest piece]] sends every piece to a second home as early as possible. Asking from the front makes all [[peer|peers]] want the same few pieces, and the end of the file stays with the [[seed|seed]] alone.')} />
+        </div>
+        <div class="hu-fig">
+          {lanes.map((l) => (
+            <div class="hu-lane" data-lane={l.k}>
+              <p><b>{l.t}</b><span data-live><span class="hu-count">{l.cells.filter(Boolean).length}</span> of 100 swarms finish</span></p>
+              <div class="hu-cells" aria-hidden="true">{l.cells.map((w) => <i class:list={[w && 'whole']}></i>)}</div>
+            </div>
+          ))}
+          <div class="hu-rule">
+            <svg viewBox="0 0 960 64" preserveAspectRatio="none" aria-hidden="true"><path d={ticks.map((v) => `M${(v - 60) * 4} 0v${v % 80 === 0 ? 30 : 14}`).join('')} vector-effect="non-scaling-stroke" /></svg>
+            {[80, 160, 240].map((v) => <span style={`left:${((v - 60) / 240) * 100}%`}>{v}</span>)}
+            <i class="hu-cursor" style={`left:${((LEAVES - 60) / 240) * 100}%`}></i>
+            <input type="range" min="60" max="300" step="5" value={LEAVES} aria-label="How many pieces the seed gives away before it leaves" />
+          </div>
+          <div class="hu-said" data-live><p>The seed leaves after <b class="hu-n">{LEAVES}</b> pieces. That is <span class="hu-copies">1.25</span> copies of the file.</p><button type="button" class="hu-again more no-print">Another hundred</button></div>
+        </div>
+        <p class="hu-model note ink">A model, smaller than the real thing: five peers and you, 80 pieces, a seed that gives four at once. Real clients also prefer those who give something back, and that is left out here.</p>
+      </div>
+    </section>
+
+    <section class="sp" id="steps" aria-labelledby="h-st">
+      <div class="cols">
+        <h2 class="ink" id="h-st">What BoltTorrent does with a torrent.</h2>
+        <p class="ink lead st-lead">In the order in which it happens. Point at a marked word, or tap it, to look it up.</p>
+        <ol class="st-list">
+          {steps.map((s) => (
+            <li>
+              <h3>{s.t}</h3>
+              <div><p set:html={look(s.d)} />{s.more && <p set:html={look(s.more)} />}</div>
+              <a class="more" href={s.href}>{s.link}</a>
+              {s.fig === 'order' && (
+                <div class="st-fig st-order">
+                  {orders.map((o) => (
+                    <figure>
+                      <svg viewBox="0 0 250 66" role="img" aria-label={`${o.t}: the pieces of two files, the taller the earlier`}>
+                        {o.list.map((i, n) => <rect class={n < 4 ? 'soon' : ''} x={i * 10 + (i >= files[0] ? 9 : 0) + 0.5} y={6 + n * 2.2} width="7.5" height={59.5 - n * 2.2} />)}
+                      </svg>
+                      <figcaption>{o.t}</figcaption>
+                    </figure>
+                  ))}
+                  <p class="note">Two files of one torrent. The taller a piece, the earlier it is asked for. The first four are lemon.</p>
+                </div>
+              )}
+              {s.fig === 'hash' && (
+                <div class="st-fig st-hash" hidden>
+                  <label for="hash-in">Say this line is a piece. Change one letter of it.</label>
+                  <input id="hash-in" type="text" value="A torrent travels in pieces" autocomplete="off" spellcheck="false" maxlength="120" />
+                  <output for="hash-in" data-live><code></code></output>
+                  <p class="note" data-live><span class="hash-said">This is its hash, SHA-256.</span></p>
+                </div>
+              )}
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+
+    <section class="gl" id="words" aria-labelledby="h-gl">
+      <div class="cols">
+        <h2 class="ink" id="h-gl">The words.</h2>
+        <dl>{words.map((w) => <div id={`word-${w.id}`}><dt><span class="hl">{w.t}</span></dt><dd>{w.d}</dd></div>)}</dl>
+        <p class="gl-end ink">The program explains its own words too: a question mark stands beside every technical term in its settings. <a class="more" href="/features/">See the window with its parts named</a>, or <a class="more" href="/download/">run a swarm of your own</a>.</p>
+      </div>
+    </section>
+  </div>
+</Sheet>
+<script>
+  import { machine } from '../scripts/how-it-works/main';
+  import { hundred } from '../scripts/how-it-works/hundred';
+  import { lookUp } from '../scripts/how-it-works/words';
+  import { $ } from '../scripts/util';
+  import { hashLine } from '../scripts/how-it-works/hash';
+  machine($('#swarm')); hashLine($('.st-hash')); hundred($('#hundred')); lookUp($('.p-how'));
+</script>

@@ -459,3 +459,54 @@ async fn test_tcp_from_fd_wrong_socket() {
         "should not convert a UDP socket into a TCP listener",
     );
 }
+
+/// A VPN that comes back finds Air's port held by the connections that just ended: it is still
+/// Air's, and not free while somebody listens on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_is_free_as_soon_as_nobody_listens_on_it() {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let (served, _) = listener.accept().unwrap();
+    assert!(crate::socket::probe_listen_port(addr, true).is_err(), "somebody listens");
+    // The side that closes first is the one that waits (TIME_WAIT).
+    drop(served);
+    client.read_to_end(&mut Vec::new()).unwrap();
+    drop(client);
+    drop(listener);
+    crate::socket::probe_listen_port(addr, true).unwrap();
+}
+
+/// Whoever knocks at a held port hears nothing, where the kernel would have refused him; what
+/// somebody has open there goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_port_refuses_nobody() {
+    use std::io::ErrorKind::ConnectionRefused;
+    let name = crate::bind_device::tests::find_localhost_name();
+    let device = crate::BindDevice::new_from_name(&name).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Whether somebody who sends a few packets there is told that nobody listens.
+    let refused = |host: &str| {
+        let s = std::net::UdpSocket::bind((host, 0)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        s.connect((host, port)).unwrap();
+        (0..50)
+            .map(|_| s.send(b"d1:ad2:id20:"))
+            .chain([s.recv(&mut [0; 16])])
+            .any(|r| r.is_err_and(|e| e.kind() == ConnectionRefused))
+    };
+    assert!(refused("127.0.0.1"));
+    let held = crate::HeldPort::of(&device, port);
+    // Over IPv6, where nobody listens, TCP is held as well.
+    assert_eq!(held.len(), if device.ipv6().is_some() { 3 } else { 1 });
+    assert!(!refused("127.0.0.1"));
+    assert!(device.ipv6().is_none() || !refused("::1"));
+    std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    listener.accept().unwrap();
+    drop(held);
+    assert!(refused("127.0.0.1"));
+}

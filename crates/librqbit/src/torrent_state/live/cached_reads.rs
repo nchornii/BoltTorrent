@@ -78,7 +78,7 @@ impl Drop for CachedReads {
 }
 
 impl TorrentStateLive {
-    pub(super) fn read_generation(&self, piece: ValidPieceIndex) -> Generation {
+    pub(crate) fn read_generation(&self, piece: ValidPieceIndex) -> Generation {
         let c = &self.cached;
         Generation {
             torrent: c.torrent.load(Ordering::Acquire),

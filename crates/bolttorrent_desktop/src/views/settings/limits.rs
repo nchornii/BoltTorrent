@@ -3,13 +3,14 @@
 //! the inactive seeding time, what happens at the share limits and "match all". All as rows of
 //! the «Группы» pages (`ui`).
 
-use gpui_kit::{AsyncApp, Context, WeakEntity, Window};
+use gpui_kit::{Context, Window};
 
-use super::{Key, Num, SettingsView, carry, defaults, fmt_num, help::Term, tr, ui};
+use super::{Key, Num, SettingsView, carry, defaults, fmt_num, help::Term, ui};
+use crate::views::after::After as _;
 use crate::{
     api::{EngineSettings, PeerRules, ShareAction, ShareSettings, ShareTry},
     format::speed,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     theme::Palette,
     views::removals,
 };
@@ -28,6 +29,7 @@ pub(super) fn owns(key: Key) -> bool {
             | Key::Slots
             | Key::SlotsTorrent
             | Key::PeerRequests
+            | Key::Remembered
             | Key::RotationInterval
             | Key::RotationMinActive
     )
@@ -46,6 +48,7 @@ pub(super) fn value(key: Key, s: &EngineSettings) -> Option<u32> {
         Key::Slots => s.rules.upload_slots,
         Key::SlotsTorrent => s.rules.upload_slots_per_torrent,
         Key::PeerRequests => s.rules.max_peer_requests,
+        Key::Remembered => Some(s.rules.remembered_peers),
         Key::RotationInterval => Some(s.share.rotation.interval_mins),
         Key::RotationMinActive => Some(s.share.rotation.min_active_mins),
         _ => None,
@@ -54,37 +57,33 @@ pub(super) fn value(key: Key, s: &EngineSettings) -> Option<u32> {
 
 /// (min, max, what to say outside the range) of one of this module's boxes.
 pub(super) fn spec(key: Key) -> (u32, u32, String) {
-    let whole = |max: u32, empty: (&str, &str)| match lang() {
-        Lang::En => format!(
-            "Enter a whole number from 1 to {}, or leave it empty {}.",
-            fmt_num(max as u64),
-            empty.0
-        ),
-        Lang::Ru => format!(
-            "Целое число от 1 до {}, или пусто\u{a0}— {}",
-            fmt_num(max as u64),
-            empty.1
-        ),
-    };
+    let whole = |max: u32, empty: (&str, &str)| Lf!(
+        "Enter a whole number from 1 to {max}, or leave it empty {empty}.",
+        "Целое число от 1 до {max}. Пусто: {empty}",
+        max = fmt_num(max as u64),
+        empty = L(empty.0, empty.1),
+    );
     let none = ("for no limit", "без предела");
     let default = ("for the default", "по умолчанию");
     match key {
         Key::Inactive => (
             1,
             525_600,
-            match lang() {
-                Lang::En => format!(
-                    "Enter whole minutes from 1 to {} (a year), or leave it empty.",
-                    fmt_num(525_600)
-                ),
-                Lang::Ru => format!(
-                    "Целое число минут от 1 до {} (год), или пусто.",
-                    fmt_num(525_600)
-                ),
-            },
+            Lf!(
+                "Enter whole minutes from 1 to {max} (a year), or leave it empty.",
+                "Целое число минут от 1 до {max} (год), или пусто.",
+                max = fmt_num(525_600),
+            ),
         ),
         Key::MaxActive | Key::Slots | Key::SlotsTorrent => (1, 10_000, whole(10_000, none)),
         Key::PeerRequests => (1, 100_000, whole(100_000, none)),
+        Key::Remembered => {
+            let max = bolttorrent_core::speed_rules::MAX_REMEMBERED_PEERS;
+            (0, max, Lf!(
+                "Enter a whole number from 0 to {max}. 0 turns it off.",
+                "Целое число от 0 до {max}. 0 выключает",
+            ))
+        }
         Key::SlowDown | Key::SlowUp => (1, 100_000, whole(100_000, default)),
         Key::SlowSecs => (1, 86_400, whole(86_400, default)),
         Key::RotationInterval | Key::RotationMinActive => super::rotation::spec(),
@@ -94,7 +93,7 @@ pub(super) fn spec(key: Key) -> (u32, u32, String) {
             10_000_000,
             L(
                 "Enter a whole number of KB/s from 16 up, or leave it empty.",
-                "Целое число КБ/с от 16, или пусто.",
+                "Целое число КБ/с от 16. Пусто: без предела",
             )
             .to_owned(),
         ),
@@ -117,7 +116,7 @@ impl SettingsView {
                 self.change_engine(
                     L(
                         "Couldn't change the Quiet mode's limits",
-                        "Не удалось сменить пределы режима «Тихо»",
+                        "Не удалось сменить пределы тихого режима",
                     ),
                     cx,
                     move |s| {
@@ -140,6 +139,10 @@ impl SettingsView {
             Key::Slots => self.save_rules(cx, |r| r.upload_slots = v),
             Key::SlotsTorrent => self.save_rules(cx, |r| r.upload_slots_per_torrent = v),
             Key::PeerRequests => self.save_rules(cx, |r| r.max_peer_requests = v),
+            Key::Remembered => {
+                let n = v.unwrap_or(PeerRules::default().remembered_peers);
+                self.save_rules(cx, |r| r.remembered_peers = n)
+            }
             Key::RotationInterval | Key::RotationMinActive => self.save_rotation_number(key, v, cx),
             _ => {}
         }
@@ -205,27 +208,23 @@ impl SettingsView {
         let answer = self
             .model
             .update(cx, |m, cx| removals::ask(m, next, quiet, cx));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let go = answer.await;
-            let _ = this.update(cx, |this, cx| {
-                if go {
-                    if let Some(n) = name {
-                        ui::touch(n);
-                    }
-                    save(this, cx);
-                    ui::untouch();
-                } else {
-                    // The number typed goes: the box shows what holds.
-                    for key in [Key::Inactive, Key::SeedTime] {
-                        if let Some(f) = this.fields.get_mut(&key) {
-                            f.synced = None;
-                        }
-                    }
-                    cx.notify();
+        cx.after(answer, move |this, go, cx| {
+            if go {
+                if let Some(n) = name {
+                    ui::touch(n);
                 }
-            });
-        })
-        .detach();
+                save(this, cx);
+                ui::untouch();
+            } else {
+                // The number typed goes: the box shows what holds.
+                for key in [Key::Inactive, Key::SeedTime] {
+                    if let Some(f) = this.fields.get_mut(&key) {
+                        f.synced = None;
+                    }
+                }
+                cx.notify();
+            }
+        });
     }
 
     fn send_share(&mut self, old: ShareSettings, new: ShareSettings, cx: &mut Context<Self>) {
@@ -285,13 +284,9 @@ impl SettingsView {
             || L("no limit", "без предела").to_owned(),
             |k| k.to_string(),
         );
-        let up_hint = crate::i18n::here(tr(
-            format!(
-                "Switch it with the rocket button in the title bar (Classic: the feather in the toolbar) or Ctrl+Shift+Q. Empty: {file_value} from config.toml."
-            ),
-            format!(
-                "Включается кнопкой с\u{a0}ракетой в\u{a0}заголовке окна (в\u{a0}Классике\u{a0}— с\u{a0}пером на панели кнопок) или Ctrl+Shift+Q. Пусто\u{a0}— {file_value} из config.toml"
-            ),
+        let up_hint = crate::i18n::here(Lf!(
+            "Turned on by the speed button in the title bar (in Classic, in the toolbar) or Ctrl+Shift+Q. Empty: {file_value} from config.toml.",
+            "Включается кнопкой скорости в\u{a0}заголовке окна (в\u{a0}Классике на\u{a0}панели кнопок) или Ctrl+Shift+Q. Пусто: {file_value} из config.toml",
         ));
         vec![
             self.num_row(
@@ -313,12 +308,12 @@ impl SettingsView {
             self.num_row(
                 Num::new(
                     Key::AltDown,
-                    L("Download in Quiet mode", "Загрузка в\u{a0}тихом режиме"),
+                    L("Download in Quiet mode", "Приём в\u{a0}тихом режиме"),
                     s.alt.down_kib,
                 )
                 .hint(L(
                     "Empty: the same as at full speed.",
-                    "Пусто\u{a0}— как на полной скорости",
+                    "Пусто: как на полной скорости",
                 ))
                 .unit(L("KB/s", "КБ/с"))
                 .empty(down_empty)
@@ -391,25 +386,14 @@ impl SettingsView {
                     .hint(hint)
                     .help(term)
                     .keywords(super::speed::LIMIT_WORDS)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_rules(cx, |r| {
-                            let f = flag(r);
-                            *f = !*f;
-                        })
-                    }))
-                    .changed(
-                        on != default,
-                        cx.listener(move |this, _, _, cx| {
-                            this.save_rules(cx, move |r| *flag(r) = default)
-                        }),
-                    )
+                    .flips(on, default, cx, move |this, cx, to| this.save_rules(cx, |r| to(flag(r))))
             })
             .collect()
     }
 
     // ---- Connections -------------------------------------------------------------------------
 
-    /// Upload slots and requests per peer: rows of «Пиры и слоты».
+    /// Upload slots, requests per peer and whom to remember: rows of «Пиры и слоты».
     pub(super) fn slot_rows(
         &mut self,
         s: &EngineSettings,
@@ -427,7 +411,7 @@ impl SettingsView {
                 )
                 .hint(L(
                     "The other peers wait their turn. Empty: everyone who asks.",
-                    "Остальные пиры ждут своей очереди. Пусто\u{a0}— всем, кто просит",
+                    "Остальные пиры ждут своей очереди. Пусто: всем, кто просит",
                 ))
                 .default(d.upload_slots),
                 p,
@@ -462,6 +446,21 @@ impl SettingsView {
                 cx,
             )
             .help(Term::Requests),
+            self.num_row(
+                Num::new(
+                    Key::Remembered,
+                    L("Peers a torrent remembers", "Скольких пиров помнит раздача"),
+                    Some(s.rules.remembered_peers),
+                )
+                .hint(L(
+                    "The last ones it exchanged data with. If one drops off, BoltTorrent connects to it again by itself, and after a pause or a restart to all of them at once. 0 turns this off.",
+                    "Последних, с кем она обменивалась данными. Если такой пир отвалится, BoltTorrent сам подключится к нему снова, а после паузы и перезапуска сразу ко всем. 0 выключает",
+                ))
+                .default(Some(d.remembered_peers)),
+                p,
+                window,
+                cx,
+            ),
         ]
     }
 
@@ -506,19 +505,11 @@ impl SettingsView {
                 "Раздача медленнее обоих порогов ниже дольше заданного времени уступает место следующей",
             ))
             .help(Term::Slow)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.save_share(cx, |x| x.skip_slow = !x.skip_slow)
-            }))
-            .changed(
-                slow != d.skip_slow,
-                cx.listener(move |this, _, _, cx| {
-                    this.save_share(cx, move |x| x.skip_slow = d.skip_slow)
-                }),
-            ),
+            .flips(slow, d.skip_slow, cx, |this, cx, to| this.save_share(cx, |x| to(&mut x.skip_slow))),
             self.num_row(
                 Num::new(
                     Key::SlowDown,
-                    L("Download slower than", "Загрузка медленнее"),
+                    L("Download slower than", "Приём медленнее"),
                     Some(share.slow_down_kib),
                 )
                 .unit(L("KB/s", "КБ/с"))
@@ -625,18 +616,10 @@ impl SettingsView {
                 cx,
             )
             .hint(L(
-                "Off: the first limit reached is enough. On: the ratio, the seeding time and the idle time that are set must all be reached.",
-                "Выключено\u{a0}— хватает первого достигнутого предела. Включено\u{a0}— нужны все заданные: рейтинг, время раздачи и простой",
+                "Off: the first limit reached is enough. On: every limit that is set must be reached.",
+                "Выключено: хватает первого достигнутого предела. Включено: нужны все, что заданы",
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.save_share(cx, |x| x.match_all = !x.match_all)
-            }))
-            .changed(
-                share.match_all != d.share.match_all,
-                cx.listener(move |this, _, _, cx| {
-                    this.save_share(cx, |x| x.match_all = defaults::engine().share.match_all)
-                }),
-            ),
+            .flips(share.match_all, d.share.match_all, cx, |this, cx, to| this.save_share(cx, |x| to(&mut x.match_all))),
             ui::switch_row(
                 "set-seed-out",
                 outgoing,
@@ -649,22 +632,14 @@ impl SettingsView {
                 self.air_on(cx),
                 L(
                     "Off: finished downloads only take incoming connections.",
-                    "Выключено\u{a0}— готовые загрузки только принимают входящие соединения",
+                    "Выключено: готовые загрузки только принимают входящие соединения",
                 ),
                 L(
                     "Seeding through the VPN always connects: it would find almost no peers otherwise.",
                     "Раздача через VPN подключается всегда: иначе она почти не найдёт пиров",
                 ),
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.save_rules(cx, |r| r.seeding_outgoing = !r.seeding_outgoing)
-            }))
-            .changed(
-                outgoing != dr.seeding_outgoing,
-                cx.listener(move |this, _, _, cx| {
-                    this.save_rules(cx, move |r| r.seeding_outgoing = dr.seeding_outgoing)
-                }),
-            ),
+            .flips(outgoing, dr.seeding_outgoing, cx, |this, cx, to| this.save_rules(cx, |r| to(&mut r.seeding_outgoing))),
         ]
     }
 }

@@ -18,6 +18,9 @@ pub struct ProgramValues {
 
 impl Engine {
     pub fn program_values(&self, hash: &str) -> anyhow::Result<ProgramValues> {
+        if let Some(file) = self.shared.direct_file(hash) {
+            return Ok(ProgramValues { content_path: file, files: 1, ..Default::default() });
+        }
         let seed = self.shared.seed(hash)?;
         let meta = self.shared.metainfo(hash)?;
         // Its folder is where the files are rooted, its own folder (or the one found) included.

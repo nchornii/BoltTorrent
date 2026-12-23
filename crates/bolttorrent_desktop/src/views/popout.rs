@@ -22,9 +22,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _, TextFont as _};
 use crate::{
-    brand, chrome,
+    brand,
+    chrome::{self, Corners as _},
     i18n::{L, Lang, lang},
     layout::Panel,
     model::{AppModel, PaneTab, RaisePanel},
@@ -83,11 +84,10 @@ pub fn min_size(panel: Panel) -> (f32, f32) {
 
 /// Wires the panels' windows to the main one: they come forward when the main window asks,
 /// and close with it (keeping the note that they were open, so the next start opens them).
-pub fn init(cx: &mut App, main: AnyWindowHandle, model: Entity<AppModel>, offscreen: bool) {
+pub fn init(cx: &mut App, model: Entity<AppModel>, offscreen: bool) {
     let raise = cx.subscribe(&model, |_, ev: &RaisePanel, cx| raise(cx, ev.0));
-    let main_id = main.window_id();
     let closed = cx.on_window_closed(move |cx, id| {
-        if id == main_id {
+        if super::mini::main_window(cx).is_some_and(|main| main.window_id() == id) {
             close_all_quietly(cx);
         }
     });
@@ -118,6 +118,15 @@ pub fn sync(cx: &mut App) {
     if away != s.away {
         let s = cx.global_mut::<Popouts>();
         s.away = away;
+        // On Linux no program can hide its window: they go, and come back after the lock.
+        #[cfg(target_os = "linux")]
+        {
+            s.waiting |= !s.open.is_empty();
+            if away && !s.offscreen {
+                close_all_quietly(cx);
+            }
+        }
+        let s = cx.global_mut::<Popouts>();
         let targets: Vec<_> = s.open.values().filter_map(|p| p.target).collect();
         if !s.offscreen && !targets.is_empty() {
             // Outside the update: Windows calls the windows back at once.
@@ -213,10 +222,6 @@ pub fn open(cx: &mut App, panel: Panel) -> Task<anyhow::Result<Option<sys::Windo
 
 /// `open`, for a menu or a button: nobody waits for the window.
 pub fn take_out(cx: &mut App, panel: Panel) {
-    // A page has one window.
-    if cfg!(target_family = "wasm") {
-        return;
-    }
     let opening = open(cx, panel);
     cx.spawn(async move |_| {
         if let Err(e) = opening.await {
@@ -244,7 +249,7 @@ fn open_as(
     let model = state.model.clone();
     let offscreen = state.offscreen;
     let place = model.read(cx).prefs.layout.windows.get(panel).clone();
-    let (w, h) = default_size(panel);
+    let (w, h) = chrome::with_frame(default_size(panel));
     let (display_id, bounds) = place
         .bounds
         .filter(|_| !offscreen)
@@ -268,18 +273,23 @@ fn open_as(
             ..TitleBar::title_bar_options()
         }),
         window_min_size: Some(size(px(min_w), px(min_h))),
+        window_decorations: chrome::decorations(),
         ..TitleBar::window_options()
     };
     cx.global_mut::<Popouts>().opening.insert(panel);
     let opening = cx.open_window(options, move |window, cx| {
-        window.on_window_should_close(cx, move |_, cx| {
+        chrome::on_close(window, cx, move |_, cx| {
             cx.defer(move |cx| close(cx, panel));
             false
         });
         let view = cx.new(|cx| PopView::new(model, panel, offscreen, window, cx));
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
-        cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        cx.new(|cx| {
+            let root = gpui_kit::base::Root::new(view, window, cx);
+            // Round corners (`chrome::Corners`): the root's own ground would fill them.
+            if cfg!(target_os = "linux") { root.bg(gpui_kit::transparent_black()) } else { root }
+        })
     });
     cx.spawn(async move |cx| {
         let opened = opening.await;
@@ -363,9 +373,7 @@ pub fn button(id: &'static str, panel: Panel, p: &Palette) -> gpui_kit::Stateful
         .flex_shrink_0()
         .size(px(26.))
         .rounded(theme::r(6.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .middle()
         .text_color(p.text_3)
         .cursor_pointer()
         .key_stop()
@@ -383,8 +391,6 @@ pub fn button(id: &'static str, panel: Panel, p: &Palette) -> gpui_kit::Stateful
             ),
         }))
         .on_click(move |_, _, cx| cx.defer(move |cx| toggle(cx, panel)))
-        // A page has one window. Last: `flex` above would show it again.
-        .when(cfg!(target_family = "wasm"), |d| d.hidden())
 }
 
 /// The main window went: its panels go with it, still marked open for the next start.
@@ -419,6 +425,8 @@ struct PopView {
     body: AnyView,
     /// The details shown (the details' window): its file list gives the Files tab its count.
     details: Option<Entity<DetailsView>>,
+    /// The Statistics shown (the Statistics' window).
+    stats: Option<Entity<StatsView>>,
     focus: FocusHandle,
     /// The language of the window's title.
     lang: Lang,
@@ -460,16 +468,20 @@ impl PopView {
                 });
             }));
         }
+        let mut stats = None;
         let (body, details): (AnyView, Option<Entity<DetailsView>>) = match panel {
-            Panel::Stats => (
-                cx.new(|cx| {
+            Panel::Stats => {
+                let s = cx.new(|cx| {
                     let mut s = StatsView::new(model.clone(), cx);
                     s.docked = false;
+                    if offscreen {
+                        s.off_screen(cx);
+                    }
                     s
-                })
-                .into(),
-                None,
-            ),
+                });
+                stats = Some(s.clone());
+                (s.into(), None)
+            }
             Panel::Details => {
                 let d = cx.new(|cx| {
                     let mut d = DetailsView::new(model.clone(), cx);
@@ -491,6 +503,7 @@ impl PopView {
             panel,
             body,
             details,
+            stats,
             focus: cx.focus_handle(),
             lang: lang(),
             _subs: subs,
@@ -543,13 +556,11 @@ impl PopView {
                     24. + theme::fs(14.).as_f32() + 6. + w + count + 2.
                 })
                 .sum::<f32>();
-        let icons_only = need > window.viewport_size().width.as_f32();
+        let icons_only = need > chrome::room(window).width.as_f32();
         let mut strip = div()
             .flex_shrink_0()
             .h(px(classic::STRIP_H))
-            .flex()
-            .items_center()
-            .gap(px(2.))
+            .row(2.)
             .px(px(10.))
             .border_b_1()
             .border_color(p.line);
@@ -565,9 +576,7 @@ impl PopView {
                     .h(px(28.))
                     .px(px(if icon_only { 7. } else { 11. }))
                     .rounded(theme::r(7.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
+                    .row(6.)
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .border_1()
@@ -623,7 +632,7 @@ impl Render for PopView {
         };
         // The torrent's name goes before the words of the button in a narrow window: the tooltip
         // has them.
-        let words = window.viewport_size().width.as_f32() >= theme::fs(12.).as_f32() * 50. || sub.is_none();
+        let words = chrome::room(window).width.as_f32() >= theme::fs(12.).as_f32() * 50. || sub.is_none();
         let (back_hover, back_press, back_lit) = (p.raise_2, p.raise_3, p.text);
         let back = div()
             .id("pop-back")
@@ -633,9 +642,7 @@ impl Render for PopView {
             .px(px(10.))
             .mr(px(6.))
             .rounded(theme::r(7.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
+            .row(6.)
             .text_size(theme::fs(12.))
             .text_color(p.text_2)
             .cursor_pointer()
@@ -649,8 +656,10 @@ impl Render for PopView {
                 "Закрыть это окно и показать панель в главном",
             )))
             .on_click(move |_, _, cx| cx.defer(move |cx| close(cx, panel)));
+        chrome::sync(false, window, cx);
         let bar = div()
             .id("pop-title")
+            .window_top(window)
             .h(px(crate::theme::Fit::DESIGN.classic_title))
             .flex_shrink_0()
             .flex()
@@ -661,12 +670,9 @@ impl Render for PopView {
             .child(
                 div()
                     .id("pop-drag")
-                    .flex_1()
-                    .min_w_0()
+                    .rest()
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .row(10.)
                     .pl(px(chrome::lead(14., window)))
                     .map(|d| chrome::drag(d, window, cx))
                     .child(brand::tile(20.))
@@ -690,19 +696,17 @@ impl Render for PopView {
                     })),
             )
             .child(back)
-            .child(classic::caption_buttons(&p, window.is_maximized()));
+            .child(chrome::buttons(&p, window.is_maximized()));
         let body = match panel {
             Panel::Stats => div()
                 .flex_1()
                 .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.body.clone()),
+                .col()
+                .children(self.stats.as_ref().map(StatsView::page)),
             Panel::Details => div()
                 .flex_1()
                 .min_h_0()
-                .flex()
-                .flex_col()
+                .col()
                 .text_size(theme::fs(12.5))
                 .child(self.tabs(&p, window, cx))
                 .child(
@@ -718,15 +722,18 @@ impl Render for PopView {
             .key_root()
             .track_focus(&self.focus)
             .size_full()
-            .flex()
-            .flex_col()
+            .col()
             .bg(p.window_bg())
+            .window_corners(window)
             .text_color(p.text)
-            .font_family(theme::font_text())
-            .font_features(theme::tnum())
+            .text_font()
+            // As in the main window: Statistics sets the figures of its columns itself, and its
+            // big ones stand as letters do.
+            .when(panel == Panel::Details, |d| d.font_features(theme::tnum()))
             .text_size(theme::fs(14.))
             .child(bar)
             .child(body)
+            .children(self.stats.as_ref().map(|s| s.read(cx).trophies()))
             .child(crate::smooth::layer())
     }
 }

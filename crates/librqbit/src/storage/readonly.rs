@@ -58,6 +58,8 @@ struct Entry {
     file: Option<File>,
     /// Issue #34: `path` has only these ends of the file, which is this long.
     kept: Option<(KeptEnds, u64)>,
+    /// Issue #42: it is there, and could not be opened for this reason.
+    refused: Option<String>,
 }
 
 pub struct ReadOnlyStorage {
@@ -73,11 +75,16 @@ impl ReadOnlyStorage {
         let files = paths
             .into_iter()
             .map(|path| {
-                let file = path.as_ref().and_then(|p| File::open(p).ok());
+                let opened = path.as_ref().map(File::open);
+                let refused = match &opened {
+                    Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => Some(e.to_string()),
+                    _ => None,
+                };
                 Arc::new(Entry {
                     path: path.unwrap_or_default(),
-                    file,
+                    file: opened.and_then(Result::ok),
                     kept: None,
+                    refused,
                 })
             })
             .collect();
@@ -94,6 +101,11 @@ impl ReadOnlyStorage {
             entry.kept = Some((ends, length));
         }
         self
+    }
+
+    /// BoltTorrent (issue #42): why the file, which is there, could not be opened.
+    pub fn refused(&self, index: usize) -> Option<&str> {
+        self.files.get(index)?.refused.as_deref()
     }
 }
 
@@ -139,6 +151,7 @@ impl TorrentStorage for ReadOnlyStorage {
                     path,
                     file,
                     kept: None,
+                    refused: None,
                 })
             })
             .collect();

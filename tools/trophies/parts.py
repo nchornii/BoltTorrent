@@ -95,7 +95,9 @@ def leaf(x, y, ang, l, wd):
 
 
 def laurel(g, c, r, mat, n=7, a0=96, a1=222, l=44, wd=21, w=6):
-    """Two branches of leaves round a circle, from its foot up; angles of the left branch."""
+    """Two branches of leaves round a circle, from its foot up; angles of the left branch.
+    Returns the leaves, left branch first."""
+    every = []
     def branch(flip):
         items = []
         for i in range(n):
@@ -111,12 +113,14 @@ def laurel(g, c, r, mat, n=7, a0=96, a1=222, l=44, wd=21, w=6):
         return [p.mirror(c[0]) for p in items] if flip else items
     for flip in (False, True):
         ls = branch(flip)
+        every += ls
         g.stroke(ls, mat.dark, w * 2)
         for p in ls:
             box = p.bbox()
             g.fill(p, lin(*diag(box, 50), *mat.fill[:6]))
             g.stroke(p, mat.line[1], 2.4)
             g.stroke(p.inset(3.2), lin(*diag(box, 50), (0, mat.hi, 0.9), (0.6, mat.hi, 0)), 2.4)
+    return every
 
 
 def plinth(g, cx, y, w, h, mat, k=0.17, lip=10, r=0.0):
@@ -243,7 +247,7 @@ def on_front(g, cx, cy, r, yaw, step=4, a0=0.0):
     a = (lambda t: math.radians(yaw(t) + a0))
     return g.group(pivot=(cx, cy), d=B(lambda t: (r * math.sin(a(t)), 0), step),
                    s=B(lambda t: (100 * max(math.cos(a(t)), 0), 100), step),
-                   o=B(lambda t: 100 if math.cos(a(t)) > 0.02 else 0, step))
+                   o=B(lambda t: 100 if math.cos(a(t)) > 0.02 else 0, 1))
 
 
 def round_bands(mat):

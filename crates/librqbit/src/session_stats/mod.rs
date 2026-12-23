@@ -5,10 +5,14 @@ use std::{
 
 use anyhow::Context;
 use librqbit_core::speed_estimator::SpeedEstimator;
+use parking_lot::Mutex;
 use snapshot::SessionStatsSnapshot;
 use tracing::debug_span;
 
-use crate::{Session, torrent_state::peers::stats::AggregatePeerStatsAtomic};
+use crate::{
+    Session,
+    torrent_state::{live::speed::{self, Measured}, peers::stats::AggregatePeerStatsAtomic},
+};
 
 pub mod snapshot;
 
@@ -29,6 +33,8 @@ pub struct SessionStats {
     pub down_speed_estimator: SpeedEstimator,
     pub up_speed_estimator: SpeedEstimator,
     pub startup_time: Instant,
+    /// BoltTorrent: the live torrents, whose speed is measured (`start_measuring_torrents`).
+    pub(crate) measured: Mutex<Vec<Measured>>,
 }
 
 impl SessionStats {
@@ -39,6 +45,7 @@ impl SessionStats {
             down_speed_estimator: SpeedEstimator::new(5),
             up_speed_estimator: SpeedEstimator::new(5),
             startup_time: Instant::now(),
+            measured: Default::default(),
         }
     }
 }
@@ -73,6 +80,23 @@ impl Session {
                 }
             },
         )
+    }
+
+    /// BoltTorrent: the speeds of all live torrents, in one task. A task of each, asleep for a
+    /// tenth of a second at a time, woke the computer thirty thousand times a second for a list of
+    /// three thousand torrents at rest.
+    pub(crate) fn start_measuring_torrents(self: &Arc<Self>) {
+        let stats = Arc::downgrade(&self.stats);
+        self.spawn(debug_span!(parent: self.rs(), "torrent_speeds"), "torrent_speeds", async move {
+            loop {
+                {
+                    let stats = stats.upgrade().context("session is dead")?;
+                    let now = Instant::now();
+                    stats.measured.lock().retain_mut(|torrent| torrent.measure(now));
+                }
+                tokio::time::sleep(speed::STEP).await;
+            }
+        })
     }
 
     pub fn stats_snapshot(&self) -> SessionStatsSnapshot {

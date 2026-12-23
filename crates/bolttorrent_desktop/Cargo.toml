@@ -1,6 +1,6 @@
 [package]
 name = "bolttorrent-desktop"
-version = "2.6.0"
+version = "2.8.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -15,9 +15,11 @@ path = "src/main.rs"
 pictures = ["gpui-kit/test-support"]
 
 [dependencies]
-bolttorrent-api = { path = "../bolttorrent_api" }
+gpui-kit = "1.0.0"
 bolttorrent-core = { path = "../bolttorrent_core" }
+bolttorrent-lang = { path = "../bolttorrent_lang" }
 bolttorrent-services = { path = "../bolttorrent_services" }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util"] }
 tracing.workspace = true
 anyhow.workspace = true
 futures.workspace = true
@@ -27,35 +29,27 @@ serde_json.workspace = true
 regex.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 async-channel = "2"
-# std's clock, and the browser's where std has none
-web-time = "1.1"
 futures-timer = "3"
 png = "0.18"
 # The trophies of the awards (`views::achievements::lottie`): GPUI brings all three already.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false }
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-gpui-kit = "1.0.0"
-tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util"] }
-
-# The window in a browser. Without `web-threads`: those need a nightly toolchain and pages served
-# with cross-origin isolation.
-[target.'cfg(target_family = "wasm")'.dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
-chrono = { workspace = true, features = ["clock", "wasmbind"] }
-futures-timer = { version = "3", features = ["wasm-bindgen"] }
-js-sys = "0.3"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Location", "Navigator", "Window", "console"] }
+# Inter's letters for the picture of a month (`views::stats::picture`) and the layout check
+# (`input_tests/fit.rs`); GPUI brings it already.
+ttf-parser = "0.25"
 
 [dev-dependencies]
 # Headless windows for UI tests (clicks, keys, the test platform's clipboard).
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
-# The widths of Inter's letters for the layout check (`input_tests/fit.rs`); GPUI brings it already.
-ttf-parser = "0.25"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+# The window comes to the front with the leave of the program that opened a link (`sys::raise`):
+# GPUI brings all of these already.
+raw-window-handle = "0.6"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = { version = "0.27", default-features = false }

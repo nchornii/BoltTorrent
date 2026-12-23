@@ -2,7 +2,6 @@
 //! said here with what to do, and a certificate this computer cannot confirm is shown for the
 //! person to decide about: nothing is sent to the server before that.
 
-use chrono::Datelike as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, Focusable as _, FontWeight, InteractiveElement as _,
@@ -14,15 +13,15 @@ use crate::{
     api::{RemoteAuth, RemoteCert, RemoteEdit, RemoteFault, RemoteServer, RemoteWay, remote_url,
         remote_way},
     format,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::ToastTone,
     motion,
     prefs::Look,
-    theme::{self, KeyStop as _, Palette},
+    theme::{self, KeyStop as _, Words as _, Palette},
     views::{
         classic::ui::quoted,
         details::ui as dt,
-        dialogs::{Btn, Size, btn, check, field, focus_later, input_frame, svg_btn},
+        dialogs::{Btn, Size, btn, check, enter, field, focus_later, input_frame, svg_btn},
         session_ctl::{Confirm, ask},
     },
 };
@@ -273,10 +272,7 @@ impl RemoteScreen {
                     Ok(s) => {
                         this.read_servers(cx);
                         this.held.remove(&s.id);
-                        let text = match lang() {
-                            Lang::En => format!("{} is saved", quoted(&s.name)),
-                            Lang::Ru => format!("{} сохранён", quoted(&s.name)),
-                        };
+                        let text = Lf!("{server} is saved", "{server} сохранён", server = quoted(&s.name));
                         this.toast(text, ToastTone::Ok, cx);
                         this.form.wants = Some(Some(s));
                         this.form.forget_words();
@@ -296,13 +292,15 @@ impl RemoteScreen {
     /// Asks, then takes the server off the list; nothing changes on the server itself.
     pub(super) fn ask_forget(&mut self, s: RemoteServer, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let (id, name) = (s.id, quoted(&s.name));
+        let (id, name) = (s.id, s.name);
         let c = Confirm {
             title: L("Remove the server?", "Убрать сервер?").to_owned(),
-            text: match lang() {
-                Lang::En => format!("{name} goes from this list, and its saved password with it. Nothing changes on the server."),
-                Lang::Ru => format!("{name} исчезнет из этого списка вместе с сохранённым паролем. На самом сервере ничего не изменится."),
-            },
+            about: Some(name),
+            text: L(
+                "It goes from this list, and its saved password with it. Nothing changes on the server.",
+                "Он исчезнет из этого списка вместе с сохранённым паролем. На самом сервере ничего не изменится.",
+            )
+            .to_owned(),
             ok: L("Remove", "Убрать").to_owned(),
             danger: false,
             run: std::rc::Rc::new(move |_, cx| {
@@ -343,24 +341,18 @@ impl RemoteScreen {
         div()
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .col()
             .items_center()
             .justify_center()
             .gap(px(16.))
             .debug_selector(|| "rq-connecting".into())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .row(10.)
                     .text_size(theme::fs(14.))
                     .text_color(p.text)
                     .child(motion::spinner_in("rq-spin", 20., p.k, cx.reduce_motion()))
-                    .child(match lang() {
-                        Lang::En => format!("Connecting to {}…", quoted(name)),
-                        Lang::Ru => format!("Подключаемся к {}…", quoted(name)),
-                    }),
+                    .child(Lf!("Connecting to {server}…", "Подключаемся к {server}…", server = quoted(name))),
             )
             .child(
                 btn("rq-connect-cancel", Btn::Ghost, Size::Sm, None, L("Cancel", "Отмена"), false, p)
@@ -371,22 +363,19 @@ impl RemoteScreen {
     pub(super) fn render_servers(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let lone = self.servers.is_empty();
         let head = div()
-            .flex()
-            .flex_col()
+            .col()
             .gap(px(4.))
             .child(
                 div()
                     .font_family(theme::font_display())
-                    .text_size(theme::fs(22.))
-                    .line_height(theme::fs(28.))
+                    .text(22., 28.)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
                     .child(L("qBittorrent on another computer", "qBittorrent на другом компьютере")),
             )
             .child(
                 div()
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
+                    .text(13., 19.)
                     .text_color(p.text_2)
                     .child(L(
                         "Its torrents open on this page and stay apart from the ones on this computer. Turn on the Web UI there first: qBittorrent's settings, the Web UI section.",
@@ -400,15 +389,14 @@ impl RemoteScreen {
             .items_start()
             .gap(px(16.))
             .when(!lone, |d| d.child(self.render_saved(p, cx)))
-            .child(form.flex_1().min_w_0());
-        div().flex_1().min_h_0().flex().flex_col().child(
+            .child(form.rest());
+        div().flex_1().min_h_0().col().child(
             div()
                 .id("rq-servers")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
+                .col()
                 .items_center()
                 .px(px(24.))
                 .py(px(28.))
@@ -417,8 +405,7 @@ impl RemoteScreen {
                         .w_full()
                         .max_w(px(if lone { 560. } else { 880. }))
                         .flex_shrink_0()
-                        .flex()
-                        .flex_col()
+                        .col()
                         .gap(px(20.))
                         .child(head)
                         .child(body),
@@ -429,7 +416,7 @@ impl RemoteScreen {
     /// The saved servers, one below the other.
     fn render_saved(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let open = self.api.connected().map(|s| s.id);
-        let mut col = div().w(px(260.)).flex_shrink_0().flex().flex_col().gap(px(4.));
+        let mut col = div().w(px(260.)).flex_shrink_0().col().gap(px(4.));
         for (i, s) in self.servers.iter().enumerate() {
             let on = self.form.id.as_ref() == Some(&s.id);
             let live = open.as_ref() == Some(&s.id);
@@ -440,15 +427,12 @@ impl RemoteScreen {
                     .child(theme::svg_icon("server", 16., if live { p.k } else { p.text_2 }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
+                            .rest()
+                            .col()
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(theme::fs(13.))
-                                    .line_height(theme::fs(18.))
+                                    .text(13., 18.)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text)
                                     .child(s.name.clone()),
@@ -456,8 +440,7 @@ impl RemoteScreen {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(theme::fs(12.))
-                                    .line_height(theme::fs(16.))
+                                    .text(12., 16.)
                                     .text_color(p.text_3)
                                     .child(if live {
                                         L("Connected", "Подключено").to_owned()
@@ -551,8 +534,7 @@ impl RemoteScreen {
         };
         let half = || div().flex_1().min_w(px(180.));
         let mut form = div()
-            .flex()
-            .flex_col()
+            .col()
             .child(field(
                 L("Address", "Адрес"),
                 text_box(&url, bad_url, false, window, cx, p).debug_selector(|| "rq-url".into()),
@@ -565,8 +547,7 @@ impl RemoteScreen {
                     .flex()
                     .items_start()
                     .gap(px(7.))
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(17.))
+                    .text(12., 17.)
                     .text_color(if loud { p.text } else { p.text_3 })
                     .child(
                         theme::svg_icon(
@@ -576,7 +557,7 @@ impl RemoteScreen {
                         )
                         .mt(px(1.5)),
                     )
-                    .child(div().flex_1().min_w_0().child(text))
+                    .child(div().rest().child(text))
             }))
             .child(field(
                 L("Name in this list", "Название в этом списке"),
@@ -678,9 +659,7 @@ impl RemoteScreen {
             .when(busy, |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
+                        .row(8.)
                         .text_size(theme::fs(13.))
                         .text_color(p.text_2)
                         .child(motion::spinner_in("rq-form-spin", 16., p.k, cx.reduce_motion()))
@@ -699,7 +678,14 @@ impl RemoteScreen {
                     )
                 }))
             });
-        card.child(form).child(foot)
+        card.child(form).child(foot).when(!busy && !blank, |d| {
+            // Enter on «Запомнить…» connects, as it does in the boxes.
+            d.on_action(cx.listener(|this, _: &enter::PressMain, _, cx| {
+                if !this.form_is_open(cx) {
+                    this.submit_form(None, cx);
+                }
+            }))
+        })
     }
 
     /// Why the last try did not work, with what to do.
@@ -721,15 +707,12 @@ impl RemoteScreen {
             .bg(p.red.opacity(0.1))
             .border_1()
             .border_color(p.red.opacity(0.35))
-            .text_size(theme::fs(13.))
-            .line_height(theme::fs(19.))
+            .text(13., 19.)
             .child(theme::svg_icon("circle-alert", 16., p.red).mt(px(1.5)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
+                    .rest()
+                    .col()
                     .gap(px(2.))
                     .child(div().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s.head))
                     .when(!s.todo.is_empty(), |d| d.child(div().text_color(p.text_2).child(s.todo)))
@@ -759,7 +742,7 @@ impl RemoteScreen {
         // With the year: a certificate of one's own often lives for ten.
         let day = |t: i64| {
             let d = format::local(u64::try_from(t).ok().filter(|t| *t > 0)?).date_naive();
-            Some(format!("{} {} {}", d.day(), format::month_short(d), d.year()))
+            Some(format::day_month_year(d))
         };
         let mut rows: Vec<(String, AnyElement)> = Vec::new();
         let mut row = |k: &str, v: String| {
@@ -784,8 +767,7 @@ impl RemoteScreen {
         rows.push((
             L("Fingerprint, SHA-256", "Отпечаток, SHA-256").to_owned(),
             div()
-                .flex()
-                .flex_col()
+                .col()
                 .font_family(theme::font_mono())
                 .text_size(theme::fs(12.))
                 .child(a.trim_end_matches(':').to_owned())
@@ -810,21 +792,16 @@ impl RemoteScreen {
         let print = c.fingerprint.clone();
         div()
             .debug_selector(|| "rq-cert".into())
-            .flex()
-            .flex_col()
+            .col()
             .pt(px(12.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .row(10.)
                     .child(theme::svg_icon("lock-keyhole", 20., if c.changed { p.red } else { p.amber }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::fs(16.))
-                            .line_height(theme::fs(22.))
+                            .rest()
+                            .text(16., 22.)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
                             .child(title),
@@ -833,8 +810,7 @@ impl RemoteScreen {
             .child(
                 div()
                     .mt(px(8.))
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(19.))
+                    .text(13., 19.)
                     .text_color(p.text_2)
                     .child(text),
             )
@@ -842,8 +818,7 @@ impl RemoteScreen {
                 d.child(
                     div()
                         .mt(px(4.))
-                        .text_size(theme::fs(13.))
-                        .line_height(theme::fs(19.))
+                        .text(13., 19.)
                         .text_color(p.text_2)
                         .child(words::cert_trouble(c)),
                 )
@@ -899,9 +874,7 @@ fn line(id: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
     let hover = p.raise_2;
     div()
         .id(id)
-        .flex()
-        .items_center()
-        .gap(px(10.))
+        .row(10.)
         .px(px(12.))
         .py(px(8.))
         .rounded(theme::r(10.))
@@ -914,8 +887,7 @@ fn line(id: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
 pub(super) fn quiet(text: &'static str, p: &Palette) -> Div {
     div()
         .mt(px(6.))
-        .text_size(theme::fs(12.))
-        .line_height(theme::fs(17.))
+        .text(12., 17.)
         .text_color(p.text_3)
         .child(text)
 }

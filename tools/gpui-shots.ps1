@@ -7,6 +7,10 @@
 #   tools\gpui-shots.ps1                          # all views into docs\screenshots\gpui
 #   tools\gpui-shots.ps1 -Only air,intake         # some of them
 #   tools\gpui-shots.ps1 -Lang ru -Out docs\screenshots\gpui-ru
+#   tools\gpui-shots.ps1 -ViewsFile my.txt -Out ...  # only the caller's own, one "name|a=b&c=d" per line
+#
+# Several pictures are taken at once (-Jobs). A view may name its own size and language
+# ("size=960x640", "lang=en"); the rest have -Width, -Height and -Lang.
 param(
     [string]$Exe = (Join-Path $PSScriptRoot "..\dist\bolttorrent.exe"),
     [string]$Out = (Join-Path $PSScriptRoot "..\docs\screenshots\gpui"),
@@ -18,8 +22,13 @@ param(
     [int]$DelayMs = 1500,
     [int]$TimeoutSec = 40,
     # Views of the caller's own, added to the table below: name -> "a=b&c=d", as there
-    # (tools\readme-media.ps1 passes the README's).
-    [System.Collections.IDictionary]$Extra = $null
+    # (tools\release-media.ps1 passes a release's).
+    [System.Collections.IDictionary]$Extra = $null,
+    # A text file of the caller's own views, "name|a=b&c=d" per line (# starts a comment): only
+    # these are taken.
+    [string]$ViewsFile = "",
+    # How many windows are photographed at once.
+    [ValidateRange(1, 16)][int]$Jobs = 6
 )
 $ErrorActionPreference = "Stop"
 
@@ -38,8 +47,20 @@ $views = [ordered]@{
     "intake-brush"   = "mode=intake&brush=12-7"
     "intake-details" = "mode=intake&open=details&pick=arch"
     "intake-files"   = "mode=intake&open=details&pick=kdenlive&tab=2"
+    # Issue #42: what a check of chosen files found, file by file, and such a check under way.
+    "chosen-files"         = "mode=intake&scenario=chosen&open=details&pick=1080p&tab=2"
+    "chosen-files-classic" = "look=classic&mode=intake&scenario=chosen&open=details&pick=1080p&tab=2"
+    "chosen-reading"         = "mode=intake&scenario=chosen&open=details&pick=2024&tab=2"
+    "chosen-reading-classic" = "look=classic&mode=intake&scenario=chosen&open=details&pick=2024&tab=2"
+    "chosen-files-large"   = "mode=intake&scenario=chosen&open=details&pick=1080p&tab=2&appearance={'text_size':125}"
     "intake-gate"    = "mode=intake&open=gate"
     "intake-source"  = "mode=intake&open=gate&src=none"
+    # Several torrents in the add dialog, one that is in the list already, a disk too small.
+    "intake-several" = "mode=intake&open=several"
+    "intake-twin"    = "mode=intake&open=gate&src=C:\Users\you\Downloads\Arch Linux 2026.12.01.torrent"
+    "intake-full"    = "mode=intake&scenario=troubles&open=gate"
+    # «Создать .torrent»: a folder shared by link.
+    "intake-share"   = "mode=intake&open=share"
     "intake-remove"  = "mode=intake&open=remove&pick=sintel"
     # The dialogs, Statistics and Awards at the biggest text; meant for -Width 960 -Height 640.
     "gate-large"          = "mode=intake&open=gate&appearance={'text_size':125}"
@@ -51,16 +72,52 @@ $views = [ordered]@{
     "events-large"        = "open=events&theme=light&appearance={'text_size':125}"
     "achievements-large"  = "open=achievements&theme=dark&appearance={'text_size':125}"
     "session-stats-large" = "mode=intake&open=sessionstats&theme=dark&appearance={'text_size':125}"
+    # Issue #60: the speeds of the menus, and one that is typed once.
+    "speeds"              = "mode=intake&open=speeds&theme=dark"
+    "speeds-large"        = "look=classic&mode=intake&open=speeds&theme=light&appearance={'text_size':125}"
+    "speed-once"          = "look=classic&mode=intake&open=speed&theme=light"
+    "speed-once-torrent"  = "mode=intake&open=speed&pick=arch&theme=dark"
     "addpeers-large"      = "mode=intake&open=addpeers&pick=arch&appearance={'text_size':125}"
     "remove-large"        = "mode=intake&open=remove&pick=sintel&appearance={'text_size':125}"
     "stats-large"         = "open=stats&appearance={'text_size':125}"
     "lock-large"          = "look=classic&mode=intake&open=lock&appearance={'text_size':125}"
     "classic-gate"        = "look=classic&mode=intake&open=gate&theme=light"
     "classic-source"      = "look=classic&mode=intake&open=gate&src=none&theme=dark"
+    # An address that gives a page, not a torrent.
+    "gate-page"           = "mode=intake&open=gate&src=https://bt.example.org/forum/topic/7"
+    # A disk with no room left, and another one that has it.
+    "space-full"          = "look=classic&mode=intake&scenario=full&open=space"
     "classic-create"      = "look=classic&open=create&theme=light"
     "classic-addpeers"    = "look=classic&mode=intake&open=addpeers&pick=arch&theme=dark"
     "classic-remove"      = "look=classic&mode=intake&open=remove&pick=sintel&theme=light"
     "classic-logs"        = "look=classic&open=logs&theme=light"
+    # A newer version (--update): the pill in the bar, the window of its news, what it says when
+    # it needs the person, Settings' group.
+    "update-coming"       = "scenario=plain&update=downloading"
+    "update-ready"        = "scenario=plain&update=ready"
+    "update-image"        = "scenario=plain&update=image&open=news"
+    "update-stuck"        = "look=classic&update=image-stuck&open=news&theme=light"
+    "update-no-right"     = "scenario=plain&update=no-right"
+    "update-refused"      = "update=refused"
+    "update-updated"      = "scenario=plain&update=updated"
+    "update-classic"      = "look=classic&update=ready&theme=light"
+    "update-classic-out"  = "look=classic&update=portable&theme=dark"
+    "news"                = "scenario=plain&update=ready&open=news"
+    "news-coming"         = "scenario=plain&update=downloading&open=news"
+    "news-found"          = "scenario=plain&update=found&open=news"
+    "news-installing"     = "scenario=plain&update=installing&open=news"
+    "news-plain"          = "scenario=plain&update=plain&open=news"
+    "news-failed"         = "scenario=plain&update=failed&open=news"
+    "news-refused"        = "scenario=plain&update=refused&open=news"
+    "news-no-right"       = "scenario=plain&update=no-right&open=news"
+    "news-portable"       = "look=classic&update=portable&open=news&theme=light"
+    "news-own"            = "scenario=plain&update=updated&open=whatsnew"
+    "news-unknown"        = "scenario=plain&update=unknown&open=whatsnew"
+    "news-large"          = "look=classic&update=ready&open=news&theme=light&appearance={'text_size':125}"
+    "settings-update"     = "scenario=plain&update=ready&open=updates"
+    "settings-update-image"    = "scenario=plain&update=image&open=updates"
+    "settings-update-refused"  = "look=classic&update=refused&open=updates&theme=light"
+    "settings-update-no-right" = "scenario=plain&update=no-right&open=updates"
     "intake-light"   = "mode=intake&theme=light"
     "intake-empty"   = "mode=intake&scenario=empty"
     "stats"          = "open=stats"
@@ -96,6 +153,11 @@ $views = [ordered]@{
     "settings-net-classic"         = "look=classic&open=settings&section=network&theme=light"
     "settings-net-classic-dark"    = "look=classic&open=settings&section=network&theme=dark"
     "settings-net-large"           = "open=settings&section=network&theme=dark&appearance={'text_size':125}"
+    # What is wrong and what to do about it (views/settings/advice.rs): a busy port, a web interface
+    # for this computer only and without a password, a folder on a drive that is away.
+    "settings-net-unreached"       = "scenario=unreached&open=settings&section=network&theme=dark"
+    "settings-access-unreached"    = "scenario=unreached&open=settings&section=access&theme=dark"
+    "settings-downloads-unreached" = "look=classic&scenario=unreached&open=settings&section=downloads&theme=light"
     "settings-privacy-dark"        = "open=settings&section=privacy&theme=dark"
     "settings-privacy-light"       = "open=settings&section=privacy&theme=light"
     "settings-privacy-classic"     = "look=classic&open=settings&section=privacy&theme=light"
@@ -206,15 +268,26 @@ $views = [ordered]@{
     "search"         = "mode=intake&open=search&q=amd64"
     "rss-rules"      = "mode=intake&open=rss&rss=rules"
     "rss-test"       = "mode=intake&open=rss&rss=test"
+    "rss-more"       = "mode=intake&open=rss&rss=more"
+    "rss-found"      = "mode=intake&open=rss&rss=found"
+    "rss-unanswered" = "mode=intake&open=rss&rss=unanswered"
+    "rss-more-light" = "mode=intake&open=rss&rss=more&theme=light"
     "search-noidx"   = "mode=intake&open=search&indexers=none"
     # Search plugins (qBittorrent's format): the dialog, and search in both looks.
     "search-plugins" = "mode=intake&open=plugins"
+    "search-plugins-none" = "mode=intake&open=plugins&indexers=none"
+    "search-archive" = "mode=intake&open=search&indexers=none&q=night"
+    "search-slow"    = "mode=intake&open=search&q=ubuntu slow fail"
+    "search-nothing" = "mode=intake&open=search&q=nothing-like-it"
     "search-light"   = "mode=intake&open=search&q=ubuntu&theme=light"
     "search-classic" = "look=classic&mode=intake&open=search&q=sintel&theme=light"
     "palette"        = "open=palette"
     "mini"           = "mode=intake&open=mini"
     "mini-air"       = "open=mini"
     "mini-light"     = "mode=intake&open=mini&theme=light"
+    # Only uploads run, and both kinds together: one list, one mini window.
+    "mini-uploads"   = "scenario=few&open=mini"
+    "mini-plain"     = "scenario=plain&open=mini"
     # Tablo's details panel (round 8): the journal tab, light and dark, a single-file torrent.
     "air-journal"         = "open=details&pick=blender&tab=6"
     "air-journal-light"   = "open=details&pick=blender&tab=6&theme=light"
@@ -269,9 +342,17 @@ $views = [ordered]@{
     "classic-stats-sent"     = "look=classic&theme=dark&open=stats&stats-flow=sent"
     "classic-stats-received" = "look=classic&theme=light&open=stats&stats-flow=received"
     "stats-empty"    = "open=stats&scenario=empty&theme=dark"
+    # The awards in Statistics: none earned, the first one, only secrets left, every one.
+    "stats-awards-none"    = "open=stats&scenario=plain&awards=none"
+    "stats-awards-one"     = "open=stats&scenario=plain&awards=one"
+    "stats-awards-secrets" = "open=stats&scenario=plain&awards=secrets"
+    "stats-awards-all"     = "open=stats&awards=all"
     "stats-firstday" = "open=stats&scenario=firstday&theme=light"
     # The pointer on a column of the chart and on an hour of the week's map.
     "stats-hover"    = "open=stats&theme=dark&stats-hover=26,6,21"
+    # «Итоги месяца» as a picture to share.
+    "month-picture"         = "open=month&theme=dark"
+    "classic-month-picture" = "look=classic&theme=light&open=month"
     "classic-stats-hover" = "look=classic&theme=light&open=stats&stats-period=12m&stats-hover=9,3,9"
     "classic-settings" = "mode=intake&look=classic&theme=dark&open=settings"
     # Commands for many torrents at once: "Add links", the bulk edit, the event journal.
@@ -280,6 +361,10 @@ $views = [ordered]@{
     "edit"           = "mode=intake&open=edit&bulk=3"
     "classic-edit"   = "mode=intake&look=classic&theme=light&open=edit&pick=arch"
     "edit-air"       = "mode=air&open=edit&pick=blender&theme=dark"
+    "edit-limits"    = "mode=intake&open=limits&bulk=3"
+    # The shortcuts that work now: for a torrent and in a dialog.
+    "shortcuts"      = "open=keys"
+    "classic-shortcuts" = "look=classic&open=keys&theme=light"
     "events"         = "open=events"
     "classic-events" = "look=classic&theme=light&open=events"
     "classic-air-light" = "mode=air&look=classic&theme=light&pick=blender"
@@ -325,6 +410,15 @@ $views = [ordered]@{
     "stats-window"       = "open=stats-window&theme=dark"
     "details-window"     = "mode=intake&pick=arch&open=details-window&theme=dark"
     "details-window-classic" = "mode=intake&look=classic&pick=arch&open=details-window&theme=light"
+    # The add dialog in a window of its own (issue #58), which takes the size it needs.
+    "add-window"         = "mode=intake&open=gate-window&theme=dark"
+    "add-window-source"  = "mode=intake&open=gate-window&src=none&theme=light"
+    "add-window-several" = "mode=intake&open=several-window&theme=dark"
+    "add-window-links"   = "mode=intake&open=links-window&theme=light"
+    "add-window-page"    = "mode=intake&open=gate-window&src=https://bt.example.org/forum/topic/7&theme=dark"
+    "add-window-twin"    = "look=classic&mode=intake&open=gate-window&src=C:\Users\you\Downloads\Arch Linux 2026.12.01.torrent&theme=light"
+    "add-window-full"    = "mode=intake&scenario=troubles&open=gate-window&theme=dark"
+    "add-window-air"     = "mode=air&open=gate-window&theme=dark"
     # «Оформление»: the page in both looks and modes.
     "appearance"               = "open=settings&section=appearance&theme=dark"
     "appearance-light"         = "open=settings&section=appearance&theme=light"
@@ -391,6 +485,7 @@ $views = [ordered]@{
     # -Width 960 -Height 640 (the feed list and the form then scroll together).
     "rss-large"            = "mode=intake&open=rss&appearance={'text_size':125}"
     "rss-rules-large"      = "mode=intake&open=rss&rss=rules&appearance={'text_size':125}"
+    "rss-more-large"       = "mode=intake&open=rss&rss=more&appearance={'text_size':125}"
     "rss-test-large"       = "mode=intake&open=rss&rss=test&appearance={'text_size':125}"
     "search-large"         = "mode=intake&open=search&q=amd64&appearance={'text_size':125}"
     "search-plugins-large" = "look=classic&mode=intake&open=plugins&theme=light&appearance={'text_size':125}"
@@ -413,37 +508,60 @@ $views["s12-changed-dark"] = "open=settings&section=general&theme=dark&settings-
 $views["s12-changed-classic"] = "look=classic&open=settings&section=general&theme=light&settings-show=changed&$big"
 $views["s12-jump-dark"] = "open=settings&section=downloads&theme=dark&settings-show=jump:set-watch-on&$big"
 if ($Extra) { foreach ($k in $Extra.Keys) { $views[$k] = $Extra[$k] } }
+if ($ViewsFile) {
+    $views = [ordered]@{}
+    foreach ($line in Get-Content -LiteralPath $ViewsFile -Encoding UTF8) {
+        if ($line -match "^\s*(#|$)") { continue }
+        $k, $v = $line.Split("|", 2)
+        $views[$k.Trim()] = "$v".Trim()
+    }
+}
 
 if (-not (Test-Path $Exe)) { throw "$Exe not found: build it with cargo build -p bolttorrent-desktop" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $outDir = (Resolve-Path $Out).Path
 $failed = @()
-foreach ($name in $views.Keys) {
-    if ($Only.Count -and $Only -notcontains $name) { continue }
-    $png = Join-Path $outDir "$name.png"
-    if (Test-Path $png) { Remove-Item $png }
-    $flags = @("--demo", "--offscreen", "--shot", $png, "--shot-delay-ms", "$DelayMs",
-        "--size", "${Width}x${Height}", "--lang", $Lang)
-    # Views without a look show Tablo, whatever look the owner saved; views without a layout
-    # show the arrangement out of the box, whatever the owner arranged.
-    if ($views[$name] -notmatch "(^|&)look=") { $flags += @("--look", "tablo") }
-    if ($views[$name] -notmatch "(^|&)layout=") { $flags += @("--layout", "default") }
-    foreach ($pair in $views[$name].Split("&")) {
-        $k, $v = $pair.Split("=", 2)
-        if ($k -eq "layout") { $v = Join-Path $PSScriptRoot "layouts\$v.json" }
-        $flags += @("--$k", $v)
+$running = @()
+$names = @($views.Keys | Where-Object { -not $Only.Count -or $Only -contains $_ })
+$next = 0
+while ($next -lt $names.Count -or $running.Count) {
+    while ($next -lt $names.Count -and $running.Count -lt $Jobs) {
+        $name = $names[$next++]
+        $view = $views[$name]
+        $png = Join-Path $outDir "$name.png"
+        if (Test-Path $png) { Remove-Item $png }
+        $flags = @("--demo", "--offscreen", "--shot", $png, "--shot-delay-ms", "$DelayMs")
+        if ($view -notmatch "(^|&)size=") { $flags += @("--size", "${Width}x${Height}") }
+        if ($view -notmatch "(^|&)lang=") { $flags += @("--lang", $Lang) }
+        # Views without a look show Tablo, whatever look the owner saved; views without a layout
+        # show the arrangement out of the box, whatever the owner arranged.
+        if ($view -notmatch "(^|&)(look|preset)=") { $flags += @("--look", "tablo") }
+        if ($view -notmatch "(^|&)layout=") { $flags += @("--layout", "default") }
+        foreach ($pair in $view.Split("&")) {
+            if (-not $pair) { continue }
+            $k, $v = $pair.Split("=", 2)
+            if ($k -eq "layout") { $v = Join-Path $PSScriptRoot "layouts\$v.json" }
+            $flags += @("--$k", $v)
+        }
+        # Start-Process joins the arguments with spaces: quote the ones that have them.
+        $argLine = ($flags | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " "
+        $p = Start-Process -FilePath $Exe -ArgumentList $argLine -WindowStyle Hidden -PassThru
+        $null = $p.Handle  # keeps the exit code readable after the process ends
+        $running += [pscustomobject]@{ Name = $name; Process = $p; Png = $png; Since = Get-Date }
     }
-    # Start-Process joins the arguments with spaces: quote the ones that have them.
-    $argLine = ($flags | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " "
-    $p = Start-Process -FilePath $Exe -ArgumentList $argLine -WindowStyle Hidden -PassThru
-    $null = $p.Handle  # keeps the exit code readable after the process ends
-    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-        Stop-Process -Id $p.Id -Force
-        Write-Host "FAIL $name (no picture after $TimeoutSec s; stopped process $($p.Id))"
-        $failed += $name
-        continue
-    }
-    if ($p.ExitCode -eq 0 -and (Test-Path $png)) { Write-Host "ok   $name" }
-    else { Write-Host "FAIL $name (exit $($p.ExitCode))"; $failed += $name }
+    Start-Sleep -Milliseconds 60
+    $running = @(foreach ($r in $running) {
+        $p = $r.Process
+        if ($p.HasExited) {
+            if ($p.ExitCode -eq 0 -and (Test-Path $r.Png)) { Write-Host "ok   $($r.Name)" }
+            else { Write-Host "FAIL $($r.Name) (exit $($p.ExitCode))"; $failed += $r.Name }
+        }
+        elseif (((Get-Date) - $r.Since).TotalSeconds -gt $TimeoutSec) {
+            Stop-Process -Id $p.Id -Force
+            Write-Host "FAIL $($r.Name) (no picture after $TimeoutSec s; stopped process $($p.Id))"
+            $failed += $r.Name
+        }
+        else { $r }
+    })
 }
 if ($failed.Count) { throw "shots failed: $($failed -join ', ')" }

@@ -5,14 +5,16 @@
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext as _, AsyncApp, Context, Entity, Focusable as _, InteractiveElement as _,
+    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, px,
+    Subscription, Window, div, px,
 };
 
-use crate::{i18n::L, present::engine_text, theme::Palette, theme::glyph};
+use crate::views::after::After as _;
+use crate::theme::Words as _;
+use crate::{i18n::{L, Lf}, present::engine_text, theme::Palette, theme::glyph};
 
-use super::{DetailsView, l2, ui};
+use super::{DetailsView, ui};
 
 pub(super) struct Renaming {
     /// The file's or the folder's path in the torrent, as `files` gives it.
@@ -115,36 +117,32 @@ impl DetailsView {
             .read(cx)
             .backend()
             .rename_path(&hash, path.clone(), name.clone());
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = call.await;
-            let _ = this.update(cx, |this, cx| {
-                let ours = this.hash.as_deref() == Some(hash.as_str());
-                // The field this answer is for: another torrent's, or another file's, opened
-                // meanwhile, stays as it is.
-                let field = this.renaming.as_mut().filter(|r| ours && r.path == path);
-                match (result, field) {
-                    (Ok(()), field) => {
-                        if field.is_some() {
-                            this.renaming = None;
-                        }
-                        if ours {
-                            this.reload_files(cx);
-                        }
+        cx.after(call, move |this, result, cx| {
+            let ours = this.hash.as_deref() == Some(hash.as_str());
+            // The field this answer is for: another torrent's, or another file's, opened
+            // meanwhile, stays as it is.
+            let field = this.renaming.as_mut().filter(|r| ours && r.path == path);
+            match (result, field) {
+                (Ok(()), field) => {
+                    if field.is_some() {
+                        this.renaming = None;
                     }
-                    (Err(e), Some(r)) => {
-                        r.busy = false;
-                        r.error = Some(engine_text(&format!("{e:#}")));
-                        r.refused = name;
+                    if ours {
+                        this.reload_files(cx);
                     }
-                    // Nowhere to say it by the name: in a toast.
-                    (Err(e), None) => this.model.update(cx, |m, cx| {
-                        m.failed(L("Couldn't rename", "Не удалось переименовать"), &e, cx)
-                    }),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                (Err(e), Some(r)) => {
+                    r.busy = false;
+                    r.error = Some(engine_text(&format!("{e:#}")));
+                    r.refused = name;
+                }
+                // Nowhere to say it by the name: in a toast.
+                (Err(e), None) => this.model.update(cx, |m, cx| {
+                    m.failed(L("Couldn't rename", "Не удалось переименовать"), &e, cx)
+                }),
+            }
+            cx.notify();
+        });
     }
 
     /// The field in place of the name, when `path` is the one being renamed.
@@ -160,10 +158,8 @@ impl DetailsView {
         Some(
             div()
                 .id("ft-rename")
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
+                .rest()
+                .col()
                 .gap(px(2.))
                 .py(px(2.))
                 // Esc drops the new name here, not the whole panel.
@@ -199,15 +195,9 @@ impl DetailsView {
     ) -> AnyElement {
         let name = path.last().cloned().unwrap_or_default();
         let tip = if folder {
-            l2(
-                format!("Rename the folder “{name}”"),
-                format!("Переименовать папку «{name}»"),
-            )
+            Lf!("Rename the folder “{name}”", "Переименовать папку «{name}»")
         } else {
-            l2(
-                format!("Rename “{name}”"),
-                format!("Переименовать «{name}»"),
-            )
+            Lf!("Rename “{name}”", "Переименовать «{name}»")
         };
         ui::icon_button(id, glyph::RENAME, true, &tip, p)
             .flex_shrink_0()

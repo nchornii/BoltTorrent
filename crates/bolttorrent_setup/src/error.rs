@@ -2,7 +2,7 @@
 
 use std::{io, path::PathBuf};
 
-use crate::i18n::{L, size};
+use crate::i18n::{L, Lf, size};
 
 #[derive(Debug)]
 pub enum SetupError {
@@ -125,79 +125,53 @@ impl SetupError {
     /// What happened and what to do, in a sentence or two.
     pub fn message(&self) -> String {
         match self {
-            SetupError::AppRunning { names } => format!(
-                "{} {} {}.",
-                L(
-                    "BoltTorrent did not close when asked. It may be finishing a file move: wait a little and try again. Closing it by force cuts the move short.",
-                    "BoltTorrent не закрылся по просьбе. Возможно, он заканчивает перенос файлов: подождите и\u{a0}повторите. Если закрыть принудительно, перенос прервётся.",
-                ),
-                L("Still open:", "Открыт:"),
-                names.join(", ")
+            SetupError::AppRunning { names } => Lf!(
+                "BoltTorrent did not close when asked. It may be finishing a file move: wait a little and try again. Closing it by force cuts the move short. Still open: {names}.",
+                "BoltTorrent не закрылся по просьбе. Возможно, он заканчивает перенос файлов: подождите и\u{a0}повторите. Если закрыть принудительно, перенос прервётся. Открыт: {names}.",
+                names = names.join(", "),
             ),
             SetupError::Busy => L(
                 "Wait until it has finished and try again.",
                 "Подождите, пока она закончит, и\u{a0}повторите.",
             )
             .to_owned(),
-            SetupError::Foreign { dir } => format!(
-                "{} {}",
-                L(
-                    "BoltTorrent would replace some of the files there. Pick another folder instead of",
-                    "BoltTorrent заменил\u{a0}бы часть файлов в\u{a0}ней. Выберите другую папку вместо",
-                ),
-                dir.display()
+            SetupError::Foreign { dir } => Lf!(
+                "BoltTorrent would replace some of the files there. Pick another folder instead of {folder}",
+                "BoltTorrent заменил\u{a0}бы часть файлов в\u{a0}ней. Выберите другую папку вместо {folder}",
+                folder = dir.display(),
             ),
-            SetupError::Locked { path } => format!(
-                "{} {}",
-                L(
-                    "Another program holds this file; close it and try again:",
-                    "Этот файл держит другая программа; закройте её и повторите:",
-                ),
-                path.display()
+            SetupError::Locked { path } => Lf!(
+                "Another program holds this file; close it and try again: {file}",
+                "Этот файл держит другая программа; закройте её и повторите: {file}",
+                file = path.display(),
             ),
-            SetupError::NoSpace { need, free, dir } if *need > 0 => format!(
-                "{} {} ({} {}, {} {}).",
-                L("Free up space on the disk of", "Освободите место на диске с папкой"),
-                dir.display(),
-                L("needed", "нужно"),
-                size(*need),
-                L("free", "свободно"),
-                size(*free),
+            SetupError::NoSpace { need, free, dir } if *need > 0 => Lf!(
+                "Free up space on the disk of {folder} (needed {need}, free {free}).",
+                "Освободите место на диске с папкой {folder} (нужно {need}, свободно {free}).",
+                folder = dir.display(),
+                need = size(*need),
+                free = size(*free),
             ),
-            SetupError::NoSpace { dir, .. } => format!(
-                "{} {}",
-                L(
-                    "The disk filled up while writing. Free up space and try again:",
-                    "Диск заполнился во время записи. Освободите место и повторите:",
-                ),
-                dir.display()
+            SetupError::NoSpace { dir, .. } => Lf!(
+                "The disk filled up while writing. Free up space and try again: {folder}",
+                "Диск заполнился во время записи. Освободите место и повторите: {folder}",
+                folder = dir.display(),
             ),
-            SetupError::Access { path } => format!(
-                "{} {}",
-                L(
-                    "Windows did not let the setup write here. Pick a folder of your own, not one that needs administrator rights:",
-                    "Windows не дала записать сюда. Выберите свою папку, а не ту, что требует прав администратора:",
-                ),
-                path.display()
+            SetupError::Access { path } => Lf!(
+                "Windows did not let the setup write here. Pick a folder of your own, not one that needs administrator rights: {folder}",
+                "Windows не дала записать сюда. Выберите свою папку, а не ту, что требует прав администратора: {folder}",
+                folder = path.display(),
             ),
             SetupError::Disk { path, source } => {
                 format!("{}: {source}", path.display())
             }
-            SetupError::Newer { installed, ours } => format!(
-                "{} {installed}. {} {ours}. {}",
-                L("Installed:", "Установлена:"),
-                L("This setup carries", "В этом файле"),
-                L(
-                    "Installing it would replace the newer one with an older one.",
-                    "Установка заменит новую версию старой.",
-                ),
+            SetupError::Newer { installed, ours } => Lf!(
+                "Installed: {installed}. This setup carries {ours}. Installing it would replace the newer one with an older one.",
+                "Установлена: {installed}. В этом файле {ours}. Установка заменит новую версию старой.",
             ),
-            SetupError::Damaged { reason } => format!(
-                "{} ({reason})",
-                L(
-                    "Download the setup again: the files inside it do not match their checksum, so nothing was installed.",
-                    "Скачайте установщик заново: файлы внутри не сходятся с контрольной суммой, поэтому ничего не установлено.",
-                ),
+            SetupError::Damaged { reason } => Lf!(
+                "Download the setup again: the files inside it do not match their checksum, so nothing was installed. ({reason})",
+                "Скачайте установщик заново: файлы внутри не сходятся с контрольной суммой, поэтому ничего не установлено. ({reason})",
             ),
             SetupError::NoPayload => L(
                 "This copy of the setup carries no BoltTorrent files. Use bolttorrent-setup.exe from the release.",

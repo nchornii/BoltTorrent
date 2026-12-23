@@ -4,6 +4,61 @@
 
 use super::*;
 
+/// What a command on many torrents did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Batch {
+    /// The torrents it changed, by info hash.
+    pub done: Vec<String>,
+    /// Of these, the finished ones that had reached a share limit and now seed without any.
+    pub unlimited: Vec<String>,
+    /// Finished ones left as they were: past their share limits, they would stop again at once
+    /// (issue #39). The window asks about them (`Engine::resume`, `Engine::pause_all`).
+    pub past_limit: Vec<String>,
+    /// Those that "Resume all" left as they are: paused each by itself, not with the others.
+    pub own_pause: Vec<String>,
+    /// The torrents it could not be done to, each with the reason.
+    pub failed: Vec<(String, String)>,
+    /// Of `done`, the removed ones some of whose files could not be deleted, each with what
+    /// stays and why ("Removed from the list, but ...").
+    pub left: Vec<(String, String)>,
+}
+
+impl Batch {
+    pub(super) fn fail(&mut self, hash: &str, error: &anyhow::Error) {
+        self.failed.push((hash.to_owned(), format!("{error:#}")));
+    }
+
+    pub(super) fn join(&mut self, other: Batch) {
+        self.done.extend(other.done);
+        self.unlimited.extend(other.unlimited);
+        self.past_limit.extend(other.past_limit);
+        self.own_pause.extend(other.own_pause);
+        self.failed.extend(other.failed);
+        self.left.extend(other.left);
+    }
+
+    /// The answer of a command on one torrent: its failure, if any.
+    pub fn one(self) -> anyhow::Result<Self> {
+        match self.failed.into_iter().next() {
+            Some((_, why)) => Err(anyhow!(why)),
+            None => Ok(Self {
+                failed: Vec::new(),
+                ..self
+            }),
+        }
+    }
+}
+
+/// A torrent's name in the list, category and tags, as `set_torrents_meta` takes them.
+#[derive(Debug, Clone)]
+pub struct TorrentMeta {
+    pub hash: String,
+    /// None or empty: the torrent's own name.
+    pub name: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+}
+
 /// What a resume does with a finished torrent that is past its share limits: started as it is,
 /// it would stop again at once, or leave the list with an action that removes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,26 +94,16 @@ impl Engine {
     /// Pauses or resumes one torrent. Resuming a download that stopped at its share limit means
     /// seeding on without one (said in `Batch::unlimited`), unless the limit was raised since;
     /// resuming one in error starts it again from its saved pieces.
-    pub fn pause_one(
-        &self,
-        hash: &str,
-        paused: bool,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn pause_one(&self, hash: &str, paused: bool) -> Answer<Batch> {
         let which = Which::One(hash.to_owned());
-        self.on_rt(async move { sh.pause_many(which, paused, PastLimit::SeedOn).await?.one() })
+        self.run(|sh| async move { sh.pause_many(which, paused, PastLimit::SeedOn).await?.one() })
     }
 
     /// Pauses or resumes the torrents named. Several at once: the ones done at their share limit
     /// are not paused by hand on top, and are resumed only when none of the others was paused,
     /// so "start these" over a mixed list does not take the limits off the finished ones.
-    pub fn set_paused_many(
-        &self,
-        hashes: Vec<String>,
-        paused: bool,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move {
+    pub fn set_paused_many(&self, hashes: Vec<String>, paused: bool) -> Answer<Batch> {
+        self.run(|sh| async move {
             sh.pause_many(Which::named(hashes), paused, PastLimit::SeedOn).await
         })
     }
@@ -66,47 +111,31 @@ impl Engine {
     /// Resumes the torrents named for somebody at the window: every one of them but those past
     /// their share limits, which stay as they are and are told (`Batch::past_limit`), so one
     /// question can ask about them all. `seed_past_limits` is its answer.
-    pub fn resume(
-        &self,
-        hashes: Vec<String>,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move {
+    pub fn resume(&self, hashes: Vec<String>) -> Answer<Batch> {
+        self.run(|sh| async move {
             sh.pause_many(Which::named(hashes), false, PastLimit::Tell).await
         })
     }
 
     /// Seeds the torrents named on without any share limit (said in `Batch::unlimited`),
     /// whatever had stopped them.
-    pub fn seed_past_limits(
-        &self,
-        hashes: Vec<String>,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move {
+    pub fn seed_past_limits(&self, hashes: Vec<String>) -> Answer<Batch> {
+        self.run(|sh| async move {
             sh.pause_many(Which::named(hashes), false, PastLimit::Lift).await
         })
     }
 
-    /// Pauses every torrent that runs or waits (of `kind`, or of both networks), or resumes
-    /// every one paused by hand. Those done at their limits or in error stay as they are, and so
+    /// Pauses every torrent that runs or waits (of `kind`, or of both networks), or resumes the
+    /// ones it has paused: those paused each by itself stay so (`Batch::own_pause`), unless there
+    /// are no others to resume. Those done at their limits or in error stay as they are, and so
     /// does one paused by hand that is past its limits (`Batch::past_limit`).
-    pub fn pause_all(
-        &self,
-        kind: Option<Kind>,
-        paused: bool,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.pause_many(Which::All(kind), paused, PastLimit::Tell).await })
+    pub fn pause_all(&self, kind: Option<Kind>, paused: bool) -> Answer<Batch> {
+        self.run(|sh| async move { sh.pause_many(Which::All(kind), paused, PastLimit::Tell).await })
     }
 
     /// `recheck` for many.
-    pub fn recheck_many(
-        &self,
-        hashes: Vec<String>,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move {
+    pub fn recheck_many(&self, hashes: Vec<String>) -> Answer<Batch> {
+        self.run(|sh| async move {
             // An original a move of their files left goes now if it can.
             for hash in &hashes {
                 sh.settle_left_now(hash).await;
@@ -118,23 +147,13 @@ impl Engine {
     /// `remove` for many. With `delete_files`, a torrent of Air is refused and stays.
     /// `attended`: somebody is at this computer to answer a question of Windows, see
     /// `remove_unattended`.
-    pub fn remove_many(
-        &self,
-        hashes: Vec<String>,
-        delete_files: bool,
-        attended: bool,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.remove_many(hashes, delete_files, attended).await })
+    pub fn remove_many(&self, hashes: Vec<String>, delete_files: bool, attended: bool) -> Answer<Batch> {
+        self.run(|sh| async move { sh.remove_many(hashes, delete_files, attended).await })
     }
 
     /// `set_torrent_meta` for many.
-    pub fn set_torrents_meta(
-        &self,
-        edits: Vec<TorrentMeta>,
-    ) -> impl Future<Output = anyhow::Result<Batch>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.set_meta_following(edits).await })
+    pub fn set_torrents_meta(&self, edits: Vec<TorrentMeta>) -> Answer<Batch> {
+        self.run(|sh| async move { sh.set_meta_following(edits).await })
     }
 }
 
@@ -183,7 +202,31 @@ enum Step {
 }
 
 impl Shared {
+    /// Direct downloads (issue #46) and torrents, each their own way.
     pub(super) async fn pause_many(
+        self: &Arc<Self>,
+        which: Which,
+        paused: bool,
+        past_limit: PastLimit,
+    ) -> anyhow::Result<Batch> {
+        let all = matches!(which, Which::All(_));
+        let (directs, rest) = match which {
+            Which::One(hash) if self.directs.has(&hash) => (vec![hash], None),
+            Which::Picked(hashes) => {
+                let (directs, rest) = self.split_directs(hashes);
+                (directs, (!rest.is_empty()).then_some(Which::Picked(rest)))
+            }
+            Which::All(Some(Kind::Air)) | Which::One(_) => (Vec::new(), Some(which)),
+            Which::All(_) => (self.direct_ids(), Some(which)),
+        };
+        let mut batch = self.pause_directs(&directs, paused, all);
+        if let Some(which) = rest {
+            batch.join(self.pause_torrents(which, paused, past_limit).await?);
+        }
+        Ok(batch)
+    }
+
+    async fn pause_torrents(
         &self,
         which: Which,
         paused: bool,
@@ -197,7 +240,12 @@ impl Shared {
                 Which::All(_) => {}
             }
         }
-        let _guard = self.op_lock.lock().await;
+        // Issue #50: said at once, and a pause stops the traffic, whatever holds the lock.
+        let ticket = self.ask_pause(&which, paused);
+        if paused {
+            self.brake(&ticket).await;
+        }
+        let _guard = self.my_turn().await;
         // Started by name: if it still has to check its files, that check comes next.
         if !paused {
             match &which {
@@ -208,9 +256,7 @@ impl Shared {
         }
         let sessions = self.view.lock().sessions.clone();
         for kind in [Kind::Air, Kind::Intake] {
-            if let Some(session) = sessions.get(kind) {
-                self.collect(kind, session);
-            }
+            self.collected(kind);
         }
         let mut batch = Batch::default();
         let mut again = Vec::new();
@@ -218,12 +264,7 @@ impl Shared {
             let mut store = self.store.lock();
             let settings = store.settings.clone();
             let metadata = self.metadata.lock();
-            let errored: HashSet<String> = {
-                let faults = self.seed_errors.lock();
-                let telemetry = self.telemetry.lock();
-                let failed = telemetry.observed.iter().filter(|(_, o)| o.errored);
-                faults.keys().chain(failed.map(|(h, _)| h)).cloned().collect()
-            };
+            let errored = self.errored();
             let wanted: Option<HashSet<&str>> = match &which {
                 Which::One(hash) => Some(HashSet::from([hash.as_str()])),
                 Which::Picked(hashes) => Some(hashes.iter().map(String::as_str).collect()),
@@ -251,9 +292,20 @@ impl Shared {
                         Some(PauseReason::Manual | PauseReason::DiskGuard | PauseReason::Session)
                     )
             });
+            // "Resume all" undoes "Pause all": what was paused by itself before it waits on.
+            let together = !paused && store.seeds.iter().any(|s| {
+                let ours = matches!(which, Which::All(kind) if kind.is_none_or(|k| k == s.kind));
+                ours && s.paused_with_all && s.found_part.is_none()
+            });
             let mut before = Vec::new();
             for (at, seed) in store.seeds.iter_mut().enumerate() {
-                if !is_wanted(seed) {
+                if !is_wanted(seed) || ticket.overtaken(&seed.info_hash) {
+                    continue;
+                }
+                if together && !seed.paused_with_all {
+                    if pause_step(seed, &which, false, false, false).is_some() {
+                        batch.own_pause.push(seed.info_hash.clone());
+                    }
                     continue;
                 }
                 // A part of its files was found in a folder pointed at by hand: the rest downloads
@@ -312,6 +364,10 @@ impl Shared {
                 return Err(e);
             }
         }
+        if paused {
+            // The list has it now; the queue below may still start others.
+            ticket.all_done();
+        }
         for seed in again {
             if let Some(session) = sessions.get(seed.kind) {
                 self.try_again(session, &seed).await;
@@ -321,8 +377,66 @@ impl Shared {
             // Started by name while the start has not loaded them yet: they go in now.
             self.load_now(&batch.done).await;
         }
-        self.settle(&sessions).await;
+        self.decide(&sessions).await;
+        // What the window hears next is what came of it.
+        drop(ticket);
+        self.save_events();
+        self.publish();
         Ok(batch)
+    }
+
+    /// The torrents in error: the ones that never got into their session too.
+    fn errored(&self) -> HashSet<String> {
+        let faults = self.seed_errors.lock();
+        let telemetry = self.telemetry.lock();
+        let failed = telemetry.observed.iter().filter(|(_, o)| o.errored);
+        faults.keys().chain(failed.map(|(h, _)| h)).cloned().collect()
+    }
+
+    /// Notes a pause or a resume for the torrents it will change, as the list has them now: what
+    /// comes of it is decided when its turn comes.
+    fn ask_pause(&self, which: &Which, paused: bool) -> asked::Ticket<'_> {
+        let what = if paused { Asked::Pause } else { Asked::Start };
+        let errored = self.errored();
+        let torrents: Vec<(String, bool)> = {
+            let store = self.store.lock();
+            let named: Option<HashSet<&str>> = match which {
+                Which::One(hash) => Some(HashSet::from([hash.as_str()])),
+                Which::Picked(hashes) => Some(hashes.iter().map(String::as_str).collect()),
+                Which::All(_) => None,
+            };
+            let meant = |s: &&Seed| match (&named, which) {
+                (Some(named), _) => named.contains(s.info_hash.as_str()),
+                (None, Which::All(Some(kind))) => s.kind == *kind,
+                (None, _) => true,
+            };
+            // "Resume all" leaves alone what was paused by itself, when there are others.
+            let together = !paused
+                && named.is_none()
+                && store.seeds.iter().filter(meant).any(|s| s.paused_with_all && s.found_part.is_none());
+            store
+                .seeds
+                .iter()
+                .filter(meant)
+                .filter(|s| !together || s.paused_with_all)
+                .map(|s| {
+                    let failed = errored.contains(&s.info_hash);
+                    let changes = pause_step(s, which, paused, failed, false).is_some();
+                    (s.info_hash.clone(), changes)
+                })
+                .collect()
+        };
+        self.asked.ask(what, torrents)
+    }
+
+    /// Those of `hashes` that are in the list, as `AskedFor::ask` takes them.
+    pub(super) fn in_list<'h>(
+        &self,
+        hashes: impl IntoIterator<Item = &'h str>,
+    ) -> Vec<(String, bool)> {
+        let store = self.store.lock();
+        let known: HashSet<&str> = store.seeds.iter().map(|s| s.info_hash.as_str()).collect();
+        hashes.into_iter().filter(|h| known.contains(h)).map(|h| (h.to_owned(), true)).collect()
     }
 
     /// Starts a torrent in error again the way a start of the program does: from the pieces it
@@ -366,6 +480,13 @@ impl Shared {
 
     /// After a command that has saved its change: the queue decides, the window hears of it.
     pub(super) async fn settle(&self, sessions: &Sessions) {
+        self.decide(sessions).await;
+        self.save_events();
+        self.publish();
+    }
+
+    /// The queue decides for both networks.
+    async fn decide(&self, sessions: &Sessions) {
         for kind in [Kind::Air, Kind::Intake] {
             let session = sessions.get(kind);
             if let Some(session) = session {
@@ -373,19 +494,25 @@ impl Shared {
             }
             self.reconcile(kind, session).await;
         }
-        self.save_events();
-        self.publish();
     }
 
     async fn recheck_many(&self, hashes: Vec<String>) -> anyhow::Result<Batch> {
-        let _guard = self.op_lock.lock().await;
+        let ticket = self.asked.ask(Asked::Check, self.in_list(hashes.iter().map(String::as_str)));
         let mut batch = Batch::default();
+        // One at a time (issue #50): another command goes in between, and one paused meanwhile
+        // is not checked.
         for hash in hashes {
+            let _guard = self.my_turn().await;
+            if ticket.overtaken(&hash) {
+                continue;
+            }
             match self.check_again(&hash).await {
-                Ok(_) => batch.done.push(hash),
+                Ok(_) => batch.done.push(hash.clone()),
                 Err(e) => batch.fail(&hash, &e),
             }
+            ticket.done(&hash);
         }
+        let _guard = self.my_turn().await;
         let sessions = self.view.lock().sessions.clone();
         self.settle(&sessions).await;
         self.save().await?;
@@ -393,11 +520,16 @@ impl Shared {
     }
 
     async fn remove_many(
-        &self,
+        self: &Arc<Self>,
         hashes: Vec<String>,
         delete_files: bool,
         attended: bool,
     ) -> anyhow::Result<Batch> {
+        let (directs, hashes) = self.split_directs(hashes);
+        let removed = self.remove_directs(directs, delete_files, attended).await;
+        if hashes.is_empty() {
+            return Ok(removed);
+        }
         // As in `remove`: closing the program waits for the files, which go without the lock.
         let _in_flight = self.moves_in_flight.read().await;
         let (mut batch, deletions) = self.take_off(hashes, delete_files, attended).await?;
@@ -407,6 +539,7 @@ impl Shared {
                 batch.left.push((hash, format!("{e:#}")));
             }
         }
+        batch.join(removed);
         Ok(batch)
     }
 
@@ -418,13 +551,11 @@ impl Shared {
         delete_files: bool,
         attended: bool,
     ) -> anyhow::Result<(Batch, Vec<placing::Deletion>)> {
-        let _guard = self.op_lock.lock().await;
+        let _guard = self.my_turn().await;
         ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
         let sessions = self.view.lock().sessions.clone();
         for kind in [Kind::Air, Kind::Intake] {
-            if let Some(session) = sessions.get(kind) {
-                self.collect(kind, session);
-            }
+            self.collected(kind);
         }
         let mut batch = Batch::default();
         let mut going: HashMap<String, Option<placing::Deletion>> = HashMap::new();
@@ -440,24 +571,28 @@ impl Shared {
         if going.is_empty() {
             return Ok((batch, deletions));
         }
-        let gone: Vec<Seed> = {
+        // What the window takes off without its files can come back (`undo`), to its own place.
+        let keep = attended && !delete_files;
+        let gone: Vec<(usize, Seed)> = {
             let mut store = self.store.lock();
             let all = std::mem::take(&mut store.seeds);
-            let (gone, kept) = all
+            let (gone, kept): (Vec<_>, Vec<_>) = all
                 .iter()
                 .cloned()
-                .partition(|s: &Seed| going.contains_key(&s.info_hash));
-            store.seeds = kept;
+                .enumerate()
+                .partition(|(_, s)| going.contains_key(&s.info_hash));
+            store.seeds = kept.into_iter().map(|(_, s)| s).collect();
             if let Err(e) = store.save() {
                 store.seeds = all;
                 return Err(e);
             }
             gone
         };
-        for seed in gone {
+        let now = Instant::now();
+        for (at, seed) in gone {
             let deletion = going.remove(&seed.info_hash).flatten();
             let session = sessions.get(seed.kind);
-            self.after_removal(&seed, session, deletion.as_ref()).await;
+            self.after_removal(&seed, session, deletion.as_ref(), keep.then_some((at, now))).await;
             deletions.extend(deletion);
             batch.done.push(seed.info_hash);
         }

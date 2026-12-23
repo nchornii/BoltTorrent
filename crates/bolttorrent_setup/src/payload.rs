@@ -21,7 +21,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{error::SetupError, i18n::L, sys::Fs};
+use crate::{error::SetupError, i18n::{L, Lf}, sys::Fs};
 
 pub const MAGIC: [u8; 8] = *b"SBSETUP1";
 pub const END: [u8; 8] = *b"SBPAYEND";
@@ -313,7 +313,7 @@ impl Payload {
                 let want = left.min(buf.len() as u64) as usize;
                 let got = dec.read(&mut buf[..want]).map_err(|e| damaged(e.to_string()))?;
                 if got == 0 {
-                    return Err(damaged(format!("{}: {}", entry.name, L("cut short", "обрезан"))));
+                    return Err(damaged(Lf!("{file}: cut short", "{file}: обрезан", file = entry.name)));
                 }
                 h.update(&buf[..got]);
                 if let Some((w, path)) = out.as_mut() {
@@ -327,11 +327,7 @@ impl Payload {
                 }
             }
             if hex(&h.finalize()) != entry.sha256 {
-                return Err(damaged(format!(
-                    "{}: {}",
-                    entry.name,
-                    L("checksum does not match", "контрольная сумма не совпадает")
-                )));
+                return Err(damaged(Lf!("{file}: checksum does not match", "{file}: контрольная сумма не совпадает", file = entry.name)));
             }
             if let Some((w, path)) = out {
                 w.finish().map_err(|e| SetupError::io(path, e))?;

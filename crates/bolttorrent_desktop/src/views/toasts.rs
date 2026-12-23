@@ -1,8 +1,15 @@
 //! Toasts: short notes that slide in at the bottom, over the status bar, with an optional button
 //! and a close button. Tablo has them at the right (left of its details column), Classic at the
-//! left over the filter sidebar (`classic::toast_room`). A note that goes away by itself shows
-//! its time left as a thin bar running out. They live in the model (`AppModel::toast`), which
-//! also removes them when their time is up.
+//! left over the filter sidebar (`classic::toast_room`); while a dialog is open they keep to the
+//! left, away from its buttons. They live in the model (`model_toasts.rs`), which also removes
+//! them when their time is up; the pointer over one of them stops that clock.
+//!
+//! What kind of news it is shows before a word is read: a check, an «i», a red triangle on a
+//! faint red ground, a question with its button filled. A thin bar runs out only where the time
+//! left matters, under a button that will be gone («Вернуть») and a countdown.
+//!
+//! Drawn aside, toward the edge it stands at, a toast goes; the other way it gives a little and
+//! comes back.
 //!
 //! How they move: a toast rises in from the bottom edge by its own height (`TOAST_IN`), in step
 //! with the ones above it making room, so it never slides under them; one that goes fades out
@@ -10,16 +17,18 @@
 //! place (`MOVE`, in and out). The stack is laid out by hand from each toast's measured height,
 //! so the moves are offsets and nothing jumps.
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AsyncApp, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Task, WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px,
+    AsyncApp, Context, DispatchPhase, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
+    Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
+    api::AfterDone,
     model::{AppModel, Toast, ToastTone},
     prefs::Look,
     motion::{self, Presence},
@@ -75,6 +84,39 @@ struct Entry {
     /// last drawn.
     target: f32,
     bottom: f32,
+    /// How far it was drawn aside when it was last drawn.
+    x: f32,
+}
+
+/// Farther than this from where it was pressed a toast is drawn, not pressed.
+const DRAWN: f32 = 6.;
+/// Let go this far out, or a little out with some speed (px a ms), it goes.
+const OUT: f32 = 45.;
+const FLICK: (f32, f32) = (18., 0.3);
+/// The other way it gives this much at most.
+const GIVE: f32 = 20.;
+
+/// A toast under the pressed pointer.
+struct Swipe {
+    id: u64,
+    from: Point<Pixels>,
+    at: std::time::Instant,
+    /// How far it is out, once it is drawn and not pressed.
+    x: Option<f32>,
+}
+
+/// How far a toast follows a pointer `dx` away from where it took it: all the way toward its
+/// edge (`left`), less and less the other way.
+fn follow(dx: f32, left: bool) -> f32 {
+    let out = if left { -dx } else { dx };
+    let out = if out >= 0. { out } else { out / (1.5 + out.abs() / GIVE) };
+    if left { -out } else { out }
+}
+
+/// Whether a toast let go `x` px out after `ms` goes.
+fn thrown(x: f32, ms: f32, left: bool) -> bool {
+    let out = if left { -x } else { x };
+    out >= OUT || (out >= FLICK.0 && out / ms.max(1.) >= FLICK.1)
 }
 
 pub struct ToastsView {
@@ -86,6 +128,11 @@ pub struct ToastsView {
     /// Low-rate timer for the TTL bar and remaining power countdown seconds.
     bar_tick: Option<Task<()>>,
     tick_interval: Duration,
+    swipe: Option<Swipe>,
+    /// The toast just drawn aside: letting it go over its button presses nothing.
+    drawn: Option<u64>,
+    /// The toast the pointer is over.
+    over: Option<u64>,
 }
 
 impl ToastsView {
@@ -97,7 +144,50 @@ impl ToastsView {
             heights: Rc::new(RefCell::new(HashMap::new())),
             bar_tick: None,
             tick_interval: Duration::ZERO,
+            swipe: None,
+            drawn: None,
+            over: None,
         }
+    }
+
+    fn hover(&mut self, id: u64, over: bool, cx: &mut Context<Self>) {
+        if over {
+            self.over = Some(id);
+        } else if self.over == Some(id) {
+            self.over = None;
+        }
+        self.hold(cx);
+    }
+
+    /// The clock stands still under the pointer and while a toast is held.
+    fn hold(&mut self, cx: &mut Context<Self>) {
+        let over = self.over.is_some() || self.swipe.is_some();
+        self.model.update(cx, |m, cx| m.toasts_under_pointer(over, cx));
+    }
+
+    fn draw_aside(&mut self, at: Point<Pixels>, left: bool, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.swipe else { return };
+        let dx = (at.x - s.from.x).as_f32();
+        if s.x.is_some() || dx.abs() > DRAWN {
+            s.x = Some(follow(dx, left));
+            cx.notify();
+        }
+    }
+
+    fn let_go(&mut self, left: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.swipe.take() else { return };
+        self.drawn = s.x.map(|_| s.id);
+        let ms = s.at.elapsed().as_secs_f32() * 1000.;
+        if s.x.is_some_and(|x| thrown(x, ms, left)) {
+            self.model.update(cx, |m, cx| {
+                // A countdown is cancelled by its button, not brushed off.
+                if m.toasts.iter().any(|t| t.id == s.id && t.power.is_none()) {
+                    m.dismiss(s.id, cx);
+                }
+            });
+        }
+        self.hold(cx);
+        cx.notify();
     }
 
     fn sync_bar_tick(&mut self, interval: Duration, cx: &mut Context<Self>) {
@@ -138,35 +228,49 @@ impl ToastsView {
                     live: true,
                     target: 0.,
                     bottom: 0.,
+                    x: 0.,
                 }),
             }
         }
     }
 }
 
-/// One toast: its line, its button and close, and the bar of its time left. A leaving one
-/// takes no pointer at all.
-fn card(
-    t: &Toast,
-    live: bool,
-    w: f32,
-    p: &Palette,
-    cx: &mut Context<ToastsView>,
-) -> Stateful<gpui_kit::Div> {
+/// What the news is about, at a glance: the sign before the words, and its colour.
+fn sign(t: &Toast, p: &Palette) -> (&'static str, gpui_kit::Hsla) {
+    let icon = match (t.icon, t.power, t.tone) {
+        (Some(icon), ..) => icon,
+        (_, Some(AfterDone::Sleep), _) => "moon",
+        (_, Some(_), _) => "power",
+        (.., ToastTone::Error) => "triangle-alert",
+        (.., ToastTone::Ok) => "circle-check",
+        (.., ToastTone::Info) => "info",
+    };
     let color = match t.tone {
         ToastTone::Error => p.red,
         ToastTone::Ok => p.k,
         ToastTone::Info => p.text_2,
     };
+    (icon, color)
+}
+
+/// One toast: its line, its button and close, and the bar of its time left (`left`, 0 to 1). A
+/// leaving one takes no pointer at all.
+fn card(
+    t: &Toast,
+    left: Option<f32>,
+    live: bool,
+    w: f32,
+    p: &Palette,
+    cx: &mut Context<ToastsView>,
+) -> Stateful<gpui_kit::Div> {
+    let (icon, color) = sign(t, p);
     let id = t.id;
-    let (raise_3, press) = (
-        p.raise_3,
-        crate::views::dialogs::press_shade(p.raise_2, p.raise_3, p),
-    );
-    let left = (t.ttl > 0).then(|| {
-        let spent = t.born.elapsed().as_secs_f32() / t.ttl as f32;
-        (1. - spent).clamp(0., 1.)
-    });
+    let error = t.tone == ToastTone::Error;
+    let ground = if error { theme::over(p.red.opacity(0.09), p.menu) } else { p.menu };
+    let edge = if error { theme::over(p.red.opacity(0.32), p.menu) } else { p.line_2 };
+    // The button is what the toast asks: filled, a step over the card.
+    let (face, over) = (theme::mix(ground, p.text, 0.9), theme::mix(ground, p.text, 0.84));
+    let press = theme::mix(ground, p.text, 0.77);
     let action = t.action.as_ref().map(|a| {
         div()
             .id(SharedString::from(format!("toast-{id}-action")))
@@ -176,17 +280,18 @@ fn card(
             .rounded_full()
             .flex()
             .items_center()
-            .border_1()
-            .border_color(p.line_2)
+            .bg(face)
             .text_size(theme::fs(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(a.label.clone())
             .when(live, |d| {
                 d.cursor_pointer().key_stop()
-                    .hover(move |s| s.bg(raise_3))
+                    .hover(move |s| s.bg(over))
                     .active(move |s| s.bg(press))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.update(cx, |m, cx| m.run_toast_action(id, cx));
+                        if this.drawn != Some(id) {
+                            this.model.update(cx, |m, cx| m.run_toast_action(id, cx));
+                        }
                     }))
             })
     });
@@ -197,19 +302,12 @@ fn card(
     } else {
         line.items_center()
     };
-    // Beside several lines of a narrow toast the dot stands at the first.
-    let dot = match t.icon {
-        Some(icon) => theme::svg_icon_as(icon, 16., color, true)
-            .when(narrow, |d| d.mt(theme::fs(2.))),
-        None => div()
-            .flex_shrink_0()
-            .size(px(7.))
-            .rounded_full()
-            .bg(color)
-            .when(narrow, |d| d.mt(theme::fs(7.))),
-    };
-    // The words start past the dot (or the icon): so do the button and the bar under them.
-    let words = if t.icon.is_some() { 26. } else { 17. };
+    // Beside several lines of a narrow toast the sign stands at the first.
+    let sign = theme::svg_icon_as(icon, 16., color, true)
+        .flex_shrink_0()
+        .when(narrow, |d| d.mt(theme::fs(2.)));
+    // The words start past the sign: so do the button and the bar under them.
+    let words = 26.;
     let mut under = None;
     line = if t.awards.is_empty() {
         let action = if narrow {
@@ -218,17 +316,16 @@ fn card(
         } else {
             action
         };
-        line.child(dot)
+        // An error told again counts itself; a note told again only stays longer.
+        let again = if error && t.times > 1 { format!(" ×{}", t.times) } else { String::new() };
+        line.child(sign)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(if t.tone == ToastTone::Error {
-                        p.red
-                    } else {
-                        p.text
-                    })
-                    .child(t.message()),
+                    .rest()
+                    .child(super::dialogs::rich(
+                        &[(&t.message(), None), (&again, Some((p.text_3, FontWeight::MEDIUM)))],
+                        p.text,
+                    )),
             )
             .children(action)
     } else {
@@ -252,7 +349,9 @@ fn card(
     if t.power.is_none() {
         line = line.child(if live {
             close.on_click(cx.listener(move |this, _, _, cx| {
-                this.model.update(cx, |m, cx| m.dismiss(id, cx));
+                if this.drawn != Some(id) {
+                    this.model.update(cx, |m, cx| m.dismiss(id, cx));
+                }
             }))
         } else {
             close
@@ -261,28 +360,46 @@ fn card(
     div()
         .id(SharedString::from(format!("toast-{id}")))
         .debug_selector(|| "toast".to_owned())
+        .when(live, |d| {
+            d.on_hover(cx.listener(move |this, over: &bool, _, cx| this.hover(id, *over, cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.drawn = None;
+                        this.swipe = Some(Swipe {
+                            id,
+                            from: e.position,
+                            at: std::time::Instant::now(),
+                            x: None,
+                        });
+                        this.hold(cx);
+                        cx.notify();
+                    }),
+                )
+        })
         .w(px(w))
-        .flex()
-        .flex_col()
+        .col()
         .gap(px(8.))
         .pl(px(14.))
         .pr(px(8.))
         .py(px(10.))
         .rounded(theme::r(14.))
         .border_1()
-        .border_color(p.line_2)
-        .bg(p.menu)
+        .border_color(edge)
+        .bg(ground)
         .shadow(p.shadow())
         .text_size(theme::fs(12.5))
         .child(line)
         .children(under)
         .when_some(left, |d, l| {
             d.child(
+                // Along the foot, in line with the words; it adds no height.
                 div()
-                    // In line with the words: past the dot, or under the badges.
-                    .pl(px(if narrow && !t.awards.is_empty() { 0. } else { words }))
-                    .pr(px(if t.power.is_some() { 6. } else { 34. }))
-                    .child(meters::meter(l, 3., p.text_3, p.piece_miss).w_full()),
+                    .absolute()
+                    .left(px(14. + words))
+                    .right(px(14.))
+                    .bottom(px(4.))
+                    .child(meters::meter(l, 2., p.text_3, p.piece_miss).w_full()),
             )
         })
 }
@@ -290,10 +407,11 @@ fn card(
 /// Where the stack stands. Tablo: bottom right, left of the details column when it is docked
 /// on the right (its foot holds Pause, the folder and «⋯»), as wide as the layout makes it; the
 /// statistics show no details: the corner then. Classic: bottom left over the filter sidebar
-/// (`classic::toast_room`).
+/// (`classic::toast_room`). An open dialog has its buttons at the right of its foot: over it they
+/// stand at the left in both.
 fn corner(m: &AppModel, window: &Window, cx: &gpui_kit::App) -> Spot {
     use crate::layout::{InspectorDock, LIST_MIN};
-    let vp = window.viewport_size();
+    let vp = crate::chrome::room(window);
     let (vw, vh) = (vp.width.as_f32(), vp.height.as_f32());
     let plain = Spot::right(16., size::status_bar() + 12.);
     match m.look() {
@@ -304,6 +422,7 @@ fn corner(m: &AppModel, window: &Window, cx: &gpui_kit::App) -> Spot {
             m.stats_open,
             vh,
         ),
+        Look::Tablo if m.modal_open() => Spot::left(plain.x, plain.bottom, plain.w),
         Look::Tablo if m.stats_open => plain,
         Look::Tablo => {
             let tl = &m.prefs.layout.tablo;
@@ -331,6 +450,28 @@ impl Render for ToastsView {
         let toasts = self.model.read(cx).toasts.clone();
         let still = cx.reduce_motion();
         self.merge(&toasts);
+        // One that went from under the pointer says so itself: nothing is under it now.
+        let here = |id: u64| toasts.iter().any(|t| t.id == id);
+        if self.over.is_some_and(|id| !here(id)) || self.swipe.as_ref().is_some_and(|s| !here(s.id)) {
+            self.over = self.over.filter(|id| here(*id));
+            self.swipe = None;
+            let me = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = me.update(cx, |this, cx| this.hold(cx));
+            });
+        }
+        // The time left of those that show it.
+        let left: HashMap<u64, f32> = {
+            let m = self.model.read(cx);
+            toasts
+                .iter()
+                .filter(|t| t.ttl > 0 && (t.power.is_some() || t.action.is_some()))
+                .map(|t| {
+                    let spent = t.spent(&m.toast_clock, cx).as_secs_f32() / t.ttl as f32;
+                    (t.id, (1. - spent).clamp(0., 1.))
+                })
+                .collect()
+        };
 
         // Where each live toast goes: stacked up from the foot in the model's order, the
         // newest lowest. One not measured yet takes no room (it is drawn unseen for a frame).
@@ -353,7 +494,7 @@ impl Render for ToastsView {
             let measured = heights.contains_key(&id);
             if e.live && !measured {
                 // First frame: laid out unseen, so the next one knows its height.
-                live.push((e.toast.clone(), 0., 0., false));
+                live.push((e.toast.clone(), 0., 0., 0., false));
                 keep.push(e);
                 continue;
             }
@@ -382,13 +523,26 @@ impl Render for ToastsView {
                     dur,
                     curve,
                 );
-                ticking |=
-                    e.toast.ttl > 0 && e.toast.born.elapsed().as_secs() < u64::from(e.toast.ttl);
+                ticking |= left.get(&id).is_some_and(|l| *l > 0.);
+                // Under the hand it goes with it; let go, it comes back.
+                let hand = self.swipe.as_ref().filter(|s| s.id == id).and_then(|s| s.x);
+                e.x = motion::tween_unless(
+                    window,
+                    cx,
+                    SharedString::from(format!("toast-x-{id}")),
+                    hand.unwrap_or(0.),
+                    motion::MOVE,
+                    hand.is_some(),
+                );
                 // In from the edge by its own height: the room the others are making for it.
                 let travel = heights.get(&id).copied().unwrap_or(0.) + GAP;
-                live.push((e.toast.clone(), e.bottom - travel * (1. - v), v, true));
+                live.push((e.toast.clone(), e.bottom - travel * (1. - v), e.x, v, true));
+            } else if e.x == 0. {
+                leaving.push((e.toast.clone(), e.bottom - NUDGE * (1. - v), 0., v, false));
             } else {
-                leaving.push((e.toast.clone(), e.bottom - NUDGE * (1. - v), v, false));
+                // Drawn aside, it goes on that way.
+                let x = e.x + e.x.signum() * NUDGE * 6. * (1. - v);
+                leaving.push((e.toast.clone(), e.bottom, x, v, false));
             }
             keep.push(e);
         }
@@ -416,14 +570,14 @@ impl Render for ToastsView {
         // of the highest: the gaps between them show it, not the panel's text cut in strips.
         // It comes in with the newest toast, as that one fades in.
         let (mut low, mut high, mut alpha) = (f32::MAX, f32::MIN, 1f32);
-        for (t, bottom, v, on) in &live {
+        for (t, bottom, _, v, on) in &live {
             if let (true, Some(h)) = (*on, heights.get(&t.id)) {
                 low = low.min(bottom.max(0.));
                 high = high.max(bottom + h);
-                alpha = alpha.min(*v);
+                alpha = alpha.min(motion::lead(*v));
             }
         }
-        if live.iter().filter(|(_, _, _, on)| *on).count() > 1 && high > low {
+        if live.iter().filter(|(.., on)| *on).count() > 1 && high > low {
             stack = stack.child(
                 side(div().absolute())
                     .bottom(px(low))
@@ -434,7 +588,31 @@ impl Render for ToastsView {
                     .opacity(alpha),
             );
         }
-        for (t, bottom, v, on) in leaving.into_iter().chain(live) {
+        if self.swipe.is_some() {
+            // The pointer is followed wherever it goes, over the edge of the toast too.
+            let (me, aside) = (cx.weak_entity(), spot.left);
+            stack = stack.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let of = me.clone();
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let at = e.position;
+                                let _ = of.update(cx, |this, cx| this.draw_aside(at, aside, cx));
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = me.update(cx, |this, cx| this.let_go(aside, cx));
+                            }
+                        });
+                    },
+                )
+                .size_0(),
+            );
+        }
+        for (t, bottom, x, v, on) in leaving.into_iter().chain(live) {
             let id = t.id;
             let heights = self.heights.clone();
             let measure = canvas(
@@ -448,17 +626,14 @@ impl Render for ToastsView {
                 },
                 |_, _, _, _| {},
             )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full();
-            let c = card(&t, on && v > 0., spot.w, &p, cx)
+            .cover();
+            let c = card(&t, left.get(&t.id).copied(), on && v > 0., spot.w, &p, cx)
                 .when(on && v > 0., |d| d.occlude())
                 .absolute();
-            let c = if spot.left { c.left_0() } else { c.right_0() };
+            let c = if spot.left { c.left(px(x)) } else { c.right(px(-x)) };
             stack = stack.child(
                 c.bottom(px(bottom))
-                    .opacity(v)
+                    .opacity(motion::lead(v))
                     .child(measure),
             );
         }

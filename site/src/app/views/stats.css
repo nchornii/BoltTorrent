@@ -1,0 +1,116 @@
+/* The Stats tab (views/stats.rs, stats/ui.rs, chart.rs, tiles.rs). The page is set so that 0.8 px here is one pixel of the pictures. */
+.sts-view { position: relative; flex: 1; min-height: 0; overflow: hidden; --sts-ink: color-mix(in srgb, #e4f21a 52%, var(--k)); --sts-got: color-mix(in srgb, var(--text) 23%, transparent); --sts-area: 8%; --sts-drop: #00000014; }
+[data-theme="night"] .app:not([data-side="light"]) .sts-view, .app[data-side="dark"] .sts-view { --sts-ink: var(--k); --sts-got: color-mix(in srgb, var(--text) 27%, transparent); --sts-area: 12.5%; --sts-drop: #0000004d; }
+.app.classic .sts-view { --sts-ink: var(--green); --sts-got: color-mix(in srgb, var(--blue) 62%, transparent); }
+.sts-page { position: absolute; left: 12.6px; top: 11.7px; width: 1321.6px; margin-top: var(--roll, 0px); padding-bottom: 12px; white-space: nowrap; }
+.sts-bar { display: flex; align-items: center; gap: 13px; height: 32.8px; margin-bottom: 9.6px; color: var(--text-2); }
+.sts-bar .dates { font-size: 13px; color: var(--text-3); }
+.sts-bar .csv { display: flex; align-items: center; gap: 7.2px; height: 32.8px; margin-right: 5.6px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 11px; font-size: 14px; font-weight: 500; color: var(--text); }
+.sts-bar > .i { margin-right: 5.6px; }
+.sts-seg { flex: none; display: flex; gap: 2px; padding: 1.6px; border: 1px solid var(--line); border-radius: 11px; background: var(--bg-2); }
+.sts-seg > span { display: flex; align-items: center; height: 28px; padding: 0 12px; border-radius: 9px; font-size: 14px; font-weight: 500; color: var(--text-2); }
+.sts-seg > .sts-on { background: var(--menu); box-shadow: 0 1px 3px var(--sts-drop); color: var(--text); }
+.sts-seg.small { gap: 1.6px; margin-block: -2px; border: 0; background: var(--raise-2); }
+.sts-seg.small > span { height: 21.6px; padding: 0 8.5px; font-size: 12.5px; }
+
+.sts-row { display: flex; gap: 10.4px; margin-bottom: 10.4px; }
+.sts-card { position: relative; flex: 1; min-width: 0; padding: 11.8px 13.6px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg-2); }
+.sts-head { position: relative; top: .8px; display: flex; align-items: center; gap: 8.8px; height: 21.6px; font-size: 12.5px; color: var(--text-3); }
+.sts-head > b { font-size: 14px; font-weight: 600; color: var(--text); }
+.sts-head .r { margin-right: 1.2px; color: var(--text-2); }
+.sts-mark { position: relative; top: .8px; display: flex; align-items: center; gap: 4.8px; margin-left: 5.2px; color: var(--text-2); }
+.sts-mark i { width: 8px; height: 8px; border-radius: 2.5px; background: var(--sts-ink); }
+.sts-mark.got i { background: var(--sts-got); }
+.sts-view .sts-figures .sts-card { height: 132px; }
+.sts-card .n { display: flex; align-items: baseline; gap: 5.6px; margin-top: 10.6px; height: 48px; }
+.sts-card .n b { font: 600 40px/48px "Inter app display", "Segoe UI", sans-serif; }
+.sts-card .n span { font-size: 15px; font-weight: 500; color: var(--text-2); }
+.sts-card .n .x { position: relative; top: -2.4px; margin-left: -3px; font-size: 20px; font-weight: 600; }
+.sts-card .f { margin-top: 10.8px; font-size: 12px; line-height: 16px; color: var(--text-2); }
+.sts-card .f b { font-weight: 500; color: var(--text); }
+.sts-card .f .good { color: var(--sts-ink); }
+
+/* The columns */
+.sts-view .sts-traffic { height: 283.2px; margin-bottom: 9.6px; }
+.sts-traffic .sts-head { top: 0; }
+.sts-chart { position: absolute; left: 82.4px; top: 48.4px; width: 1224px; height: 196px; font-size: 11.5px; line-height: 14px; font-feature-settings: "tnum"; color: var(--text-3); }
+.sts-chart svg { position: absolute; inset: 0; width: 1224px; height: 196px; overflow: visible; }
+.sts-chart i { position: absolute; left: 0; right: 0; height: .8px; background: var(--line); }
+.sts-chart .y { position: absolute; right: 1232px; margin-top: -7px; }
+.sts-chart .x { position: absolute; top: 208px; transform: translateX(-50%); }
+.sts-view .sent { fill: var(--sts-ink); }
+.sts-view .got { fill: var(--sts-got); }
+
+/* The awards */
+.sts-view .sts-shelf { height: 235.2px; margin-bottom: 9.6px; }
+.sts-shelf .all { font-size: 13px; }
+.sts-shelf img { display: block; user-select: none; }
+.sts-shelf .big { position: absolute; left: 20px; top: 48px; width: 172px; height: 172px; }
+.sts-shelf .newest { position: absolute; left: 210.4px; top: 81px; width: 262px; color: var(--text-2); }
+.sts-shelf .newest > * { display: block; }
+.sts-shelf .newest > span { font-size: 13px; line-height: 21px; }
+.sts-shelf .newest > b { font: 600 21.5px/32px "Inter app display", "Segoe UI", sans-serif; color: var(--text); }
+.sts-shelf .newest > b + span { font-size: 14.5px; line-height: 23px; white-space: normal; }
+.sts-shelf .newest small { margin-top: 4px; font-size: 13px; line-height: 21px; color: var(--text-3); }
+.sts-shelf .when { position: absolute; left: 485.6px; top: 48.6px; font-size: 13px; line-height: 21px; color: var(--text-3); }
+.sts-shelf .when.ahead { left: 1045.6px; }
+.sts-shelf .cups { position: absolute; left: 480.8px; top: 78px; display: flex; }
+.sts-shelf .cups.ahead { left: 1040.8px; }
+.sts-shelf .cups > div { width: 132.8px; text-align: center; }
+.sts-shelf .cups img { width: 91px; height: 91px; margin: 0 auto; }
+.sts-shelf .far img { mask: linear-gradient(#0006 var(--far), #000 0); }
+.sts-shelf .cups b { display: block; font-size: 13.5px; line-height: 21px; }
+.sts-shelf .cups span { display: block; font-size: 13px; line-height: 14px; color: var(--text-3); }
+.sts-shelf .far b { color: var(--text-2); } .sts-shelf .far span { color: var(--text); }
+
+/* A month in review and the torrents that gave the most */
+.sts-view .sts-tall .sts-card { height: 284.8px; }
+.sts-head .off { font-weight: 600; font-size: 14px; color: var(--text-3); }
+.sts-head .off + span { margin-left: -1px; }
+.sts-head .pickm, .sts-head .pic { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.sts-month { display: grid; grid-template-columns: 1fr 1fr; padding-top: 7px; }
+.sts-month > div { height: 77.6px; font-size: 13px; line-height: 21px; color: var(--text-3); }
+.sts-month span, .sts-month small, .sts-month b { display: block; }
+.sts-month small { color: var(--text-2); } .sts-month b { font-size: 15.5px; color: var(--text); }
+.sts-month .big { margin: 1px 0 2px; font: 600 25.5px/27px "Inter app display", "Segoe UI", sans-serif; }
+.sts-month .big i { margin-left: 5.6px; font: 500 13.5px "Inter app", "Segoe UI", sans-serif; color: var(--text-2); }
+.sts-month em { font-style: normal; font-weight: 500; color: var(--sts-ink); } .sts-month strong { font-weight: 500; color: var(--text); }
+.sts-days { position: absolute; left: 13.6px; bottom: 30.4px; }
+.sts-days rect { fill: color-mix(in srgb, var(--sts-ink) 42%, transparent); } .sts-days .most { fill: var(--sts-ink); } .sts-days .no { fill: var(--line-2); }
+.sts-view :is(.d1, .d28) { position: absolute; left: 20.8px; bottom: 9px; font-size: 12px; line-height: 19px; color: var(--text-3); } .sts-view .d28 { left: 580px; }
+.sts-best { padding-top: 6.6px; }
+.sts-best > div { display: flex; flex-wrap: wrap; justify-content: space-between; height: 39.3px; font-size: 13.5px; line-height: 27px; }
+.sts-best b { font-weight: 500; font-feature-settings: "tnum"; }
+.sts-best .a-meter { flex: none; width: 100%; } .sts-best .a-meter i { background: var(--sts-ink); }
+
+/* Every day of the year, the hours of the week */
+.sts-view .sts-when .sts-card { flex: none; width: 775.2px; height: 228px; } .sts-view .sts-when .sts-card + .sts-card { width: 536px; }
+.sts-sq { display: block; overflow: visible; }
+.sts-sq path { stroke-width: 3.2; stroke-linejoin: round; fill: var(--c); stroke: var(--c); --c: color-mix(in srgb, var(--sts-ink) var(--of), var(--bg-2)); --of: 23.5%; }
+.sts-sq .l0 { --c: color-mix(in srgb, var(--text) 7%, var(--bg-2)); } .sts-sq .l2 { --of: 40%; } .sts-sq .l3 { --of: 57%; } .sts-sq .l4 { --of: 88%; }
+.sts-year { position: relative; margin-top: 12px; }
+.sts-year span { position: absolute; top: 101px; font-size: 13px; line-height: 21px; color: var(--text-2); }
+.sts-week { position: relative; padding: 11px 0 0 29.4px; font-size: 13px; color: var(--text-2); }
+.sts-week > div { position: absolute; left: 0; } .sts-week > div span { display: block; line-height: 18.5px; }
+.sts-week p { display: flex; } .sts-week p span { width: 59.5px; line-height: 20px; }
+.sts-foot { position: absolute; left: 13.6px; right: 14.4px; bottom: 10.4px; display: flex; align-items: center; font-size: 13px; color: var(--text-2); }
+.sts-less { display: flex; align-items: center; gap: 8px; } .sts-less .sts-sq { width: 82px; }
+
+.sts-view .sts-two .sts-card { height: 208px; }
+.sts-records { margin-top: 7px; }
+.sts-records > div { display: flex; align-items: center; height: 25.7px; font-size: 13.5px; color: var(--text-2); }
+.sts-records > div + div { border-top: 1px solid var(--line); }
+.sts-records b { width: 79.2px; font-feature-settings: "tnum"; color: var(--text); }
+.sts-records b + span { flex: 1; }
+.sts-records > div > :last-child { font-feature-settings: "tnum"; color: var(--text-3); }
+.sts-ratio { position: absolute; left: 13.6px; top: 60px; width: 626px; height: 111.4px; font-size: 12.5px; line-height: 14px; font-feature-settings: "tnum"; color: var(--text-3); }
+.sts-ratio svg { width: 570.7px; height: 100%; overflow: visible; }
+.sts-ratio path { fill: none; }
+.sts-ratio .line { stroke: var(--sts-ink); stroke-width: 1.8; stroke-linejoin: round; }
+.sts-ratio .base { stroke: var(--line-2); stroke-width: .8; } .sts-ratio .one { stroke: var(--text-3); stroke-width: .8; stroke-dasharray: 4 3; }
+.sts-ratio circle { fill: var(--sts-ink); }
+.sts-ratio :is(span, b) { position: absolute; left: 580px; margin-top: -7px; }
+.sts-ratio b { font-weight: 600; color: var(--text); }
+.sts-ratio :is(.from, .to) { left: 0; top: 126px; }
+.sts-ratio .to { left: auto; right: 55.4px; }
+.sts-thumb { position: absolute; right: 4px; top: 44.8px; width: 3.2px; height: 400px; border-radius: 1.6px; background: var(--line-2); translate: 0 calc(var(--roll, 0px) * -.52); }

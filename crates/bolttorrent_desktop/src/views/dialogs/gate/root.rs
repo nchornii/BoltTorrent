@@ -1,19 +1,10 @@
-//! «Имя папки»: the name of the download's own folder, the torrent's own to begin with, and
-//! where its files go then (issue #14). Only where the layout gives it a folder of its own.
+//! The download's own folder (issue #14): the first line of the files, with the torrent's name to
+//! begin with, renamed there like any other. Only where the layout gives it a folder of its own.
 
 use bolttorrent_core::{FolderNameProblem, folder_name_problem};
-use gpui_kit::{
-    App, Context, Div, Focusable as _, InteractiveElement as _, ParentElement as _, Styled as _,
-    Window, component::input::Input, div, px,
-};
 
-use super::GateView;
-use crate::{
-    api::Kind,
-    i18n::{L, Lang, lang},
-    theme::{self, Palette},
-    views::dialogs::{field, field_err, hint, input_frame},
-};
+use super::{GateView, one::One};
+use crate::{api::Kind, i18n::L};
 
 /// What is wrong with a folder name, said in the window.
 pub fn problem_text(problem: FolderNameProblem) -> &'static str {
@@ -49,7 +40,11 @@ impl GateView {
     /// The name its own folder gets when none is typed; None when it gets no folder of its own
     /// (no subfolder, a single file as it is, Air, the files not known yet).
     pub(super) fn own_default(&self) -> Option<String> {
-        let p = self.preview.as_ref()?;
+        self.own_default_of(&self.one)
+    }
+
+    fn own_default_of(&self, one: &One) -> Option<String> {
+        let p = one.preview.as_ref()?;
         if self.kind == Kind::Air {
             return None;
         }
@@ -57,85 +52,36 @@ impl GateView {
         bolttorrent_core::adding::own_folder_name(self.adding.layout, p.multi_file, name)
     }
 
-    /// The box follows the torrent's name, and the layout's (a single file in a subfolder has
-    /// it without its extension), while it holds what it was given; what was typed stays. A new
-    /// torrent fills it again (`root_said` None).
-    pub(super) fn sync_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(want), Some(i)) = (self.own_default(), &self.inputs) else {
-            return;
-        };
-        if self.root_said.as_ref() == Some(&want) {
-            return;
+    /// What its own folder is called now; empty when it gets none.
+    pub(super) fn own_folder(&self) -> String {
+        self.folder_name().or_else(|| self.own_default()).unwrap_or_default()
+    }
+
+    /// The name given here, where it counts: None for the torrent's own.
+    pub(super) fn folder_name(&self) -> Option<String> {
+        self.root_of(&self.one)
+    }
+
+    /// The same of any torrent of the dialog.
+    pub(super) fn root_of(&self, one: &One) -> Option<String> {
+        self.own_default_of(one)?;
+        one.root_name.clone()
+    }
+
+    /// The torrent's own name for the folder, when it was given another one.
+    pub(super) fn own_changed(&self) -> Option<String> {
+        self.folder_name()?;
+        self.own_default()
+    }
+
+    /// Takes a name for the folder, or says what is wrong with it. None at all is its own again.
+    pub(super) fn take_root(&mut self, name: &str) -> Result<(), &'static str> {
+        let name = name.trim();
+        if let Some(problem) = (!name.is_empty()).then(|| folder_name_problem(name)).flatten() {
+            return Err(problem_text(problem));
         }
-        let state = i.root.clone();
-        let typed = state.read(cx).value().trim().to_owned();
-        let untouched = self.root_said.as_ref().is_none_or(|said| typed == said.trim());
-        // `--folder-name`: typed in already, for pictures.
-        let given = match self.root_said {
-            None => self.model.update(cx, |m, _| m.gate_folder_name.take()),
-            Some(_) => None,
-        };
-        state.update(cx, |s, cx| {
-            if let Some(given) = given {
-                s.set_value(given, window, cx);
-            } else if untouched {
-                s.set_value(want.clone(), window, cx);
-            }
-            // Emptied, it goes by this name.
-            s.set_placeholder(want.clone(), window, cx);
-        });
-        self.root_said = Some(want);
-    }
-
-    /// The name typed, where it counts: None for the torrent's own.
-    pub(super) fn folder_name(&self, cx: &App) -> Option<String> {
-        self.own_default()?;
-        let typed = self.inputs.as_ref()?.root.read(cx).value().trim().to_owned();
-        (!typed.is_empty()).then_some(typed)
-    }
-
-    pub(super) fn root_problem(&self, cx: &App) -> Option<FolderNameProblem> {
-        folder_name_problem(&self.folder_name(cx)?)
-    }
-
-    /// The box under the folder, and under it where the files go or what is wrong with the name.
-    pub(super) fn render_root(&self, window: &Window, p: &Palette, cx: &App) -> Option<Div> {
-        self.own_default()?;
-        let state = self.inputs.as_ref()?.root.clone();
-        let focused = state.focus_handle(cx).contains_focused(window, cx);
-        let problem = self.root_problem(cx);
-        let path = self.goes_to(cx);
-        let path = path.display();
-        let below = match problem {
-            Some(problem) => {
-                field_err(problem_text(problem), p).debug_selector(|| "g-root-err".into())
-            }
-            None => hint(
-                match lang() {
-                    Lang::En => format!("Files go to {path}"),
-                    Lang::Ru => format!("Файлы лягут в {path}"),
-                },
-                p,
-            )
-            .mt(px(6.)),
-        };
-        let input = input_frame(focused, problem.is_some(), p)
-            .h(px(32.))
-            .px(px(10.))
-            .child(
-                Input::new(&state)
-                    .appearance(false)
-                    .bordered(false)
-                    .h(px(30.))
-                    .px_0()
-                    .text_size(theme::fs(13.)),
-            );
-        Some(
-            div()
-                .debug_selector(|| "g-root".into())
-                .mb(px(10.))
-                .child(field(L("Folder name", "Имя папки"), input, p).mt(px(2.)))
-                .child(below),
-        )
+        let other = !name.is_empty() && self.own_default().as_deref() != Some(name);
+        self.one.root_name = other.then(|| name.to_owned());
+        Ok(())
     }
 }

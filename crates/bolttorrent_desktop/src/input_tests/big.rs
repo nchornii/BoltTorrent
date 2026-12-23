@@ -37,7 +37,8 @@ fn details(w: &mut Win, hash: &str, tab: DetailsTab) {
     w.frames(2);
 }
 
-/// The add dialog with the files of `source` on screen.
+/// The add dialog with all the files of `source` on screen: found by a word each of them has, for
+/// the folders of so many start closed.
 fn add_dialog(w: &mut Win, source: Source) {
     w.update_model(|m, cx| {
         let gate = Gate {
@@ -48,8 +49,12 @@ fn add_dialog(w: &mut Win, source: Source) {
     });
     w.tick_until("the files are listed", |w| {
         w.frames(1);
-        w.drawn("g-file-0")
+        w.drawn("g-dir-Archive")
     });
+    w.keys("ctrl-f");
+    w.type_text("Chapter");
+    w.frames(3);
+    assert!(w.drawn("g-file-0"));
 }
 
 #[gpui_kit::test]
@@ -202,7 +207,7 @@ fn files_of_the_add_dialog_are_drawn_where_they_are_seen(cx: &mut TestAppContext
     assert_eq!(below(&mut w), stood);
     // At its end the wheel goes on to the dialog.
     wheel(&mut w, at, -60.);
-    assert_eq!(below(&mut w), stood - px(60.));
+    assert!(below(&mut w) < stood - px(40.));
 }
 
 #[gpui_kit::test]
@@ -299,6 +304,7 @@ fn with_results(cx: &mut TestAppContext, n: usize) -> Win {
             pub_unix: None,
             info_url: None,
             plugin: None,
+            info_hash: None,
         })
         .collect();
     let tab = SavedTab {

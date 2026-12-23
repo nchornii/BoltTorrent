@@ -1,7 +1,6 @@
 //! End-to-end tests of the engine's newer features: links to .torrent files, the peer list and
 //! session numbers, speed limits, creating torrents and reading files as streams. Everything
 //! runs on the loopback pseudo-adapter, like `seed.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -758,7 +757,7 @@ async fn a_torrent_just_made_seeds_the_originals_over_the_regular_network() {
         .await;
         let r = row(&engine, &made.info_hash);
         assert_eq!((r.kind, r.finished), (Kind::Intake, true));
-        assert_eq!((r.folder, r.selected_bytes), (root, total));
+        assert_eq!((r.folder.clone(), r.selected_bytes), (root, total));
         assert_eq!(r.ratio_limit, None, "the limits of downloads are not for one's own files");
         wait_until("announced as a full source", 10, || {
             tracker

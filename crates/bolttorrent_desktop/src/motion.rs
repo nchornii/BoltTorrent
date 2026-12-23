@@ -15,11 +15,11 @@
 //! `--slow <x>` stretches every duration here by `x`, for frame-by-frame pictures
 //! (`tools/gpui-film.ps1`).
 
+use crate::theme::Words as _;
 use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use gpui_kit::{
     Animation, AnimationExt as _, App, ElementId, Hsla, IntoElement, ParentElement as _, Styled,
@@ -383,22 +383,29 @@ pub fn presence(
 
 // ---- styles at a progress `v` (0 hidden … 1 in place) --------------------------------------------
 
+/// How opaque a card is at its progress `v`: the ground leads, the movement trails. GPUI fades
+/// a card part by part, so while its ground was half there the bars and words under it struck
+/// through its own; now it covers them within the first frames and uncovers them in the last.
+pub fn lead(v: f32) -> f32 {
+    1. - (1. - v.clamp(0., 1.)).powf(2.5)
+}
+
 /// Fades in while rising `by` px into place (`RISE` for a dialog card or a section).
 pub fn rise_by<E: Styled>(el: E, v: f32, by: f32) -> E {
     let shift = by * (1. - v);
-    el.opacity(v).mt(px(shift)).mb(px(-shift))
+    el.opacity(lead(v)).mt(px(shift)).mb(px(-shift))
 }
 
 /// Fades in while dropping `DROP` px from its trigger above: a menu or popover that opens
 /// downward. `up` for one that opens upward.
 pub fn drop<E: Styled>(el: E, v: f32, up: bool) -> E {
     let shift = DROP * (1. - v) * if up { 1. } else { -1. };
-    el.opacity(v).mt(px(shift)).mb(px(-shift))
+    el.opacity(lead(v)).mt(px(shift)).mb(px(-shift))
 }
 
 /// Fades in while sliding `by` px in from the right edge: a drawer.
 pub fn slide_in_right<E: Styled>(el: E, v: f32, by: f32) -> E {
-    el.opacity(v).mr(px(-by * (1. - v)))
+    el.opacity(lead(v)).mr(px(-by * (1. - v)))
 }
 
 // ---- one-shot entrances -------------------------------------------------------------------------
@@ -470,9 +477,7 @@ pub fn status_dot(size_px: f32, color: Hsla, active: bool) -> impl IntoElement {
         .relative()
         .flex_shrink_0()
         .size(px(size_px))
-        .flex()
-        .items_center()
-        .justify_center()
+        .middle()
         .when(active, |d| {
             d.child(
                 div()
@@ -544,6 +549,16 @@ mod tests {
         // CSS `ease` at half time is about 0.8024.
         let v = cubic_bezier(0.25, 0.1, 0.25, 1., 0.5);
         assert!((v - 0.8024).abs() < 0.005, "{v}");
+    }
+
+    #[test]
+    fn a_card_covers_what_is_under_it_before_it_stands_still() {
+        assert_eq!((lead(0.), lead(1.)), (0., 1.));
+        assert!(lead(0.5) > 0.8, "{}", lead(0.5));
+        // On its way out the last thing seen of it is short.
+        assert!(lead(0.1) < 0.25, "{}", lead(0.1));
+        // Tweens end a hair past their ends: never a NaN.
+        assert_eq!((lead(-0.01), lead(1.01)), (0., 1.));
     }
 
     #[test]

@@ -5,8 +5,15 @@
 //!
 //! BoltTorrent's older rules wrote a regular expression between slashes (`/show\.s01/`); that still
 //! works when "use regular expressions" is off.
+//!
+//! One word is BoltTorrent's own: a name in quotation marks. `"Ted"` is the whole name a title
+//! begins with, so it leaves "Wanted", "After Ted" and "Ted Lasso"; qBittorrent's wildcards cannot
+//! say that, and `rss_qb` writes it as a regular expression there.
+
+use std::{collections::HashMap, sync::LazyLock};
 
 use anyhow::{Context, bail};
+use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 
 /// qBittorrent's default expressions of the smart episode filter (s01e01, 01x01, 2017.01.01,
@@ -85,13 +92,161 @@ pub fn wildcard_to_regex(w: &str) -> String {
     out
 }
 
-/// A piece of plain text as a wildcard that matches exactly it: `*`, `?`, `[`, `]` and `|`
+// ---- a name in quotation marks --------------------------------------------------------------------
+
+// The pieces of the expression a name becomes. Exported rules hold them (`rss_qb`), and are known by
+// them when they come back: a change here must still read the old ones.
+
+/// Neither a letter nor a figure.
+const SIGN: &str = r"[^\p{L}\p{N}]";
+/// What may stand before the name: another name of it and a slash, what is in brackets (who made the
+/// release, the site), the number of the episode or its day.
+pub(crate) const NAME_FROM: &str = concat!(
+    r"^(?:.*(?:\s[/|]|[/|]\s))?",
+    r"(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】|[^\p{L}\p{N}])*",
+    r"(?:(?:s[0-9]{1,4}(?:[ ._-]{0,2}e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3}|[0-9]{1,4}[._-][0-9]{1,2}[._-][0-9]{1,4})[^\p{L}\p{N}]+)?",
+);
+/// What may follow it: nothing, a bracket that opens or a slash, the year, the season and episode, the quality.
+pub(crate) static NAME_TO: LazyLock<String> = LazyLock::new(|| {
+    let quality = crate::release::ENDS.join("|");
+    format!(
+        concat!(
+            r"(?:{0}*(?:$|[/|(\[{{【])|{0}+(?:(?:19|20)[0-9]{{2}}",
+            r"|s[0-9]{{1,4}}(?:[ ._-]{{0,2}}e[0-9]{{1,4}})*(?:v[0-9])?|ep?[ .]?[0-9]{{1,4}}|[0-9]{{1,2}}x[0-9]{{2,3}}",
+            r"|[0-9]{{1,4}}(?:\s?-\s?[0-9]{{1,4}})?(?:-?(?:ый|ой|ая|й|я|st|nd|rd|th))?\s(?:season|сезон|сери[яи]|эпизод|выпуск)",
+            r"|seasons?|сезоны?|episodes?|сери[яи]|эпизоды?|выпуски?|{1})(?:{0}|$))",
+        ),
+        SIGN, quality
+    )
+});
+/// After a name that ends with its year any other word may follow.
+pub(crate) const NAME_TO_YEAR: &str = r"(?:[^\p{L}\p{N}]|$)";
+/// Between two words of a name: any signs, or none where one of them wrote an apostrophe.
+pub(crate) const NAME_GAP: &str = r"[^\p{L}\p{N}]+";
+pub(crate) const NAME_APOSTROPHE: &str = r"[^\p{L}\p{N}]*";
+/// Between a name and the wildcard held to it (as `NAME_GAP`, written so that the two differ).
+pub(crate) const NAME_TAIL: &str = r"[^\p{L}\p{N}]{1,}";
+
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '’' | '‘' | '`')
+}
+
+/// The words of a name; true before one that an apostrophe parts from the one before it.
+fn name_words(name: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut gap = String::new();
+    for c in name.chars() {
+        if !c.is_alphanumeric() {
+            gap.push(c);
+            continue;
+        }
+        match out.last_mut() {
+            Some(w) if gap.is_empty() => w.1.push(c),
+            _ => out.push((!out.is_empty() && gap.chars().all(is_apostrophe), c.into())),
+        }
+        gap.clear();
+    }
+    out
+}
+
+/// A name written as a word of a box; "" when there is nothing to read in it.
+pub fn quoted(name: &str) -> String {
+    match name.chars().any(char::is_alphanumeric) {
+        true => format!("\"{}\"", name.replace('"', " ").trim()),
+        false => String::new(),
+    }
+}
+
+/// The name of a word in quotation marks, and the wildcard held to it.
+pub fn name_of(word: &str) -> Option<(&str, &str)> {
+    let (name, rest) = word.strip_prefix('"')?.split_once('"')?;
+    name.chars().any(char::is_alphanumeric).then_some((name, rest))
+}
+
+/// The expression of a name with the wildcard held to it.
+pub(crate) fn name_regex(name: &str, rest: &str) -> String {
+    let words = name_words(name);
+    let mut out = NAME_FROM.to_owned();
+    for (n, (apostrophe, w)) in words.iter().enumerate() {
+        if n > 0 {
+            out.push_str(if *apostrophe { NAME_APOSTROPHE } else { NAME_GAP });
+        }
+        out.push_str(&regex::escape(w));
+    }
+    let year = |w: &str| w.len() == 4 && w.parse().is_ok_and(|y| (1900..=2099).contains(&y));
+    match rest {
+        "" if words.len() > 1 && words.last().is_some_and(|w| year(&w.1)) => out.push_str(NAME_TO_YEAR),
+        "" => out.push_str(&NAME_TO),
+        rest => {
+            out.push_str(NAME_TAIL);
+            out.push_str(&wildcard_to_regex(rest));
+        }
+    }
+    out
+}
+
+/// `name_regex` ready to use. It takes a while to build (letters of every script, many times over),
+/// and a rule is read at each drawing of its page: the last ones are kept.
+fn build_name(name: &str, rest: &str) -> Result<Regex, regex::Error> {
+    static KEPT: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
+    let pattern = name_regex(name, rest);
+    if let Some(re) = KEPT.lock().get(&pattern) {
+        return Ok(re.clone());
+    }
+    let re = RegexBuilder::new(&pattern).case_insensitive(true).size_limit(64 << 20).build()?;
+    let mut kept = KEPT.lock();
+    if kept.len() >= 500 {
+        kept.clear();
+    }
+    kept.insert(pattern, re.clone());
+    Ok(re)
+}
+
+/// Where the name in quotation marks that begins at `chars[i]` ends (behind its last mark).
+fn name_end(chars: &[(usize, char)], i: usize) -> Option<usize> {
+    let first = i == 0 || chars[i - 1].1 == '|' || chars[i - 1].1.is_whitespace();
+    if !first || chars.get(i)?.1 != '"' {
+        return None;
+    }
+    let len = chars[i + 1..].iter().position(|x| x.1 == '"')?;
+    let name = &chars[i + 1..i + 1 + len];
+    name.iter().any(|x| x.1.is_alphanumeric()).then_some(i + len + 2)
+}
+
+/// Whether a box has a name in quotation marks.
+pub fn has_name(text: &str) -> bool {
+    !is_slashed(text.trim()) && split_alternatives(text).into_iter().flat_map(words_of).any(|w| name_of(w).is_some())
+}
+
+/// The words of one alternative: parted by spaces, but for those of a name in quotation marks.
+pub fn words_of(alt: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = alt.char_indices().collect();
+    let mut out = Vec::new();
+    let (mut from, mut i) = (0, 0);
+    while i < chars.len() {
+        if let Some(end) = name_end(&chars, i) {
+            i = end;
+            continue;
+        }
+        let (at, c) = chars[i];
+        if c.is_whitespace() {
+            out.push(&alt[from..at]);
+            from = at + c.len_utf8();
+        }
+        i += 1;
+    }
+    out.push(&alt[from..]);
+    out.retain(|w| !w.is_empty());
+    out
+}
+
+/// A piece of plain text as a wildcard that matches exactly it: `*`, `?`, `[`, `]`, `|` and `"`
 /// each go into a set of their own (`[*]`, `[[]`, `[]]`...).
 pub fn escape_wildcard(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '*' | '?' | '[' | ']' | '|' => {
+            '*' | '?' | '[' | ']' | '|' | '"' => {
                 out.push('[');
                 out.push(c);
                 out.push(']');
@@ -102,12 +257,16 @@ pub fn escape_wildcard(text: &str) -> String {
     out
 }
 
-/// `text` split at each `|` that is not inside a `[...]` set.
+/// `text` split at each `|` that is neither inside a `[...]` set nor in a name in quotation marks.
 pub fn split_alternatives(text: &str) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = Vec::new();
     let (mut from, mut i) = (0usize, 0usize);
     while i < chars.len() {
+        if let Some(end) = name_end(&chars, i) {
+            i = end;
+            continue;
+        }
         let (pos, c) = chars[i];
         if c == '[' {
             // skip a whole set, read as `wildcard_to_regex` reads it
@@ -155,8 +314,8 @@ pub struct Expr(Vec<Alt>);
 
 impl Expr {
     /// `use_regex`: the whole text is one expression. Otherwise `|` separates alternatives and
-    /// spaces separate wildcards that must all be found; BoltTorrent's old `/regex/` is one
-    /// expression too.
+    /// spaces separate wildcards that must all be found, `"..."` is the whole name of the title;
+    /// BoltTorrent's old `/regex/` is one expression too.
     pub fn new(text: &str, use_regex: bool, what: &str) -> anyhow::Result<Self> {
         let t = text.trim();
         if t.is_empty() {
@@ -170,17 +329,18 @@ impl Expr {
         }
         let mut alts = Vec::new();
         for alt in split_alternatives(t) {
-            let words: Vec<&str> = alt.split_whitespace().collect();
+            let words = words_of(alt);
             if words.is_empty() {
                 alts.push(Alt::Any);
                 continue;
             }
             let mut res = Vec::with_capacity(words.len());
             for w in words {
-                res.push(
-                    build(&wildcard_to_regex(w))
-                        .with_context(|| format!("\"{what}\": the wildcard {w} is not valid"))?,
-                );
+                let re = match name_of(w) {
+                    Some((name, rest)) => build_name(name, rest),
+                    None => build(&wildcard_to_regex(w)),
+                };
+                res.push(re.with_context(|| format!("\"{what}\": the wildcard {w} is not valid"))?);
             }
             alts.push(Alt::All(res));
         }
@@ -412,6 +572,36 @@ mod tests {
         assert!(e("a.b", false).any("a.b") && !e("a.b", false).any("axb"));
         assert!(e("фильм", false).any("Новый ФИЛЬМ 2026"));
         assert!(e("", false).is_empty());
+    }
+
+    #[test]
+    fn a_name_in_quotation_marks_is_the_whole_name() {
+        let m = e(r#""Mr. Lamp" 1080p"#, false);
+        for yes in ["Mr. Lamp S01E04 1080p", "mr.lamp.1080p", "[x] Mr_Lamp (2012) 1080p", "A / Mr Lamp / 1080p"] {
+            assert!(m.any(yes), "{yes}");
+        }
+        for no in ["Old Mr. Lamp 1080p", "Mr. Lampion 1080p", "Mr. Lamp Two 1080p", "Mr. Lamp 720p", "MrLamp 1080p"] {
+            assert!(!m.any(no), "{no}");
+        }
+        // an apostrophe may be left out, other signs may not
+        let m = e(r#""Harriet's Web""#, false);
+        assert!(m.any("Harriets.Web") && m.any("Harriet’s Web [x]") && !m.any("Harriet of the Web"));
+        // what is held to it, `|` and brackets inside it, other words and alternatives beside it
+        let m = e(r#"iso "Mint"[0-9]"#, false);
+        assert!(m.any("mint-22.iso") && !m.any("Mint Old 22.iso") && !m.any("Peppermint 22.iso"));
+        let m = e(r#"cam|"A|B [c" web"#, false);
+        assert!(m.any("x cam") && m.any("A|B [c / web") && !m.any("B [c / web"));
+        assert_eq!(words_of(r#" "a b"?c  d "e" "#), [r#""a b"?c"#, "d", r#""e""#]);
+        // a mark that opens no name is itself, as before
+        for (text, title) in [(r#"12" vinyl"#, r#"A 12" vinyl"#), (r#""half"#, r#"a "half b"#), (r#"x"y"z"#, r#"ax"y"z"#)] {
+            assert!(e(text, false).any(title), "{text}");
+        }
+        assert!(!e(r#""""#, false).any("anything"));
+        assert_eq!(quoted(r#" The "One" "#), r#""The  One""#);
+        assert_eq!(quoted(" . "), "");
+        // titles of any length and any number of brackets are read at once
+        let m = e(&quoted(&"слово ".repeat(60)), false);
+        assert!(!m.any(&"[]".repeat(5000)));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! A list of hundreds of small downloads, as a big list loads at a start (issues #11, #12).
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -173,7 +174,8 @@ async fn loaded_with_the_queue_kept(engine: &Engine, but: &[&str]) -> usize {
 }
 
 /// How long a start of a list of 400 takes to come alive: the session up, a command answered,
-/// the first seed, the whole list loaded. Printed for the record; the asserts are loose.
+/// the first seed, the whole list loaded, every one of the finished seeding. Printed for the record;
+/// the asserts are loose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_list_comes_alive_before_it_is_loaded() {
     init_logs();
@@ -204,14 +206,21 @@ async fn a_long_list_comes_alive_before_it_is_loaded() {
     let mut up = None;
     let mut first_seed = None;
     let mut loaded = None;
+    let mut all_seed = None;
+    let finished = (0..n).filter(|i| i % 5 != 0).count();
     let end = began + Duration::from_secs(120);
-    while Instant::now() < end && (loaded.is_none() || first_seed.is_none()) {
+    while Instant::now() < end && (loaded.is_none() || all_seed.is_none()) {
         let snap = engine.snapshot();
         if up.is_none() && snap.intake_link.is_up() {
             up = Some(began.elapsed());
         }
         if first_seed.is_none() && snap.torrents.iter().any(|r| r.state == SeedState::Seeding) {
             first_seed = Some(began.elapsed());
+        }
+        if all_seed.is_none()
+            && snap.torrents.iter().filter(|r| r.state == SeedState::Seeding).count() == finished
+        {
+            all_seed = Some(began.elapsed());
         }
         if loaded.is_none() && up.is_some() && unloaded(&engine) == 0 {
             loaded = Some(began.elapsed());
@@ -220,9 +229,9 @@ async fn a_long_list_comes_alive_before_it_is_loaded() {
     }
     let command = command.await.unwrap();
     eprintln!(
-        "list of {n}: session up {up:?}, a command answered {command:?}, first seed {first_seed:?}, all loaded {loaded:?}"
+        "list of {n}: session up {up:?}, a command answered {command:?}, first seed {first_seed:?}, all loaded {loaded:?}, all seed {all_seed:?}"
     );
-    assert!(loaded.is_some() && first_seed.is_some());
+    assert!(loaded.is_some() && first_seed.is_some() && all_seed.is_some());
     engine.shutdown().await;
 }
 
@@ -424,4 +433,81 @@ async fn air_and_a_loading_list_keep_apart() {
     assert_eq!(row(&engine, &seeded).error, None);
     assert_eq!(row(&engine, &release.info_hash).error, None);
     engine.shutdown().await;
+}
+
+/// Counts what is asked of the heap, for `an_idle_list_costs_little`.
+struct Counting;
+
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: every call goes on to the system's allocator as it is.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(l.size() as u64, Ordering::Relaxed);
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+/// The processor's time this program has had.
+#[cfg(windows)]
+fn cpu_time() -> Duration {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(p: isize, born: *mut u64, gone: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let mut t = [0u64; 4];
+    let [born, gone, kernel, user] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), born, gone, kernel, user) };
+    Duration::from_nanos((t[2] + t[3]) * 100)
+}
+
+#[cfg(unix)]
+fn cpu_time() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// What a list that only waits for peers costs each second: the processor and the heap.
+/// `BOLT_BIG_LIST=1000 cargo test --release --test big_list idle -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, not a check"]
+async fn an_idle_list_costs_little() {
+    for n in [0, list_size(1_000)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = make_many(&tmp.path().join("downloads"), n, 3, |_| true).await;
+        // The adapters are looked at as often as in the program, not ten times a second as in the tests.
+        let cfg = Config { check_interval_ms: Config::default().check_interval_ms, ..test_config(tmp.path()) };
+        write_list(&cfg, &made, |_| true);
+        let engine = start(&cfg);
+        loaded_with_the_queue_kept(&engine, &[]).await;
+        // The checks after a load, the first announces.
+        let busy = |s: &SeedState| matches!(s, SeedState::CheckWaiting | SeedState::Checking { .. });
+        while engine.snapshot().torrents.iter().any(|r| busy(&r.state)) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let seeding = engine.snapshot().torrents.iter().filter(|r| r.state == SeedState::Seeding).count();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let secs = 20;
+        let (cpu, asked, bytes) =
+            (cpu_time(), ASKED.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed));
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        eprintln!(
+            "a list of {n}, {seeding} seeding, idle: {:.1} ms of processor, {} allocations, {} KB a second",
+            (cpu_time() - cpu).as_secs_f64() * 1000. / secs as f64,
+            (ASKED.load(Ordering::Relaxed) - asked) / secs,
+            (BYTES.load(Ordering::Relaxed) - bytes) / 1024 / secs,
+        );
+        engine.shutdown().await;
+    }
 }

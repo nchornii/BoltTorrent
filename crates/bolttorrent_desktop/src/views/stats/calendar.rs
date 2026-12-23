@@ -11,9 +11,10 @@ use gpui_kit::{
     Styled as _, canvas, div, prelude::FluentBuilder as _, px,
 };
 
+use crate::theme::Words as _;
 use crate::{
     format,
-    i18n::L,
+    i18n::{L, Lf},
     prefs::Flow,
     theme,
     views::{
@@ -68,7 +69,7 @@ fn steps(mut values: Vec<u64>) -> [u64; 3] {
     [q(0.25), q(0.5), q(0.8)]
 }
 
-const SHADES: [f32; 4] = [0.22, 0.38, 0.58, 0.86];
+pub const SHADES: [f32; 4] = [0.22, 0.38, 0.58, 0.86];
 
 fn strength(v: u64, steps: [u64; 3]) -> f32 {
     SHADES[steps.iter().filter(|s| v >= **s).count()]
@@ -85,8 +86,8 @@ fn told(h: &History, date: NaiveDate, flow: Flow) -> (String, String) {
     } else {
         match flow {
             Flow::All => format!("↑ {}   ↓ {}", format::bytes(up), format::bytes(down)),
-            Flow::Up => format!("{} {}", format::bytes(up), L("sent", "отдано")),
-            Flow::Down => format!("{} {}", format::bytes(down), L("received", "скачано")),
+            Flow::Up => Lf!("{size} sent", "{size} отдано", size = format::bytes(up)),
+            Flow::Down => Lf!("{size} received", "{size} скачано", size = format::bytes(down)),
         }
     };
     (format::day(date), text)
@@ -122,7 +123,8 @@ pub fn calendar(a: CalendarArgs, skin: &Skin, cx: &mut Context<StatsView>) -> Di
         Flow::Down => L("received", "скачано"),
     };
     skin.panel()
-        .flex_grow(1.6)
+        // As wide as its neighbour leaves it: the wider the year, the bigger its squares.
+        .flex_grow(4.)
         .flex_shrink(1.)
         .flex_basis(px(560.))
         .min_w(px(440.))
@@ -155,8 +157,7 @@ fn months_body(a: &CalendarArgs, first: NaiveDate, n: usize, skin: &Skin) -> Div
     let pad = if n == 1 { 6. } else { 0. };
     let cell = |m: NaiveDate, i: u64| {
         let base = div()
-            .flex_1()
-            .min_w_0()
+            .rest()
             .h_full()
             .rounded(theme::r(if skin.classic { 3. } else { 5. }));
         let date = (m + Days::new(i)) - Days::new(lead(m));
@@ -181,8 +182,7 @@ fn months_body(a: &CalendarArgs, first: NaiveDate, n: usize, skin: &Skin) -> Div
             .gap(px(4.))
             .when(n > 1, |d| d.justify_center())
             .bg(fill)
-            .text_size(theme::fs(10.5))
-            .line_height(theme::fs(13.))
+            .text(10.5, 13.)
             .whitespace_nowrap()
             .overflow_hidden()
             .text_color(match v {
@@ -202,7 +202,7 @@ fn months_body(a: &CalendarArgs, first: NaiveDate, n: usize, skin: &Skin) -> Div
                         .child(format::bytes(v)),
                 )
             })
-            .when(v.is_some(), |d| d.tooltip(tip(format!("{name}: {text}"))))
+            .when(v.is_some(), |d| d.tooltip(tip(format!("{name}{colon}{text}", colon = crate::i18n::colon()))))
     };
     div()
         .flex_1()
@@ -210,16 +210,13 @@ fn months_body(a: &CalendarArgs, first: NaiveDate, n: usize, skin: &Skin) -> Div
         .gap(px(24.))
         .children(starts.iter().map(|&m| {
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
+                .rest()
+                .col()
                 .gap(px(3.))
                 .child(
                     div()
                         .flex()
-                        .text_size(theme::fs(10.5))
-                        .line_height(theme::fs(15.))
+                        .text(10.5, 15.)
                         .text_color(p.text_3)
                         .when(n > 1, |d| d.child(month_name(m)))
                         // One month has the room to name its weekdays.
@@ -241,6 +238,38 @@ fn months_body(a: &CalendarArgs, first: NaiveDate, n: usize, skin: &Skin) -> Div
                         .children((0..WEEK as u64).map(|wd| cell(m, row * WEEK as u64 + wd)))
                 }))
         }))
+}
+
+/// The foot of a map: what it says on the whole, and what its shades mean.
+pub fn shades(said: String, ink: Hsla, skin: &Skin) -> Div {
+    let p = &skin.p;
+    let shade = |c: Hsla| div().size(px(10.)).rounded(px(3.)).bg(c);
+    div()
+        .row(4.)
+        .text_size(theme::fs(11.))
+        .text_color(p.text_3)
+        .whitespace_nowrap()
+        .child(
+            div()
+                .rest()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(p.text_2)
+                .child(said),
+        )
+        .child(div().mr(px(3.)).child(L("less", "меньше")))
+        .child(shade(skin.off()))
+        .children(SHADES.map(|s| shade(ink.opacity(ink.a * s))))
+        .child(div().ml(px(3.)).child(L("more", "больше")))
+}
+
+/// On how many of the days known it ran: "seeding on 12 days of 30".
+pub fn ran_on(flow: Flow, days: String, known: u64) -> String {
+    match flow {
+        Flow::Down => Lf!("downloading on {days} of {known}", "загрузки шли {days} из {known}"),
+        Flow::Up => Lf!("seeding on {days} of {known}", "раздача шла {days} из {known}"),
+        Flow::All => Lf!("busy on {days} of {known}", "обмен шёл {days} из {known}"),
+    }
 }
 
 /// The year grid with its months under it and the day under the pointer in a card.
@@ -343,7 +372,7 @@ fn year_body(a: &CalendarArgs, skin: &Skin, cx: &mut Context<StatsView>) -> Div 
         .map(|(_, m)| {
             let col = (week_start(m) - year.monday).num_days() as f32 / WEEK as f32;
             let label = if m.month() <= 2 {
-                format!("{} {}", month_name(m), m.year())
+                format::month_year(month_name(m), m)
             } else {
                 month_name(m).to_owned()
             };
@@ -369,35 +398,11 @@ fn year_body(a: &CalendarArgs, skin: &Skin, cx: &mut Context<StatsView>) -> Div 
         },
         a.flow,
     );
-    let said = format!(
-        "{} {} {} {known}",
-        match a.flow {
-            Flow::Down => L("downloading on", "загрузки шли"),
-            Flow::Up => L("seeding on", "раздача шла"),
-            Flow::All => L("busy on", "обмен шёл"),
-        },
-        format::count(ran, ["day", "days"], ["день", "дня", "дней"]),
-        L("of", "из")
-    );
-    let shade = |c: Hsla| div().size(px(10.)).rounded(px(3.)).bg(c);
-    let foot = div()
-        .mt_auto()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .text_size(theme::fs(11.))
-        .text_color(p.text_3)
-        .whitespace_nowrap()
-        .child(div().text_color(p.text_2).child(said))
-        .child(div().flex_1())
-        .child(div().mr(px(3.)).child(L("less", "меньше")))
-        .child(shade(off))
-        .children(SHADES.map(|s| shade(ink.opacity(ink.a * s))))
-        .child(div().ml(px(3.)).child(L("more", "больше")));
+    let said = ran_on(a.flow, format::count(ran, ["day", "days"], ["день", "дня", "дней"]), known);
+    let foot = shades(said, ink, skin).mt_auto();
     div()
         .flex_1()
-        .flex()
-        .flex_col()
+        .col()
         .gap(px(5.))
         .child(
             div()
@@ -411,8 +416,7 @@ fn year_body(a: &CalendarArgs, skin: &Skin, cx: &mut Context<StatsView>) -> Div 
             div()
                 .relative()
                 .h(theme::fs(14.))
-                .text_size(theme::fs(10.5))
-                .line_height(theme::fs(14.))
+                .text(10.5, 14.)
                 .text_color(p.text_3)
                 .children(months),
         )

@@ -33,14 +33,22 @@ pub struct Prefs {
     /// Air's adapter has been up at least once here: from then on a missing adapter is «Нет
     /// адаптера», never «Адаптер не выбран» (`AppModel::adapter_chosen`).
     pub air_worked: bool,
+    /// «Из qBittorrent можно перенести…» over the empty list was closed: it is not offered again.
+    pub qb_declined: bool,
     /// The tab and the torrent open when the window was last used.
     pub last: LastOpen,
     /// Unset in older installations, which already remember the last folder.
     pub remember_download_folder: Option<bool>,
     /// Last manual destination shared by the two download dialogs.
     pub last_download: Option<LastDownload>,
+    /// Where downloads were last sent to by hand, newest first (`model_folders.rs`).
+    pub recent_folders: Vec<String>,
+    /// «Создать .torrent» opens for a tracker (true) or for sharing by link; None until chosen.
+    pub create_for_tracker: Option<bool>,
     /// The window was locked when BoltTorrent closed: it opens locked.
     pub locked: bool,
+    /// Statistics were open when BoltTorrent restarted for an update: it opens on them, this once.
+    pub reopen_stats: bool,
     /// Seeding through a VPN adapter (Air), a feature for those who publish torrents: shown
     /// or not, as the user chose; `None` until then (`AppModel::air_on`).
     pub air: Option<bool>,
@@ -48,6 +56,8 @@ pub struct Prefs {
     pub hidden_fixes: Vec<String>,
     /// What the user cleared from the torrents' «Журнал», by info hash.
     pub journal_cleared: BTreeMap<String, JournalCleared>,
+    /// The commands run last from the palette, the newest first (`views::palette`).
+    pub palette_recent: Vec<String>,
     pub stats: StatsPrefs,
     /// How much time the speed charts show.
     pub charts: ChartPrefs,
@@ -89,14 +99,24 @@ impl JournalCleared {
     }
 }
 
+/// Writes one value of window.json; the rest of it stays.
+fn keep(path: &std::path::Path, key: &str, value: impl serde::Serialize) -> anyhow::Result<()> {
+    bolttorrent_services::update_window_json(path, |m| {
+        m.insert(key.into(), serde_json::json!(value));
+    })
+}
+
 /// Keeps in window.json what was cleared from the torrents' journals (`Prefs::journal_cleared`).
 pub fn save_journal_cleared(
     path: &std::path::Path,
     cleared: &BTreeMap<String, JournalCleared>,
 ) -> anyhow::Result<()> {
-    bolttorrent_services::update_window_json(path, |m| {
-        m.insert("journal_cleared".into(), serde_json::json!(cleared));
-    })
+    keep(path, "journal_cleared", cleared)
+}
+
+/// Keeps in window.json which commands were run last from the palette.
+pub fn save_palette_recent(path: &std::path::Path, keys: &[String]) -> anyhow::Result<()> {
+    keep(path, "palette_recent", keys)
 }
 
 /// What Statistics tells of: everything, only what was sent, or only what was received.
@@ -145,6 +165,8 @@ pub struct StatsPrefs {
     /// The period by its key ("30d"); `None` until one is picked: the page then takes the one
     /// its history fills.
     pub period: Option<String>,
+    /// The award (its key) whose arrival the page has shown: the next one comes with its scene.
+    pub award: Option<String>,
 }
 
 impl StatsPrefs {
@@ -153,6 +175,9 @@ impl StatsPrefs {
             m.insert("stats_flow".into(), self.flow.as_str().into());
             if let Some(period) = &self.period {
                 m.insert("stats_period".into(), period.as_str().into());
+            }
+            if let Some(award) = &self.award {
+                m.insert("stats_award".into(), award.as_str().into());
             }
         })
     }
@@ -164,6 +189,10 @@ pub struct ChartPrefs {
     pub tile: ChartSpan,
     /// Classic's speed tab; `None`: its five minutes.
     pub pane: Option<ChartSpan>,
+    /// The graph at the foot of Classic's sidebar; `None`: its three minutes.
+    pub side: Option<ChartSpan>,
+    /// That tab speaks of all torrents together, not of the one picked.
+    pub pane_all: bool,
 }
 
 impl ChartPrefs {
@@ -174,6 +203,11 @@ impl ChartPrefs {
                 "speed_tab_span".into(),
                 serde_json::json!(self.pane.map(ChartSpan::key)),
             );
+            m.insert(
+                "side_graph_span".into(),
+                serde_json::json!(self.side.map(ChartSpan::key)),
+            );
+            m.insert("speed_tab_all".into(), self.pane_all.into());
         })
     }
 }
@@ -191,6 +225,16 @@ impl LastDownload {
             m.insert("last_download".into(), serde_json::json!(self));
         })
     }
+}
+
+/// Keeps in window.json the folders last chosen by hand (`Prefs::recent_folders`).
+pub fn save_recent_folders(path: &std::path::Path, list: &[String]) -> anyhow::Result<()> {
+    keep(path, "recent_folders", list)
+}
+
+/// Keeps in window.json which way «Создать .torrent» opens (`Prefs::create_for_tracker`).
+pub fn save_create_way(path: &std::path::Path, for_tracker: bool) -> anyhow::Result<()> {
+    keep(path, "create_for_tracker", for_tracker)
 }
 
 /// The network's tab and the torrent selected in it, for the next start
@@ -217,30 +261,45 @@ impl LastOpen {
 
 /// Keeps in window.json whether seeding through a VPN shows (`Prefs::air`).
 pub fn save_air(path: &std::path::Path, on: bool) -> anyhow::Result<()> {
-    bolttorrent_services::update_window_json(path, |m| {
-        m.insert("vpn_seeding".into(), on.into());
-    })
+    keep(path, "vpn_seeding", on)
 }
 
 /// Keeps in window.json the hidden troubles (`Prefs::hidden_fixes`).
 pub fn save_hidden_fixes(path: &std::path::Path, hidden: &[String]) -> anyhow::Result<()> {
+    keep(path, "hidden_troubles", hidden)
+}
+
+/// Keeps in window.json that the next start opens on Statistics (`Prefs::reopen_stats`).
+pub fn save_reopen_stats(path: &std::path::Path, on: bool) -> anyhow::Result<()> {
     bolttorrent_services::update_window_json(path, |m| {
-        m.insert("hidden_troubles".into(), serde_json::json!(hidden));
+        if on {
+            m.insert("reopen_stats".into(), true.into());
+        } else {
+            m.remove("reopen_stats");
+        }
     })
 }
 
 /// Keeps in window.json whether the window is locked (`Prefs::locked`).
 pub fn save_locked(path: &std::path::Path, locked: bool) -> anyhow::Result<()> {
+    keep(path, "locked", locked)
+}
+
+/// Notes in window.json whether the offer to move from qBittorrent was declined
+/// (`Prefs::qb_declined`).
+pub fn save_qb_declined(path: &std::path::Path, declined: bool) -> anyhow::Result<()> {
     bolttorrent_services::update_window_json(path, |m| {
-        m.insert("locked".into(), locked.into());
+        if declined {
+            m.insert("qb_declined".into(), true.into());
+        } else {
+            m.remove("qb_declined");
+        }
     })
 }
 
 /// Notes in window.json that Air's adapter was up once (`Prefs::air_worked`).
 pub fn save_air_worked(path: &std::path::Path) -> anyhow::Result<()> {
-    bolttorrent_services::update_window_json(path, |m| {
-        m.insert("air_worked".into(), true.into());
-    })
+    keep(path, "air_worked", true)
 }
 
 /// The main window's place as GPUI gives it (`Window::window_bounds`: the size it has when not
@@ -322,19 +381,14 @@ pub fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("bolttorrent").join("window.json"))
 }
 
-/// The language until one is chosen: on a Mac, which has no installer to ask, the system's.
+/// The language until one is chosen: the system's, if BoltTorrent speaks it well enough. English
+/// where nobody is asked (the demo, the tests).
 fn first_lang() -> Lang {
+    #[cfg(all(windows, not(test)))]
+    return Lang::of_system(bolttorrent_lang::windows_languages());
     #[cfg(all(target_os = "macos", not(test)))]
-    if crate::sys::speaks_russian() {
-        return Lang::Ru;
-    }
-    #[cfg(target_family = "wasm")]
-    if web_sys::window()
-        .and_then(|w| w.navigator().language())
-        .is_some_and(|l| l.starts_with("ru"))
-    {
-        return Lang::Ru;
-    }
+    return Lang::of_system(crate::sys::languages());
+    #[allow(unreachable_code)]
     Lang::default()
 }
 
@@ -388,11 +442,23 @@ impl Prefs {
                 .get("air_worked")
                 .and_then(Value::as_bool)
                 .unwrap_or_default(),
+            qb_declined: m
+                .get("qb_declined")
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
             remember_download_folder,
             last_download: if remember_download_folder == Some(false) {
                 None
             } else {
                 object_key(&m, "last_download")
+            },
+            recent_folders: if remember_download_folder == Some(false) {
+                Vec::new()
+            } else {
+                let mut list: Vec<String> = object_key(&m, "recent_folders");
+                list.retain(|f| !f.trim().is_empty());
+                list.truncate(crate::model_folders::RECENT);
+                list
             },
             last: LastOpen {
                 // A file from before the one list kept the tab of the two: the one list opens
@@ -404,19 +470,25 @@ impl Prefs {
                     .filter(|h| !h.is_empty())
                     .map(str::to_owned),
             },
+            create_for_tracker: m.get("create_for_tracker").and_then(Value::as_bool),
             locked: m.get("locked").and_then(Value::as_bool).unwrap_or_default(),
+            reopen_stats: m.get("reopen_stats").and_then(Value::as_bool).unwrap_or_default(),
             air: m.get("vpn_seeding").and_then(Value::as_bool),
             hidden_fixes: object_key(&m, "hidden_troubles"),
             journal_cleared: object_key(&m, "journal_cleared"),
+            palette_recent: object_key(&m, "palette_recent"),
             stats: StatsPrefs {
                 flow: key("stats_flow").and_then(Flow::parse).unwrap_or_default(),
                 period: key("stats_period").map(str::to_owned),
+                award: key("stats_award").map(str::to_owned),
             },
             charts: ChartPrefs {
                 tile: key("chart_span")
                     .and_then(ChartSpan::parse)
                     .unwrap_or_default(),
                 pane: key("speed_tab_span").and_then(ChartSpan::parse),
+                side: key("side_graph_span").and_then(ChartSpan::parse),
+                pane_all: m.get("speed_tab_all").and_then(Value::as_bool).unwrap_or_default(),
             },
         }
     }
@@ -425,7 +497,8 @@ impl Prefs {
         self.remember_download_folder.unwrap_or(true)
     }
 
-    /// Save both keys together. Only Undo supplies a folder when turning this back on.
+    /// Save both keys together. Only Undo supplies a folder when turning this back on. Off, the
+    /// recent folders go too: nothing of where downloads went is kept.
     pub fn set_remember_download_folder(
         &mut self,
         enabled: bool,
@@ -441,10 +514,16 @@ impl Prefs {
                 } else {
                     m.remove("last_download");
                 }
+                if !enabled {
+                    m.remove("recent_folders");
+                }
             })?;
         }
         self.remember_download_folder = Some(enabled);
         self.last_download = last;
+        if !enabled {
+            self.recent_folders.clear();
+        }
         Ok(())
     }
 
@@ -473,10 +552,14 @@ impl Prefs {
         self.air_worked = false;
         self.last = LastOpen::default();
         self.last_download = None;
+        self.recent_folders.clear();
+        self.create_for_tracker = None;
         self.locked = false;
+        self.reopen_stats = false;
         self.air = None;
         self.hidden_fixes.clear();
         self.journal_cleared.clear();
+        self.palette_recent.clear();
         self.stats = StatsPrefs::default();
         self.charts = ChartPrefs::default();
     }
@@ -497,7 +580,7 @@ impl Prefs {
         match std::fs::read_to_string(&path) {
             Ok(text) => Prefs::from_json(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let p = Prefs::default();
+                let p = Prefs { lang: first_lang(), ..Prefs::default() };
                 if let Err(e) = p.save_to(Some(&path)) {
                     eprintln!("Could not create {}: {e:#}", path.display());
                 }
@@ -724,6 +807,26 @@ mod tests {
     }
 
     #[test]
+    fn the_recent_folders_survive_a_restart_and_go_with_the_setting() {
+        let dir = std::env::temp_dir().join(format!("sb-recent-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("window.json");
+        std::fs::write(&file, r#"{"download_dir":"base","kept":7}"#).unwrap();
+        // An older file has none of them, and a spoilt one costs only itself.
+        assert!(Prefs::load_from(Some(&file)).recent_folders.is_empty());
+        assert!(Prefs::from_json(r#"{"recent_folders":"E:"}"#).recent_folders.is_empty());
+        let list = ["films".to_owned(), "series".to_owned()];
+        save_recent_folders(&file, &list).unwrap();
+        let mut prefs = Prefs::load_from(Some(&file));
+        assert_eq!(prefs.recent_folders, list);
+        prefs.set_remember_download_folder(false, None, Some(&file)).unwrap();
+        assert!(prefs.recent_folders.is_empty());
+        let saved = object(Some(&std::fs::read_to_string(&file).unwrap()));
+        assert!(!saved.contains_key("recent_folders") && saved["kept"] == 7);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_failed_folder_setting_write_keeps_the_previous_choice() {
         let dir = std::env::temp_dir().join(format!("sb-remember-fail-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -787,12 +890,22 @@ mod tests {
         assert_eq!(p.lang, Lang::Ru, "the other keys stay");
         assert!(text.contains("download_dir"));
         save_locked(&file, true).unwrap();
+        save_reopen_stats(&file, true).unwrap();
+        assert!(Prefs::load_from(Some(&file)).reopen_stats);
+        save_reopen_stats(&file, false).unwrap();
+        assert!(!Prefs::load_from(Some(&file)).reopen_stats);
         p = Prefs::from_json(&std::fs::read_to_string(&file).unwrap());
         assert!(p.locked && p.last == last);
         assert_eq!(p.air, None);
         save_air(&file, true).unwrap();
         let on = Prefs::from_json(&std::fs::read_to_string(&file).unwrap());
         assert_eq!(on.air, Some(true));
+        let declined = || Prefs::from_json(&std::fs::read_to_string(&file).unwrap()).qb_declined;
+        assert!(!declined());
+        save_qb_declined(&file, true).unwrap();
+        assert!(declined(), "the offer of qBittorrent stays closed after a restart");
+        save_qb_declined(&file, false).unwrap();
+        assert!(!declined());
         p.forget_use();
         assert!(!p.locked, "the demo is never locked by the user's lock");
         assert!(!p.air_worked && p.last == LastOpen::default());
@@ -812,6 +925,7 @@ mod tests {
             let stats = StatsPrefs {
                 flow,
                 period: Some("7d".into()),
+                award: Some("ratio_5".into()),
             };
             stats.save_to(&file).unwrap();
             let text = std::fs::read_to_string(&file).unwrap();

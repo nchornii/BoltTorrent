@@ -7,7 +7,10 @@
 //! are (the moves go through `move_storage`, which refuses Air; removal with files is refused
 //! for Air before it gets here).
 
-use super::*;
+use super::{
+    trackers::parse_tracker_url,
+    *,
+};
 use crate::adding::{self, AddingSettings, ContentLayout, Filed, RemoveMode, StopCondition, TmmChange};
 
 /// Work on completed downloads collected under the store's lock, done on the next tick.
@@ -122,10 +125,7 @@ fn places(seed: &Seed, meta: &Arc<Metainfo>) -> Vec<(PathBuf, Arc<Metainfo>)> {
 impl Engine {
     /// Replaces qBittorrent's adding options (Settings → Downloads). The download folder kept
     /// for automatic mode is not part of it: `set_save_path` keeps that one.
-    pub fn set_adding(
-        &self,
-        adding: AddingSettings,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
+    pub fn set_adding(&self, adding: AddingSettings) -> Answer<()> {
         self.update_settings(move |settings| {
             let mut adding = clean_adding(adding)?;
             adding.save_path = settings.adding.save_path.clone();
@@ -136,24 +136,15 @@ impl Engine {
 
     /// The window's download folder, where downloads in automatic mode without a category
     /// folder go. When it changes, those downloads follow `on_save_path_change`.
-    pub fn set_save_path(
-        &self,
-        path: Option<PathBuf>,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.set_save_path(path).await })
+    pub fn set_save_path(&self, path: Option<PathBuf>) -> Answer<()> {
+        self.run(|sh| async move { sh.set_save_path(path).await })
     }
 
     /// Automatic torrent management of one download: on, its files move to the folder of its
     /// category (or the download folder); off, they stay where they are.
-    pub fn set_auto_tmm(
-        &self,
-        hash: &str,
-        on: bool,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn set_auto_tmm(&self, hash: &str, on: bool) -> Answer<()> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.set_auto_tmm(&hash, on).await })
+        self.run(|sh| async move { sh.set_auto_tmm(&hash, on).await })
     }
 }
 
@@ -372,7 +363,7 @@ impl Shared {
             if existing.kind != Kind::Intake || req.kind != Kind::Intake {
                 return Ok(None);
             }
-            store.settings.adding.merge_trackers
+            req.opts.merge_trackers.unwrap_or(store.settings.adding.merge_trackers)
         };
         if !merge {
             return Ok(None);
@@ -386,8 +377,7 @@ impl Shared {
         if let Source::Magnet(link) = &req.source {
             urls.extend(magnet_trackers(link));
         }
-        let _guard = self.op_lock.lock().await;
-        ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
+        let _guard = self.lock_open().await?;
         let seed = self.seed(&hash)?;
         ensure!(
             seed.kind == Kind::Intake,
@@ -453,14 +443,12 @@ impl Shared {
         if seed.kind != Kind::Intake {
             return;
         }
-        let Some(have) = have else {
-            // Piece data of an earlier download of it, removed while Intake was not running,
-            // says nothing of this one.
-            if let Err(e) = self.forget_pieces(Kind::Intake, &seed.info_hash).await {
-                tracing::warn!("\"{}\": {e:#}", seed.shown_name());
-            }
-            return;
-        };
+        // Piece data of an earlier download of it, removed while Intake was not running, says nothing
+        // of this one.
+        if let Err(e) = self.forget_pieces(Kind::Intake, &seed.info_hash).await {
+            tracing::warn!("\"{}\": {e:#}", seed.shown_name());
+        }
+        let Some(have) = have else { return };
         let from = if plan.have.is_some() { "the pieces brought over" } else { "every piece" };
         match self.save_pieces(session, id, have).await {
             Ok(()) => tracing::info!(
@@ -617,7 +605,14 @@ impl Shared {
         self: &Arc<Self>,
         edits: Vec<TorrentMeta>,
     ) -> anyhow::Result<Batch> {
+        let (directs, edits): (Vec<_>, Vec<_>) =
+            edits.into_iter().partition(|e| self.directs.has(&e.hash));
+        let filed = self.set_direct_meta(directs);
+        if edits.is_empty() {
+            return Ok(filed);
+        }
         let (mut batch, moved) = self.set_meta_many(edits).await?;
+        batch.join(filed);
         let policy = self.store.lock().settings.adding.on_category_change;
         for (hash, category) in moved {
             let follows = self.seed(&hash).is_ok_and(|seed| {
@@ -639,6 +634,11 @@ impl Shared {
     ) -> anyhow::Result<()> {
         let before = self.auto_folders();
         self.set_categories(categories, &[]).await?;
+        let left: HashSet<String> = {
+            let store = self.store.lock();
+            store.settings.categories.iter().map(|c| c.name.clone()).collect()
+        };
+        self.refile_directs(|_, c| c.filter(|c| left.contains(c)));
         let policy = self.store.lock().settings.adding.on_category_folder_change;
         self.follow_changed(before, policy).await
     }
@@ -651,6 +651,9 @@ impl Shared {
         filed: Vec<Filed>,
     ) -> anyhow::Result<()> {
         self.set_categories(categories, &filed).await?;
+        self.refile_directs(|id, c| {
+            filed.iter().find(|f| f.info_hash == id).map(|f| f.category.clone()).or(c)
+        });
         let mut first_error = None;
         for f in filed.iter().filter(|f| f.auto_tmm) {
             let there = self
@@ -700,6 +703,12 @@ impl Shared {
                 return Err(e);
             }
         }
+        self.refile_directs(|_, c| {
+            c.map(|mut c| {
+                adding::rename_in(&mut c, from, to);
+                c
+            })
+        });
         self.publish();
         // A category without a folder of its own can be named by its folder ("Films/Old").
         let policy = self.store.lock().settings.adding.on_category_folder_change;

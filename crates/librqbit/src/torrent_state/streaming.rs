@@ -51,10 +51,20 @@ impl StreamState {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+}
+
+impl Default for TorrentStreams {
+    fn default() -> Self {
+        Self {
+            next_stream_id: Default::default(),
+            // BoltTorrent: for the few players of one torrent. By itself dashmap makes four parts for
+            // each processor, 16 KB on a computer of 32, and every running torrent has this map.
+            streams: DashMap::with_shard_amount(2),
+        }
+    }
 }
 
 impl TorrentStreams {
@@ -190,7 +200,9 @@ impl AsyncRead for FileStream {
         // if the piece is not there, register to wake when it is
         // check if we have the piece for real
         let have = poll_try_io!(self.torrent.with_chunk_tracker(|ct| {
-            let have = ct.get_have_pieces().as_slice()[current.id.get() as usize];
+            // Issue #54: this file's part of a border piece is here, although the piece is not.
+            let have = ct.get_have_pieces().as_slice()[current.id.get() as usize]
+                || ct.whole_parts(current.id).contains(&self.file_id);
             if !have {
                 self.streams
                     .register_waker(self.stream_id, cx.waker().clone());

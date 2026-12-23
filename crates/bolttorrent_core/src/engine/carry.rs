@@ -26,8 +26,9 @@ use librqbit::TorrentLayout;
 
 /// The settings that belong to this computer or to the moment: never in a copy, never taken from
 /// one. The categories travel by themselves (`Engine::set_categories`).
-pub const OWN_SETTINGS: [&str; 8] = [
+pub const OWN_SETTINGS: [&str; 9] = [
     "air_adapter",
+    "air_vpns",
     "intake_adapter",
     "air_port",
     "intake_port",
@@ -145,6 +146,7 @@ pub fn settings_in(
 /// `next` with what belongs to this computer taken from `here`.
 fn keep_own(mut next: EngineSettings, here: &EngineSettings) -> EngineSettings {
     next.air_adapter.clone_from(&here.air_adapter);
+    next.air_vpns.clone_from(&here.air_vpns);
     next.intake_adapter.clone_from(&here.intake_adapter);
     next.air_port = here.air_port;
     next.intake_port = here.intake_port;
@@ -280,6 +282,7 @@ impl Returning {
             seed.renames.clear();
             seed.high_files.clear();
             seed.deleted_files.clear();
+            seed.parts = None;
             seed.queue_pos = 0;
         }
         if !seed.deleted_files.is_empty() {
@@ -295,6 +298,13 @@ impl Returning {
         }
         let known: BTreeSet<usize> = meta.files.iter().map(|f| f.index).collect();
         seed.high_files.retain(|i| known.contains(i));
+        seed.parts = seed.parts.take().filter(|p| p.folder.is_absolute());
+        let rules = seed.name_rules();
+        if let Some(parts) = &mut seed.parts {
+            // The bytes it says a small file has are those of this torrent, or it says nothing.
+            let layout = TorrentLayout::of(torrent.clone().into(), rules)?;
+            parts.files.retain(|i, ends| known.contains(i) && *ends == layout.kept_ends(*i));
+        }
         for (index, path) in &seed.renames {
             ensure!(
                 known.contains(index)
@@ -308,6 +318,8 @@ impl Returning {
         seed.set_pause_reason(Some(PauseReason::Manual));
         seed.forced = false;
         seed.stop_when_checked = false;
+        // Asked for over there, where the files were missing.
+        seed.fetch_again = false;
         // No bitfield comes with it: a full check reads its pieces.
         seed.marked_complete = false;
         // No file moves because of a copy.
@@ -450,22 +462,24 @@ pub struct Restored {
     pub failed: Vec<(String, String)>,
 }
 
-/// Whose file each name is, for torrents of a copy: the list's as it was when the first of them
-/// came, and theirs.
-struct Taken {
+/// Whose file each name is, for torrents that come into the list together (those of a copy, those
+/// brought back): the list's as it was when the first of them came, and theirs. The disk is asked
+/// about the list's folders once, not once for each that comes.
+pub(super) struct Taken {
     /// The torrents counted in.
-    known: HashSet<String>,
+    pub(super) known: HashSet<String>,
     air: HashMap<PathBuf, String>,
     air_before: Arc<paths::Owned>,
     downloads: HashMap<PathBuf, String>,
-    keys: FolderKeys,
+    /// Folders of downloads whose .torrent cannot be read: everything in them counts as theirs.
+    unread: Vec<(PathBuf, String)>,
 }
 
 impl Taken {
-    /// Why `one` cannot be in the list with its files where they are; else its names are taken.
-    fn take(&mut self, one: &Returning) -> anyhow::Result<()> {
-        let names = one.names(&mut self.keys);
-        let download = one.seed.kind == Kind::Intake;
+    /// Why `seed` cannot be in the list with its files under these `names` (`paths::names_of_seed`);
+    /// else they are taken.
+    pub(super) fn take(&mut self, seed: &Seed, names: Vec<PathBuf>) -> anyhow::Result<()> {
+        let download = seed.kind == Kind::Intake;
         for name in &names {
             let air = self
                 .air_before
@@ -475,12 +489,13 @@ impl Taken {
             if let Some(owner) = air {
                 bail!("{} is a file Air seeds ({owner})", name.display());
             }
-            if let Some(owner) = self.downloads.get(name) {
+            let folder = || self.unread.iter().find(|(folder, _)| name.starts_with(folder));
+            if let Some(owner) = self.downloads.get(name).or_else(|| Some(&folder()?.1)) {
                 bail!("{} is a file of the download \"{owner}\"", name.display());
             }
         }
         let list = if download { &mut self.downloads } else { &mut self.air };
-        list.extend(names.into_iter().map(|n| (n, one.seed.shown_name().to_owned())));
+        list.extend(names.into_iter().map(|n| (n, seed.shown_name().to_owned())));
         Ok(())
     }
 }
@@ -496,32 +511,20 @@ impl Engine {
     /// whose own settings changed starts again.
     ///
     /// The blocklist is not loaded here: `set_engine_options` loads one before it is kept.
-    pub fn replace_settings(
-        &self,
-        next: EngineSettings,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        let (tell, before) = std::sync::mpsc::sync_channel(1);
-        let update = checked(next).map(|next| {
-            self.update_settings(move |s| {
-                let mut next = keep_own(next, s);
-                next.blocklist.clone_from(&s.blocklist);
-                let _ = tell.send(s.clone());
-                *s = next;
-                Ok(())
-            })
-        });
-        let handle = self.handle.clone();
-        async move {
-            update?.await?;
-            let Ok(before) = before.try_recv() else {
-                return Ok(());
-            };
-            handle
-                .spawn(async move { sh.settings_replaced(&before).await })
-                .await
-                .map_err(|e| anyhow!("Internal error: {e}"))
-        }
+    pub fn replace_settings(&self, next: EngineSettings) -> Answer<()> {
+        self.run(|sh| async move {
+            let next = checked(next)?;
+            let before = sh
+                .update_settings(|s| {
+                    let mut next = keep_own(next, s);
+                    next.blocklist.clone_from(&s.blocklist);
+                    *s = next;
+                    Ok(())
+                })
+                .await?;
+            sh.settings_replaced(&before).await;
+            Ok(())
+        })
     }
 
     /// The torrents of the list as they are kept, for a copy.
@@ -531,12 +534,8 @@ impl Engine {
 
     /// Puts torrents of a copy into the list, stopped, after the ones there are. Each is taken or
     /// refused by itself: one whose files are Air's or another download's is refused.
-    pub fn restore(
-        &self,
-        list: Vec<Returning>,
-    ) -> impl Future<Output = anyhow::Result<Restored>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
-        self.on_rt(async move { sh.restore(list).await })
+    pub fn restore(&self, list: Vec<Returning>) -> Answer<Restored> {
+        self.run(|sh| async move { sh.restore(list).await })
     }
 }
 
@@ -578,15 +577,15 @@ impl Shared {
         list.sort_by_key(|r| (r.seed.kind == Kind::Intake, r.seed.queue_pos));
         let mut out = Restored::default();
         let mut taken: Option<Taken> = None;
+        let mut keys = FolderKeys::default();
         let mut downloads: HashSet<String> = HashSet::new();
         let mut list = list.into_iter().peekable();
         while list.peek().is_some() {
             let batch: Vec<Returning> = list.by_ref().take(BATCH).collect();
-            let guard = self.op_lock.lock().await;
-            ensure!(!self.shutdown.is_cancelled(), "Engine stopped");
+            let guard = self.lock_open().await?;
             let names: Vec<String> =
                 batch.iter().map(|r| r.seed.shown_name().to_owned()).collect();
-            let seeds = match self.restore_batch(batch, &mut taken, &mut out).await {
+            let seeds = match self.restore_batch(batch, &mut taken, &mut keys, &mut out).await {
                 Ok(seeds) => seeds,
                 Err(e) => {
                     // The list cannot be saved: what is in it already stays, the rest is told.
@@ -629,36 +628,58 @@ impl Shared {
         Ok(out)
     }
 
+    /// Whose files are where, for the list as it is: `last`, unless a torrent was added or removed
+    /// since. Asks the disk; call with `op_lock` held.
+    pub(super) fn taken_now<'a>(&self, last: &'a mut Option<Taken>) -> &'a mut Taken {
+        let seeds = self.store.lock().seeds.clone();
+        let listed: HashSet<String> = seeds.iter().map(|s| s.info_hash.clone()).collect();
+        if last.as_ref().is_some_and(|t| t.known != listed) {
+            *last = None;
+        }
+        last.get_or_insert_with(|| {
+            let moving = self.moving.lock().clone();
+            let mut taken = Taken {
+                known: listed,
+                air: HashMap::new(),
+                air_before: self.air_files_now(),
+                downloads: HashMap::new(),
+                unread: Vec::new(),
+            };
+            for seed in seeds.iter().filter(|s| s.kind == Kind::Intake) {
+                let name = seed.shown_name();
+                // One being moved has its files in both folders.
+                let there = moving.get(&seed.info_hash).map(|folder| Seed {
+                    folder: folder.clone(),
+                    split: None,
+                    ..seed.clone()
+                });
+                for seed in std::iter::once(seed).chain(&there) {
+                    match self.metainfo(&seed.info_hash) {
+                        Ok(meta) => match paths::names_of_seed(seed, &meta) {
+                            Ok(names) => taken.downloads.extend(names.into_iter().map(|n| (n, name.to_owned()))),
+                            // Its row tells of a folder that cannot be looked at.
+                            Err(e) => tracing::debug!("\"{name}\": {e:#}"),
+                        },
+                        Err(_) => {
+                            let folder = path_key(&seed.folder);
+                            taken.unread.extend(folder.ok().map(|f| (f, name.to_owned())));
+                        }
+                    }
+                }
+            }
+            taken
+        })
+    }
+
     /// Puts one batch into the list and saves it, with `op_lock` held. Returns the ones taken.
     async fn restore_batch(
         &self,
         batch: Vec<Returning>,
         taken: &mut Option<Taken>,
+        keys: &mut FolderKeys,
         out: &mut Restored,
     ) -> anyhow::Result<Vec<Seed>> {
-        let listed: HashSet<String> =
-            self.store.lock().seeds.iter().map(|s| s.info_hash.clone()).collect();
-        // Looked up once: only a torrent added or removed meanwhile changes it.
-        if taken.as_ref().is_none_or(|t| t.known != listed) {
-            let shown: HashMap<String, String> = {
-                let store = self.store.lock();
-                let of = |s: &Seed| (s.info_hash.clone(), s.shown_name().to_owned());
-                store.seeds.iter().map(of).collect()
-            };
-            let downloads = self.names_of_downloads().into_iter();
-            *taken = Some(Taken {
-                known: listed,
-                air: HashMap::new(),
-                air_before: self.air_files_now(),
-                downloads: downloads
-                    .map(|(path, hash)| (path, shown.get(&hash).cloned().unwrap_or(hash)))
-                    .collect(),
-                keys: FolderKeys::default(),
-            });
-        }
-        let Some(taken) = taken else {
-            return Ok(Vec::new());
-        };
+        let taken = self.taken_now(taken);
         let now = unix_now();
         let mut coming: Vec<(Seed, Arc<Metainfo>)> = Vec::new();
         for mut one in batch {
@@ -666,7 +687,7 @@ impl Shared {
                 out.here += 1;
                 continue;
             }
-            match self.prepare_return(&mut one, taken).await {
+            match self.prepare_return(&mut one, taken, keys).await {
                 Ok(seed) => {
                     taken.known.insert(seed.info_hash.clone());
                     coming.push((seed, one.meta));
@@ -732,11 +753,13 @@ impl Shared {
         &self,
         one: &mut Returning,
         taken: &mut Taken,
+        keys: &mut FolderKeys,
     ) -> anyhow::Result<Seed> {
         one.settle_deleted()?;
         let hash = &one.seed.info_hash;
         self.ensure_not_deleting(&one.seed.folder, &one.meta)?;
-        taken.take(one)?;
+        taken.take(&one.seed, one.names(keys))?;
+        self.let_go_for(&one.seed);
         // Of a torrent removed here before, perhaps: nothing of it says what is on the disk now.
         self.forget_pieces(one.seed.kind, hash).await?;
         let file = self.data_dir.join("torrents").join(format!("{hash}.torrent"));

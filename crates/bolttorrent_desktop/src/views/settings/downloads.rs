@@ -14,9 +14,10 @@ use gpui_kit::{
 };
 
 use super::{Key, Num, SettingsView, carry, defaults, help::Term, ui};
+use crate::theme::Words as _;
 use crate::{
     api::{
-        AddingSettings, AppSettings, ContentLayout, EngineSettings, RemoveMode, StopCondition,
+        AddingSettings, AfterDone, AppSettings, ContentLayout, EngineSettings, RemoveMode, StopCondition,
         TmmChange,
     },
     i18n::L,
@@ -25,7 +26,7 @@ use crate::{
 
 /// What the settings search finds this section by (pages without rows; kept for the older
 /// section match).
-pub(super) const DOWNLOADS_KEYWORDS: &str = "add dialog paused stopped stop condition queue top duplicate merge trackers content layout subfolder excluded names extension automatic torrent management tmm category relocate recheck completion copy torrent recycle bin trash delete remove folder folders watch categories move incomplete unfinished .!qb one by one preallocate disk space добавление окно пауза остановить очередь первой повторное трекеры объединить раскладка подпапка исключённые имена расширение автоуправление категория перенос проверка завершение копия корзина удаление папка автопапки категории недокачанные незавершённые по одному место диск";
+pub(super) const DOWNLOADS_KEYWORDS: &str = "when downloads finish quit exit shutdown sleep add dialog paused stopped stop condition queue top duplicate merge trackers content layout subfolder excluded names extension automatic torrent management tmm category relocate recheck completion copy torrent recycle bin trash delete remove folder folders watch categories move incomplete unfinished .!qb one by one preallocate disk space добавление окно пауза остановить очередь первой повторное трекеры объединить раскладка подпапка исключённые имена расширение автоуправление категория перенос проверка завершение копия корзина удаление папка автопапки категории недокачанные незавершённые по одному место диск когда всё скачается выйти закрыть выключить сон";
 
 /// The box of excluded names, made the first time the section is drawn.
 #[derive(Default)]
@@ -52,7 +53,7 @@ impl SettingsView {
         if before == enabled {
             return;
         }
-        let last = prefs.last_download.clone();
+        let (last, recent) = (prefs.last_download.clone(), prefs.recent_folders.clone());
         if self.model.update(cx, |m, cx| {
             m.set_remember_download_folder(enabled, None, cx)
         }) {
@@ -60,6 +61,7 @@ impl SettingsView {
                 move |this, cx| {
                     this.model.update(cx, |m, cx| {
                         m.set_remember_download_folder(before, last, cx);
+                        m.set_recent_folders(recent, cx);
                     });
                 },
                 cx,
@@ -115,16 +117,7 @@ impl SettingsView {
         let default = *flag(&mut defaults::engine().adding.clone());
         ui::switch_row(id, on, title.to_owned(), p, window, cx)
             .hint(hint.to_owned())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.save_adding(cx, |a| {
-                    let f = flag(a);
-                    *f = !*f;
-                })
-            }))
-            .changed(
-                on != default,
-                cx.listener(move |this, _, _, cx| this.save_adding(cx, |a| *flag(a) = default)),
-            )
+            .flips(on, default, cx, move |this, cx, to| this.save_adding(cx, |a| to(flag(a))))
     }
 
     /// A choice among adding options as a row, with its changed mark against the real default
@@ -247,15 +240,17 @@ impl SettingsView {
             cx,
         );
         let remember = self.model.read(cx).prefs.remembers_download_folder();
-        let remember_folder = ui::check_row(
+        let remember_folder = ui::switch_row(
             "set-dl-remember-folder",
             remember,
-            L("Remember last download folder", "Запоминать последнюю папку загрузки"),
+            L("Remember folder", "Запоминать папку"),
             p,
+            window,
+            cx,
         )
         .hint(L(
-            "Reuse the last folder you chose in Add Torrent and Add Links. Turning this off forgets the saved folder.",
-            "Использовать последнюю выбранную папку при добавлении торрентов и ссылок. При отключении выбор сбрасывается.",
+            "A new torrent is offered the folder you chose last time. Off: the download folder.",
+            "Новому торренту предлагается папка, которую вы выбрали в\u{a0}прошлый раз. Выключено: папка загрузок",
         ))
         .keywords("save path destination путь сохранения")
         .on_click(cx.listener(move |this, _, _, cx| this.remember_download_folder(!remember, cx)))
@@ -297,13 +292,7 @@ impl SettingsView {
             "Pauses downloads when their drive has less free space than the minimum.",
             "Ставит загрузки на паузу, когда на их диске остаётся меньше минимума",
         ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.edit_app(cx, |a| a.disk_guard = !a.disk_guard)
-        }))
-        .changed(
-            app.disk_guard != defaults::DISK_GUARD,
-            cx.listener(|this, _, _, cx| this.edit_app(cx, |a| a.disk_guard = defaults::DISK_GUARD)),
-        );
+        .flips(app.disk_guard, defaults::DISK_GUARD, cx, |this, cx, to| this.edit_app(cx, |a| to(&mut a.disk_guard)));
         let min_free = self.num_row(
             Num::new(
                 Key::DiskGuardMinGb,
@@ -333,6 +322,41 @@ impl SettingsView {
             .row(move_to)
             .row(guard)
             .row(min_free);
+
+        // ---- when everything is downloaded ---------------------------------------------------
+        // Issue #41: the same choice as in the queue tile and Classic's Tools menu, where the
+        // person who asked for it did not find it.
+        let after = ui::choice(
+            "set-dl-after",
+            &[
+                (AfterDone::Nothing, L("Do nothing", "Ничего")),
+                (AfterDone::Sleep, L("Sleep", "Сон")),
+                (AfterDone::Shutdown, L("Shut down", "Выключить компьютер")),
+                (AfterDone::Quit, L("Quit BoltTorrent", "Выйти из BoltTorrent")),
+            ],
+            app.after_done,
+            p,
+            |v| Box::new(cx.listener(move |this, _, _, cx| this.edit_app(cx, |a| a.after_done = v))),
+        );
+        let after = ui::Row::new("set-dl-after-row", L("When downloads finish", "Когда всё скачается"))
+            .hint(L(
+                "Works once, then goes back to “Do nothing”. You get a minute to cancel. Downloads you paused yourself are not waited for.",
+                "Сработает один раз и вернётся на «Ничего». За минуту до этого можно отменить. Загрузки, которые вы сами поставили на паузу, не в\u{a0}счёт",
+            ))
+            .keywords("exit close quit app shutdown power off auto-shutdown sleep queue done all finished выход закрыть программу завершить выключение сон очередь всё готово")
+            .control(after)
+            .changed(
+                app.after_done != AfterDone::Nothing,
+                cx.listener(|this, _, _, cx| this.edit_app(cx, |a| a.after_done = AfterDone::Nothing)),
+            );
+        let finish = ui::Group::new(L("After downloading", "После загрузки"))
+            .intake(self.air_on(cx))
+            .icon("power")
+            .about(L(
+                "What the computer and BoltTorrent do once the whole queue is downloaded",
+                "Что делать компьютеру и BoltTorrent, когда скачается вся очередь",
+            ))
+            .row(after);
 
         // ---- while downloading --------------------------------------------------------------
         let air = self.air_on(cx);
@@ -370,8 +394,8 @@ impl SettingsView {
             "set-dl-paused",
             L("Add paused", "Добавлять на паузе"),
             L(
-                "A new download waits until you start it. Also for watch folders, links and the local API.",
-                "Новая загрузка ждёт, пока вы её запустите. Касается и папок слежения, ссылок, локального API",
+                "A new download waits until you start it, from a watch folder or a link too.",
+                "Новая загрузка ждёт, пока вы её запустите, даже из папки слежения или по ссылке",
             ),
             |a| &mut a.start_paused,
             &a,
@@ -465,8 +489,8 @@ impl SettingsView {
             L("Files to skip", "Какие файлы пропускать"),
         )
         .hint(L(
-            "One mask a line: * any text, ? one character, [a-z] a range. Such a file is not downloaded; the add dialog shows it unticked. Saved when you leave the box.",
-            "По маске в\u{a0}строке: *\u{a0}— любой текст, ?\u{a0}— один символ, [a-z]\u{a0}— диапазон. Такие файлы не скачиваются, в\u{a0}окне добавления они без галочки. Сохраняется, когда уходите из поля.",
+            "One mask a line, such as *.txt: * stands for any text, ? for one character, [a-z] for a range. Such a file is not downloaded; the add dialog shows it unticked. Saved when you leave the box.",
+            "По маске в строке, например *.txt: звёздочка заменяет любой текст, ? один символ, [a-z] диапазон. Такие файлы не скачиваются, в окне добавления они без галочки. Сохраняется, когда уходите из поля.",
         ))
         .keywords("mask masks маска маски")
         .help(Term::Masks)
@@ -477,8 +501,7 @@ impl SettingsView {
                     .appearance(false)
                     .bordered(false)
                     .font_family(theme::font_mono())
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(18.))
+                    .text(12., 18.)
                     .h(px(4. * f32::from(theme::fs(18.)) + 8.)),
             ),
         )
@@ -496,7 +519,7 @@ impl SettingsView {
             window,
             cx,
         );
-        let files = ui::Group::new(L("Where the files go", "Куда ложатся файлы"))
+        let files = ui::Group::new(L("Layout and skipped files", "Раскладка и пропуск файлов"))
             .icon("folder-tree")
             .about(L(
                 "Which folders to make and which files to skip",
@@ -638,13 +661,16 @@ impl SettingsView {
             p,
             cx,
         );
+        let motw = self.motw_row(s, p, window, cx);
         let copies = ui::Group::new(L("Copies and checks", "Копии и проверки"))
             .icon("copy-check")
             .about(L(
-                "A check after downloading and copies of .torrent files",
-                "Проверка после загрузки и копии файлов .torrent",
+                "A check after downloading, copies of .torrent files and the mark for Windows",
+                "Проверка после загрузки, копии файлов .torrent и пометка для Windows",
             ))
-            .rows([recheck, copy_added, copy_done]);
+            .rows([recheck, copy_added, copy_done])
+            // Nothing on Linux reads such a mark.
+            .rows((!cfg!(target_os = "linux")).then_some(motw));
 
         // ---- removing ------------------------------------------------------------------------
         let remove = self.adding_choice(
@@ -667,27 +693,24 @@ impl SettingsView {
         let removing = ui::Group::new(L("Removing", "Удаление"))
             .icon("eraser")
             .about(L(
-                "What “Remove with files” does. Only a download's own files go",
-                "Что делает команда «Удалить с файлами». Посторонние файлы в папке она не трогает",
+                "What “Delete the files too” does. Only a download's own files go",
+                "Что делает галочка «Удалить и файлы». Посторонние файлы в папке она не трогает",
             ))
             .row(remove);
 
         // By how often people need them: folders, adding and categories first; the
-        // automatic management last. qBittorrent's torrents are there only until they are
-        // brought over. (Built in this order: the page's table of contents keeps it.)
-        let first = [storage.build(p), adding.build(p)];
+        // automatic management last.
         div()
-            .flex()
-            .flex_col()
-            .children(first)
-            .children(self.qb_group(p, cx))
+            .col()
+            .child(storage.build(p))
+            .child(finish.build(p))
+            .child(adding.build(p))
             .child(categories.build(p))
             .child(watched.build(p))
             .child(files.build(p))
             .child(unfinished.build(p))
             .child(copies.build(p))
-            // A server has no Recycle Bin to choose.
-            .children((!cfg!(target_family = "wasm")).then(|| removing.build(p)))
+            .child(removing.build(p))
             .child(management.build(p))
     }
 }

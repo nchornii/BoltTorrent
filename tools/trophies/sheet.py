@@ -2,6 +2,9 @@
 
     py -3.12 sheet.py OUT.png key [key ...]          one row of frames for each
     py -3.12 sheet.py --grid OUT.png                 the first frame of all, large and at the window's size
+    py -3.12 sheet.py --film OUT.png key [@a @b]     one trophy: 24 frames in reading order, from the resting one
+                                                     (or the frames from a to b, to look at one move closely)
+                                                     key:in is how it comes, if it is drawn in two acts
 """
 import os
 import sys
@@ -12,6 +15,7 @@ from rlottie_python import LottieAnimation
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import art  # noqa: E402
+from kit import END  # noqa: E402
 
 DARK, LIGHT = (24, 24, 26), (244, 242, 236)
 
@@ -44,7 +48,7 @@ def strip(out, keys, size=256, n=8):
 
 
 def big(out, keys, at=(0,), size=512, cols=3):
-    made = [(k, art.build(k)) for k in keys]
+    made = [(k, art.build(*(k.split(":") + [None])[:2])) for k in keys]
     cells = [(k, on(f, DARK)) for k, tr in made for f in frames(tr.data(), [(tr.poster + a) % 180 for a in at], size)]
     rows = -(-len(cells) // cols)
     im = Image.new("RGB", (min(cols, len(cells)) * size, rows * size))
@@ -76,8 +80,24 @@ def grid(out, size=190, cols=9):
     im.save(out)
 
 
+def film(out, key, a=0, b=END, size=250, cols=8, n=24, act=None):
+    tr = art.build(key, act)
+    at = [a + (b - a) * i / n for i in range(n)]
+    im = Image.new("RGB", (cols * size, -(-n // cols) * size), DARK)
+    d = ImageDraw.Draw(im)
+    for i, (t, f) in enumerate(zip(at, frames(tr.data(), [(tr.poster + round(t)) % END for t in at], size))):
+        x, y = i % cols * size, i // cols * size
+        im.paste(on(f, DARK), (x, y))
+        d.text((x + 6, y + 4), f"{key if not i else ''} {round(t)}", fill=(150, 150, 150))
+    im.save(out)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a[0] == "--film":
+        name, _, act = a[2].partition(":")
+        film(a[1], name, *[int(k[1:]) for k in a[3:]], act=act or None)
+        sys.exit()
     if a[0] == "--grid":
         grid(a[1])
     elif a[0] == "--big":

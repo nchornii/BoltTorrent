@@ -8,7 +8,7 @@ use bolttorrent_core::{Config, Engine, SystemProbe, store::Store};
 use serde_json::Value;
 
 use super::{bencode::Value as B, password, search::SearchProvider as _, settings::WebUiSettings};
-use crate::{logs::Logging, state::AppState};
+use crate::{logs::Logging, state::AppState, testserver::free_port};
 
 pub(crate) const PASS: &str = "testpass1";
 
@@ -19,32 +19,6 @@ pub(crate) struct T {
     http: reqwest::Client,
     sid: Option<String>,
     dir: tempfile::TempDir,
-}
-
-/// A port nothing listens on, for the Web UI to take a moment later. Not one the system picks:
-/// those come from the range it gives outgoing connections (49152 and up on Windows and macOS),
-/// and a connection of another test, or of another test program, could get it in between
-/// ("Port 62951 is not available"). Each test program takes 200 ports of 20000-39999 for
-/// itself, held by a listener on the first of them while it runs, and gives each test its own.
-fn free_port() -> u16 {
-    use std::{net::TcpListener, sync::OnceLock};
-    static BLOCK: OnceLock<(TcpListener, std::sync::Mutex<u16>)> = OnceLock::new();
-    let (held, next) = BLOCK.get_or_init(|| {
-        let first = std::process::id() as usize;
-        (0..100)
-            .map(|i| 20_000 + ((first + i) % 100) as u16 * 200)
-            .find_map(|base| Some((TcpListener::bind(("127.0.0.1", base)).ok()?, base.into())))
-            .expect("every block of ports is taken")
-    });
-    let end = held.local_addr().unwrap().port() + 200;
-    let mut next = next.lock().unwrap();
-    loop {
-        *next += 1;
-        assert!(*next < end, "this test program has used its 200 ports");
-        if TcpListener::bind(("127.0.0.1", *next)).is_ok() {
-            return *next;
-        }
-    }
 }
 
 pub(crate) async fn start(edit: impl FnOnce(&mut WebUiSettings)) -> T {
@@ -87,7 +61,7 @@ async fn start_engine(edit: impl FnOnce(&mut WebUiSettings), on_loopback: bool) 
         engine,
         rt,
         &dir.path().join("config.toml"),
-        true,
+        crate::RunMode::Check,
         Logging::install("info"),
     ));
     let downloads = dir.path().join("downloads");
@@ -764,7 +738,7 @@ async fn the_read_cache_over_the_api() {
     let state = t.json("sync/maindata?rid=0").await["server_state"].clone();
     assert_eq!(state["bolt_read_cache"]["enabled"], false);
     let now = || {
-        let b = t.state.engine.snapshot().settings.behaviour.clone();
+        let b = t.state.engine.torrents_snapshot().settings.behaviour.clone();
         (b.read_mode, b.read_cache_mib, b.longest_read_kib)
     };
     for (sent, want) in [
@@ -784,7 +758,7 @@ async fn the_read_cache_over_the_api() {
         assert_eq!(t.post("app/setPreferences", &[("json", sent)]).await.0, 200, "{sent}");
         assert_eq!(now(), want, "{sent}");
     }
-    assert_eq!(t.state.engine.snapshot().settings.behaviour.max_checking, 3, "one save keeps both");
+    assert_eq!(t.state.engine.torrents_snapshot().settings.behaviour.max_checking, 3, "one save keeps both");
     for bad in [
         r#"{"bolttorrent_read_mode": "everything"}"#,
         r#"{"bolttorrent_read_cache_mib": 0}"#,
@@ -814,7 +788,7 @@ async fn the_seed_rotation_over_the_api() {
     let mut t = start(|_| {}).await;
     t.login().await;
     let now = || {
-        let r = t.state.engine.snapshot().settings.share.rotation;
+        let r = t.state.engine.torrents_snapshot().settings.share.rotation;
         (r.enabled, r.interval_mins, r.min_active_mins)
     };
     let prefs = t.json("app/preferences").await;
@@ -835,7 +809,7 @@ async fn the_seed_rotation_over_the_api() {
         assert_eq!(t.post("app/setPreferences", &[("json", sent)]).await.0, 200, "{sent}");
         assert_eq!(now(), want, "{sent}");
     }
-    assert_eq!(t.state.engine.snapshot().settings.max_active_seeds, Some(5));
+    assert_eq!(t.state.engine.torrents_snapshot().settings.max_active_seeds, Some(5));
     for bad in [
         r#"{"bolttorrent_seed_rotation_interval": 0}"#,
         r#"{"bolttorrent_seed_rotation_min_active": 10081, "bolttorrent_seed_rotation": false}"#,
@@ -843,6 +817,25 @@ async fn the_seed_rotation_over_the_api() {
         assert_ne!(t.post("app/setPreferences", &[("json", bad)]).await.0, 200, "{bad}");
     }
     assert_eq!(now(), (true, 10, 45));
+}
+
+/// How many peers a torrent remembers (issue #51), beside qBittorrent's connection limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remembered_peers_over_the_api() {
+    let mut t = start(|_| {}).await;
+    t.login().await;
+    let now = || t.state.engine.torrents_snapshot().settings.rules.remembered_peers;
+    assert_eq!(t.json("app/preferences").await["bolttorrent_remembered_peers"], 50);
+    for (n, status, want) in [(0, 200, 0), (120, 200, 120), (-1, 400, 120), (501, 400, 120)] {
+        let sent = format!(r#"{{"bolttorrent_remembered_peers": {n}}}"#);
+        assert_eq!(t.post("app/setPreferences", &[("json", &sent)]).await.0, status, "{sent}");
+        assert_eq!(now(), want, "{sent}");
+    }
+    let other = r#"{"max_uploads": 7, "bolttorrent_search_when_slow": false}"#;
+    assert_eq!(t.json("app/preferences").await["bolttorrent_search_when_slow"], true);
+    assert_eq!(t.post("app/setPreferences", &[("json", other)]).await.0, 200);
+    assert_eq!(now(), 120, "left alone");
+    assert!(!t.state.engine.torrents_snapshot().settings.rules.search_when_slow);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -968,8 +961,16 @@ async fn add_list_filter_sync_and_change_torrents() {
     ] {
         let (status, body) = t.post(call, &[("hashes", &hashes)]).await;
         assert_eq!(status, 200, "{call} {hashes}: {body}");
-        let now = t.json("torrents/info?filter=running").await;
-        assert_eq!(now.as_array().unwrap().len(), running, "{call} {hashes}");
+        // A busy computer shows it with a later look at the list.
+        let mut now = 0;
+        for _ in 0..100 {
+            now = t.json("torrents/info?filter=running").await.as_array().unwrap().len();
+            if now == running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(now, running, "{call} {hashes}");
         let (list, main) = (t.json("torrents/info?sort=name").await, t.json("sync/maindata").await);
         for (i, hash) in [&hash_a, &hash_b].into_iter().enumerate() {
             assert_eq!(list[i]["stop_reason"], reasons[i], "{call} {hashes}: {hash}");
@@ -1094,7 +1095,7 @@ async fn add_list_filter_sync_and_change_torrents() {
         .0,
         200
     );
-    let s = t.state.engine.snapshot().settings.clone();
+    let s = t.state.engine.torrents_snapshot().settings.clone();
     assert_eq!(s.max_active_downloads, 7);
     assert_eq!(s.download_limit_kib, Some(2000));
     assert_eq!(t.get("transfer/downloadLimit").await.1, "2048000");
@@ -1105,7 +1106,7 @@ async fn add_list_filter_sync_and_change_torrents() {
     for (sent, kept) in [(2, 2), (-1, 4), (0, 1)] {
         let json = format!(r#"{{"max_active_checking_torrents": {sent}}}"#);
         assert_eq!(t.post("app/setPreferences", &[("json", &json)]).await.0, 200);
-        let s = t.state.engine.snapshot().settings.clone();
+        let s = t.state.engine.torrents_snapshot().settings.clone();
         assert_eq!(s.behaviour.max_checking, kept, "{sent}");
         assert_eq!(t.json("app/preferences").await["max_active_checking_torrents"], kept);
     }
@@ -1114,7 +1115,7 @@ async fn add_list_filter_sync_and_change_torrents() {
     assert_eq!(prefs["bolttorrent_verify_on_upload"], false);
     let json = r#"{"bolttorrent_verify_on_upload": true, "max_active_checking_torrents": 2}"#;
     assert_eq!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
-    let b = t.state.engine.snapshot().settings.behaviour.clone();
+    let b = t.state.engine.torrents_snapshot().settings.behaviour.clone();
     assert!(b.verify_on_upload && b.max_checking == 2);
     assert_eq!(t.json("app/preferences").await["bolttorrent_verify_on_upload"], true);
 
@@ -1131,7 +1132,7 @@ async fn add_list_filter_sync_and_change_torrents() {
     assert_ne!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
     let json = r#"{"incomplete_files_ext": false}"#;
     assert_eq!(t.post("app/setPreferences", &[("json", json)]).await.0, 200);
-    let s = t.state.engine.snapshot().settings.clone();
+    let s = t.state.engine.torrents_snapshot().settings.clone();
     assert!(!s.incomplete_ext && s.incomplete_suffix == ".part");
 
     // Issue #29: "Mark as complete" says first what it would claim and asks for confirm=true;
@@ -1610,7 +1611,7 @@ async fn creator_makes_hybrid_and_v2_and_the_session_pauses() {
         .await;
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("startSeeding"), "{body}");
-    assert!(t.state.engine.snapshot().torrents.is_empty());
+    assert!(t.state.engine.torrents_snapshot().torrents.is_empty());
     // an existing file is never overwritten
     let taken = t.dir.path().join("taken.torrent");
     std::fs::write(&taken, b"keep me").unwrap();
@@ -1877,7 +1878,7 @@ async fn settings_are_exported_and_imported() {
     let look: Value = serde_json::from_str(&look).unwrap();
     let change = &look["changes"][0];
     assert_eq!((&change["key"], &change["old"]), (&"max_active_downloads".into(), &7.into()), "{look}");
-    let downloads = || t.state.engine.snapshot().settings.max_active_downloads;
+    let downloads = || t.state.engine.torrents_snapshot().settings.max_active_downloads;
     assert_eq!(downloads(), 7, "a preview changes nothing");
 
     let cut = &copy[..copy.len() - 9];
@@ -1980,6 +1981,7 @@ async fn web_seeds_and_availability() {
     // peers come with qBittorrent's fields even when there are none
     let peers = t.json(&format!("sync/torrentPeers?hash={hash}&rid=0")).await;
     assert_eq!(peers["show_flags"], true);
+    assert_eq!(peers["bolttorrent_reconnecting"], serde_json::json!({}));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2153,7 +2155,7 @@ async fn a_command_is_finished_when_its_client_leaves() {
         t.state.webui.settings.lock().password_hash != before
     })
     .await;
-    assert_eq!(t.state.engine.snapshot().settings.download_limit_kib, Some(1000));
+    assert_eq!(t.state.engine.torrents_snapshot().settings.download_limit_kib, Some(1000));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2180,7 +2182,7 @@ async fn set_location_answers_at_once_and_moves_them_all() {
     )
     .await;
     until("all three are moved", || {
-        let snap = t.state.engine.snapshot();
+        let snap = t.state.engine.torrents_snapshot();
         hashes
             .iter()
             .all(|h| snap.torrents.iter().any(|x| &x.info_hash == h && x.folder == other))
@@ -2220,7 +2222,7 @@ async fn set_content_path_checks_the_files_where_they_are() {
         .await;
     assert_eq!(status, 200, "{body}");
     let folder = |t: &T| {
-        let snap = t.state.engine.snapshot();
+        let snap = t.state.engine.torrents_snapshot();
         let row = snap.torrents.iter().find(|x| x.info_hash == hash).unwrap();
         (row.folder.clone(), row.found_part.is_some())
     };
@@ -2282,7 +2284,7 @@ async fn delete_files_of_a_torrent_that_seeds() {
     let (status, body) = t.add_files(&[("a.torrent", torrent)], &[]).await;
     assert_eq!(status, 200, "{body}");
     until("it seeds", || {
-        t.state.engine.snapshot().torrents.iter().any(|r| {
+        t.state.engine.torrents_snapshot().torrents.iter().any(|r| {
             r.info_hash == hash && r.finished && r.state == bolttorrent_core::SeedState::Seeding
         })
     })
@@ -2314,7 +2316,7 @@ async fn delete_files_of_a_torrent_that_seeds() {
     assert_eq!(status, 409);
     assert!(body.contains("deleted already"), "{body}");
     until("it seeds the others", || {
-        t.state.engine.snapshot().torrents.iter().any(|r| {
+        t.state.engine.torrents_snapshot().torrents.iter().any(|r| {
             r.info_hash == hash && r.finished && r.state == bolttorrent_core::SeedState::Seeding
         })
     })
@@ -2327,6 +2329,78 @@ async fn delete_files_of_a_torrent_that_seeds() {
     let listed = t.json(&format!("torrents/files?hash={hash}")).await;
     assert_eq!(listed[1]["priority"], 1);
     assert!(listed[1]["bolttorrent_deleted"].is_null());
+    t.state.engine.shutdown().await;
+}
+
+/// A check of chosen files over the Web API (issue #42): the answers of its neighbours for a wrong
+/// hash or number, what `files` says after it, and that nothing is cut unless that was asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn recheck_files_reads_only_the_ones_named() {
+    let mut t = start_engine(|_| {}, true).await;
+    t.login().await;
+    let files: Vec<(&str, Vec<u8>)> = [("a.bin", 5000u32), ("b.bin", 40_000), ("c.bin", 9000)]
+        .into_iter()
+        .map(|(name, len)| (name, (0..len).map(|i| (i * 7 % 251) as u8).collect()))
+        .collect();
+    let (torrent, hash) = make_folder_torrent("Pack", &files);
+    let folder = t.dir.path().join("downloads").join("Pack");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, data) in &files {
+        std::fs::write(folder.join(name), data).unwrap();
+    }
+    let (status, body) = t.add_files(&[("a.torrent", torrent)], &[]).await;
+    assert_eq!(status, 200, "{body}");
+    until("it seeds", || {
+        t.state.engine.torrents_snapshot().torrents.iter().any(|r| {
+            r.info_hash == hash && r.finished && r.state == bolttorrent_core::SeedState::Seeding
+        })
+    })
+    .await;
+    assert_eq!(t.post("torrents/stop", &[("hashes", &hash)]).await.0, 200);
+
+    let (web, hash) = (&t, hash.as_str());
+    let ask = |id: &'static str, more: &'static [(&'static str, &'static str)]| async move {
+        let mut form = vec![("hash", hash), ("id", id)];
+        form.extend(more);
+        web.post("torrents/recheckFiles", &form).await
+    };
+    assert_eq!(ask("x", &[]).await.0, 400);
+    assert_eq!(ask("0|7", &[]).await.0, 409);
+    assert_eq!(t.post("torrents/recheckFiles", &[("hash", hash)]).await.0, 400);
+    let nobody = "0".repeat(40);
+    let unknown = [("hash", nobody.as_str()), ("id", "0")];
+    assert_eq!(t.post("torrents/recheckFiles", &unknown).await.0, 404);
+    assert_eq!(t.get(&format!("torrents/recheckFiles?hash={hash}&id=1")).await.0, 405);
+    assert_eq!(t.post("torrents/stopRecheckFiles", &[("hash", hash)]).await.0, 200);
+
+    // The last file is longer than the torrent says.
+    let long = [&files[2].1[..], &[9; 300]].concat();
+    std::fs::write(folder.join("c.bin"), &long).unwrap();
+    let list = async || web.json(&format!("torrents/files?hash={hash}")).await;
+    for (more, result, extra) in [
+        (&[][..], "longer", 300),
+        (&[("cutExtra", "false")][..], "longer", 300),
+        (&[("cutExtra", "true")][..], "whole", 0),
+    ] {
+        let (status, body) = ask("1|2", more).await;
+        assert_eq!(status, 200, "{body}");
+        let mut listed = list().await;
+        for _ in 0..500 {
+            if listed[2]["bolttorrent_checked"]["result"] == result {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            listed = list().await;
+        }
+        let checked = &listed[2]["bolttorrent_checked"];
+        assert_eq!((&checked["result"], &checked["extra"]), (&result.into(), &extra.into()));
+        assert_eq!(checked["good"], 9000);
+        assert_eq!(listed[1]["bolttorrent_checked"]["result"], "whole");
+        assert!(listed[0]["bolttorrent_checked"].is_null(), "nobody asked");
+        assert!(listed[2]["bolttorrent_check"].is_null());
+        let there = std::fs::read(folder.join("c.bin")).unwrap();
+        assert!(there == if extra > 0 { &long[..] } else { &files[2].1[..] });
+    }
     t.state.engine.shutdown().await;
 }
 
@@ -2386,8 +2460,8 @@ async fn a_port_or_certificate_that_does_not_work_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_web_ui_that_could_not_start_tries_again() {
     let t = start(|_| {}).await;
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().port();
+    let port = free_port();
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     // as it is after a start of BoltTorrent while another program has the port
     let running = t.state.webui.running.lock().take().unwrap();
     running.stop().await;
@@ -2512,12 +2586,12 @@ async fn preferences_sent_back_as_they_came_change_nothing() {
         .set_encryption(bolttorrent_core::Kind::Intake, bolttorrent_core::EncryptionMode::Allow)
         .await
         .unwrap();
-    let mut ad = engine.snapshot().settings.adding.clone();
+    let mut ad = engine.torrents_snapshot().settings.adding.clone();
     ad.excluded_names = vec!["*.exe".into(), "sample*".into()];
     ad.copy_torrents_to = Some(t.dir.path().join("kept"));
     engine.set_adding(ad).await.unwrap();
     let all = || {
-        let s = engine.snapshot();
+        let s = engine.torrents_snapshot();
         (
             serde_json::to_value(&s.settings).unwrap(),
             serde_json::to_value(services.app_settings()).unwrap(),
@@ -2556,7 +2630,7 @@ async fn preferences_sent_back_as_they_came_change_nothing() {
     one["alt_dl_limit"] = 512_000.into();
     let (status, body) = send(&one).await;
     assert_eq!(status, 200, "{body}");
-    let s = engine.snapshot().settings.clone();
+    let s = engine.torrents_snapshot().settings.clone();
     o.peer_limit_global = Some(200);
     assert_eq!((s.peer_limit_global, s.intake_proxy), (Some(200), o.intake_proxy));
     assert_eq!((s.alt.up_kib, s.alt.down_kib), (None, Some(500)));
@@ -2597,7 +2671,7 @@ async fn preferences_that_were_only_for_show_act() {
     for (k, v) in json.as_object().unwrap() {
         assert_eq!(&p[k], v, "{k}");
     }
-    let s = t.state.engine.snapshot().settings.clone();
+    let s = t.state.engine.torrents_snapshot().settings.clone();
     assert_eq!(s.intake_proxy.as_deref(), Some("socks5://me:a%20b%40c@127.0.0.1:1080"));
     assert!(s.net.system_proxy);
     assert!(s.max_active_downloads > 1000);
@@ -2609,7 +2683,7 @@ async fn preferences_that_were_only_for_show_act() {
         .await;
     assert_eq!(status, 400);
     assert!(body.contains("at least 1"), "{body}");
-    assert!(t.state.engine.snapshot().settings.intake_dht);
+    assert!(t.state.engine.torrents_snapshot().settings.intake_dht);
     // let go of the file before the folder is deleted
     let off = r#"{"file_log_enabled": false}"#;
     assert_eq!(t.post("app/setPreferences", &[("json", off)]).await.0, 200);
@@ -2773,6 +2847,30 @@ async fn answers_are_packed_and_files_are_kept() {
         assert!(again.bytes().await.unwrap().is_empty());
     }
     assert_eq!(ask(&t, "app.css", &[("if-none-match", &tag)]).await.status(), 200);
+    // its letters are its own: a font is as it was made, and kept too
+    let font = ask(&t, "fonts/inter-500.woff2", &[]).await;
+    assert_eq!(font.headers()["content-type"], "font/woff2");
+    let tag = font.headers()["etag"].to_str().unwrap().to_owned();
+    assert!(font.bytes().await.unwrap().starts_with(b"wOF2"));
+    assert_eq!(ask(&t, "fonts/inter-500.woff2", &[("if-none-match", &tag)]).await.status(), 304);
+    assert_eq!(ask(&t, "fonts/../app.js.woff2", &[]).await.status(), 404);
+
+    // its words in a language with a file: here one of the user's own
+    let own = t.dir.path().join("languages");
+    std::fs::create_dir(&own).unwrap();
+    let po = "msgid \"\"\nmsgstr \"\"\n\"Language: qaa\\n\"\n\"Plural-Forms: nplurals=2; plural=(n > 1);\\n\"\n\n\
+              msgid \"Sign in\"\nmsgstr \"Belépés\"\n\n\
+              msgid \"torrent\"\nmsgid_plural \"torrents\"\nmsgstr[0] \"egy\"\nmsgstr[1] \"sok\"\n";
+    std::fs::write(own.join("qaa.po"), po).unwrap();
+    assert_eq!(bolttorrent_lang::add_folder(&own), (true, vec![]));
+    let said: Value = ask(&t, "words?lang=qaa", &[]).await.json().await.unwrap();
+    assert_eq!((&said["lang"], &said["words"]["T"]["signIn"]), (&"qaa".into(), &"Belépés".into()));
+    assert_eq!(said["words"]["T"]["pass"], "Password", "what nobody translated is English");
+    assert_eq!(said["words"]["COUNTS"]["torrents"], serde_json::json!(["egy", "sok"]));
+    assert!(said["forms"].as_str().is_some_and(|f| f.len() == 200 && f.starts_with("0011")));
+    for none in ["ru", "en-US", "xx", ""] {
+        assert_eq!(ask(&t, &format!("words?lang={none}"), &[]).await.status(), 404, "{none}: the page has it, or nobody does");
+    }
 
     // an alternative UI: "/" is another page after signing in, and a new version is seen
     let ui = t.dir.path().join("ui");
@@ -2820,17 +2918,39 @@ fn the_built_in_page_does_what_it_shows() {
     assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// What the page takes from the program's window: its themes and the last half hour of its speed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_asks_for_the_window_s_look_and_its_chart() {
+    let mut t = start(|_| {}).await;
+    for path in ["app/windowLook", "transfer/speedHistory"] {
+        assert_eq!(t.get(path).await.0, 403, "{path}: only for those who signed in");
+    }
+    t.login().await;
+    assert_eq!(t.json("app/windowLook").await, serde_json::json!({}), "no window has been here");
+    std::fs::write(
+        t.state.engine.data_dir().join("window.json"),
+        r#"{"appearance": {"tablo_dark": "graphite", "text_size": 110}}"#,
+    )
+    .unwrap();
+    assert_eq!(t.json("app/windowLook").await, serde_json::json!({ "tablo_dark": "graphite" }));
+    let h = t.json("transfer/speedHistory").await;
+    assert_eq!(h["step"], 15);
+    for k in ["down", "up"] {
+        assert!(h[k].as_array().unwrap().len() <= 120, "{h}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_download_port_leaves_air_alone() {
     let mut t = start(|_| {}).await;
     t.login().await;
-    let before = t.state.engine.snapshot().settings.air_port;
+    let before = t.state.engine.torrents_snapshot().settings.air_port;
     let port = free_port();
     let (status, body) = t
         .post("app/setPreferences", &[("json", &format!(r#"{{"listen_port": {port}}}"#))])
         .await;
     assert_eq!(status, 200, "{body}");
-    let s = t.state.engine.snapshot().settings.clone();
+    let s = t.state.engine.torrents_snapshot().settings.clone();
     // another test may have taken the port meanwhile: the engine then remembers what was asked
     assert!(s.intake_port == Some(port) || s.intake_port_lost == Some(port));
     assert_eq!(s.air_port, before, "Air's port is not touched");

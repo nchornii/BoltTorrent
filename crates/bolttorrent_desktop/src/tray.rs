@@ -11,6 +11,12 @@ pub enum WindowAction {
     Update,
     #[cfg(windows)]
     TaskbarCreated,
+    /// The token of whoever the user pressed: the window may come to the front with it.
+    #[cfg(target_os = "linux")]
+    Leave(String),
+    /// Something on the desktop shows tray icons now, or nothing does any more.
+    #[cfg(target_os = "linux")]
+    Panel(bool),
     SettingsChanged,
     /// The settings of a file were brought in: the window reads its own again.
     SettingsImported,
@@ -288,7 +294,9 @@ mod imp {
                     menu.append(&item)?;
                     quiet = Some(item);
                 }
-                Entry::Note(label) => menu.append(&MenuItem::new(label, false, None))?,
+                Entry::Note(label) | Entry::Off(label) => {
+                    menu.append(&MenuItem::new(label, false, None))?
+                }
                 Entry::Line => menu.append(&PredefinedMenuItem::separator())?,
             }
         }
@@ -318,7 +326,8 @@ mod imp {
         let state = MenuState {
             quiet: Some(true),
             finished: vec![("abc".into(), "Tom & Jerry".into())],
-            update: None,
+            running: true,
+            ..Default::default()
         };
         let lines = entries(&state, false);
         let (menu, quiet) = menu(&lines).unwrap();
@@ -392,44 +401,22 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-mod imp {
-    use async_channel::Sender;
-    #[cfg(not(target_family = "wasm"))]
-    use bolttorrent_services::Services;
+#[cfg(target_os = "linux")]
+#[path = "tray/linux.rs"]
+mod imp;
 
-    use super::WindowAction;
-    use crate::api::Snapshot;
-
-    #[derive(Default)]
-    pub struct Tray {}
-
-    impl Tray {
-        pub fn active(&self) -> bool {
-            false
-        }
-
-        #[cfg(not(target_family = "wasm"))]
-        pub fn sync(&mut self, _: &Services, _: bool, _: &Sender<WindowAction>) {}
-
-        pub fn sync_language(&self) {}
-
-        pub fn set_locked(&self, _: bool) {}
-
-        pub fn set_speeds(&self, _: u64, _: u64) {}
-
-        pub fn set_snapshot(&self, _: &Snapshot) {}
-
-        pub fn set_update(&self, _: Option<String>) {}
+/// BoltTorrent is to stay in the tray, and nothing on this desktop shows its icon.
+pub fn nobody_shows_it(cx: &gpui_kit::App) -> bool {
+    #[cfg(target_os = "linux")]
+    return cx.try_global::<Tray>().is_some_and(|t| t.wanted() && !t.active());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cx;
+        false
     }
-
-    pub fn show_window() {}
-    pub fn hide_window() {}
-    pub fn minimize_window() {}
 }
 
 /// What a click in the tray's menu asks for.
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
     Show,
@@ -444,11 +431,11 @@ enum Command {
     Quit,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 impl Command {
     const FOLDER: &str = "bolttorrent-folder:";
 
     /// The item's id in the system's menu.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn id(&self) -> String {
         match self {
             Self::Show => "bolttorrent-show".into(),
@@ -463,6 +450,7 @@ impl Command {
         }
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn parse(id: &str) -> Option<Self> {
         if let Some(hash) = id.strip_prefix(Self::FOLDER) {
             return Some(Self::Folder(hash.to_owned()));
@@ -481,7 +469,6 @@ impl Command {
         .find(|c| c.id() == id)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn action(self) -> WindowAction {
         use crate::shell::Task;
         match self {
@@ -500,37 +487,40 @@ impl Command {
 }
 
 /// A line of the tray's menu.
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Entry {
     Item(Command, String),
     /// With a tick when `Some(true)`; greyed until it is known.
     Check(Command, String, Option<bool>),
+    /// A command with nothing to do now: greyed.
+    Off(String),
     /// Words over a block, not for clicking.
     Note(String),
     Line,
 }
 
 /// How many finished downloads the menu names.
-#[cfg(any(windows, target_os = "macos", test))]
 const FINISHED: usize = 5;
 
 /// What the tray's menu shows of a snapshot.
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Debug, Default, PartialEq)]
 struct MenuState {
     /// The quiet speed mode («Тихо» in the title bar); none before the first snapshot.
     quiet: Option<bool>,
+    /// Something runs or waits its turn, and something was paused by hand: what «Приостановить
+    /// все» and «Возобновить все» would have to do.
+    running: bool,
+    paused: bool,
     /// The downloads finished last, newest first: info hash and name.
     finished: Vec<(String, String)>,
     /// A downloaded version of BoltTorrent that waits for a restart.
     update: Option<String>,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 impl MenuState {
     fn of(s: &crate::api::Snapshot) -> Self {
-        use crate::api::{Kind, SpeedMode};
+        use crate::api::{Kind, SpeedMode, StateName::*};
+        let any = |is: fn(&crate::api::StateName) -> bool| s.torrents.iter().any(|t| is(&t.state));
         let mut done: Vec<_> = s
             .torrents
             .iter()
@@ -540,6 +530,8 @@ impl MenuState {
         done.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         MenuState {
             quiet: Some(s.settings.speed_mode == SpeedMode::Quiet),
+            running: any(|s| matches!(s, Downloading | Seeding | Queued | Checking)),
+            paused: any(|s| matches!(s, Paused)),
             finished: done
                 .into_iter()
                 .take(FINISHED)
@@ -552,10 +544,12 @@ impl MenuState {
 
 /// The menu's lines, top to bottom. A locked window names no downloads and offers no mini
 /// window, as its tooltip shows no speeds. The words are those of the taskbar's jump list (`shell::title`) and the title bar.
-#[cfg(any(windows, target_os = "macos", test))]
 fn entries(state: &MenuState, locked: bool) -> Vec<Entry> {
-    use crate::i18n::L;
+    use crate::i18n::{L, Lf};
     let item = |c: Command, label: &str| Entry::Item(c, label.to_owned());
+    let item_if = |on: bool, c: Command, label: &str| {
+        if on { item(c, label) } else { Entry::Off(label.to_owned()) }
+    };
     let mut menu = vec![item(Command::Show, L("Show BoltTorrent", "Показать BoltTorrent"))];
     if !locked {
         menu.push(item(Command::Mini, L("Mini window", "Мини-окно")));
@@ -563,9 +557,10 @@ fn entries(state: &MenuState, locked: bool) -> Vec<Entry> {
     menu.extend([
         item(Command::Add, L("Add torrent…", "Добавить торрент…")),
         Entry::Line,
-        item(Command::PauseAll, L("Pause all", "Приостановить все")),
-        item(Command::ResumeAll, L("Resume all", "Возобновить все")),
-        Entry::Check(Command::Quiet, L("Quiet", "Тихо").to_owned(), state.quiet),
+        item_if(state.running, Command::PauseAll, L("Pause all", "Приостановить все")),
+        item_if(state.paused, Command::ResumeAll, L("Resume all", "Продолжить все")),
+        // Not «Тихо»: alone in a menu of the taskbar that reads as no sounds.
+        Entry::Check(Command::Quiet, L("Quiet mode", "Тихий режим").to_owned(), state.quiet),
         Entry::Line,
     ]);
     if !locked && !state.finished.is_empty() {
@@ -580,10 +575,7 @@ fn entries(state: &MenuState, locked: bool) -> Vec<Entry> {
     if let Some(version) = &state.update {
         menu.push(Entry::Item(
             Command::Update,
-            match crate::i18n::lang() {
-                crate::i18n::Lang::En => format!("Restart and update to {version}"),
-                crate::i18n::Lang::Ru => format!("Обновить до {version} и перезапустить"),
-            },
+            Lf!("Restart and update to {version}", "Обновить до {version} и перезапустить"),
         ));
     }
     menu.push(item(Command::Quit, L("Quit", "Выход")));
@@ -592,7 +584,6 @@ fn entries(state: &MenuState, locked: bool) -> Vec<Entry> {
 
 /// A torrent's name as a menu item: short (the end stays, where episodes and versions differ),
 /// and with nothing Windows reads as a mnemonic or a shortcut's column.
-#[cfg(any(windows, target_os = "macos", test))]
 fn menu_name(name: &str) -> String {
     const MAX: usize = 48;
     const TAIL: usize = 14;
@@ -612,9 +603,8 @@ fn menu_name(name: &str) -> String {
 }
 
 /// The tray icon's tooltip: «BoltTorrent», the speeds when something moves, and the lock.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn tip(locked: bool, down: u64, up: u64, startup: Option<&crate::api::Startup>) -> String {
-    use crate::i18n::{L, Lang, lang};
+    use crate::i18n::{L, Lf};
     if locked {
         return L("BoltTorrent — locked", "BoltTorrent — заблокирован").to_owned();
     }
@@ -626,19 +616,12 @@ fn tip(locked: bool, down: u64, up: u64, startup: Option<&crate::api::Startup>) 
         tip.push_str(&crate::present::startup_text(s));
         if let Some(secs) = s.eta_secs {
             let left = crate::format::duration(secs.max(1));
-            tip.push_str(&match lang() {
-                Lang::En => format!("\nAbout {left} left"),
-                Lang::Ru => format!("\nОсталось около {left}"),
-            });
+            tip.push_str(&Lf!("\nAbout {left} left", "\nОсталось около {left}"));
         }
     }
     if down != 0 || up != 0 {
         let (d, u) = (crate::format::speed(down), crate::format::speed(up));
-        tip.push_str(&format!(
-            "\n{} {d}\n{} {u}",
-            L("Down", "Приём"),
-            L("Up", "Отдача")
-        ));
+        tip.push_str(&Lf!("\nDown {d}\nUp {u}", "\nПриём {d}\nОтдача {u}"));
     }
     tip
 }
@@ -747,7 +730,9 @@ mod tests {
         let labels: Vec<&str> = menu
             .iter()
             .filter_map(|e| match e {
-                Entry::Item(_, l) | Entry::Check(_, l, _) | Entry::Note(l) => Some(l.as_str()),
+                Entry::Item(_, l) | Entry::Check(_, l, _) | Entry::Note(l) | Entry::Off(l) => {
+                    Some(l.as_str())
+                }
                 Entry::Line => None,
             })
             .collect();
@@ -758,17 +743,34 @@ mod tests {
                 "Мини-окно",
                 "Добавить торрент…",
                 "Приостановить все",
-                "Возобновить все",
-                "Тихо",
+                "Продолжить все",
+                "Тихий режим",
                 "Выход"
             ]
         );
         set_lang(Lang::En);
         assert!(
             entries(&MenuState::default(), false)
-                .contains(&Entry::Check(Command::Quiet, "Quiet".into(), None)),
+                .contains(&Entry::Check(Command::Quiet, "Quiet mode".into(), None)),
             "greyed until the first snapshot"
         );
+    }
+
+    /// «Приостановить все» with nothing running, «Продолжить все» with nothing paused: greyed.
+    #[test]
+    fn a_command_with_nothing_to_do_is_greyed() {
+        let live = |s: &Snapshot| {
+            let menu = entries(&MenuState::of(s), false);
+            let has = |c: Command| menu.iter().any(|e| matches!(e, Entry::Item(x, _) if *x == c));
+            (has(Command::PauseAll), has(Command::ResumeAll))
+        };
+        let mut s = with(&[("a", None), ("b", Some(5))]);
+        assert_eq!(live(&s), (true, false));
+        s.torrents[0].state = StateName::Paused;
+        assert_eq!(live(&s), (true, true), "one runs, one stands");
+        s.torrents[1].state = StateName::Done;
+        assert_eq!(live(&s), (false, true));
+        assert_eq!(live(&with(&[])), (false, false));
     }
 
     #[test]
@@ -863,7 +865,7 @@ mod tests {
         };
         assert_eq!(
             super::tip(false, 0, 0, Some(&start)),
-            "BoltTorrent\nОткрываем торренты: 1250 из 3163 · 39\u{a0}%"
+            "BoltTorrent\nОткрываем раздачи: 1250 из 3163 · 39\u{a0}%"
         );
         let t = super::tip(false, 0, 1 << 20, Some(&start));
         assert!(t.contains("39\u{a0}%\nПриём"), "{t}");

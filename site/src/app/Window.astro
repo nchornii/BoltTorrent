@@ -1,0 +1,14 @@
+---
+// The program's window, drawn: <Window view="files" alt="…" />. It takes the width it is given.
+// `side` keeps it light or dark; without it the window follows the sheet. `live` makes the list and the buttons work (live.ts).
+// `lazy` leaves an empty frame that lazy.ts fills when it comes near ("wait": when a script asks for it).
+import { views } from './index';
+import './app.css';
+import './all.css';
+interface Props { view: string; alt?: string; side?: 'light' | 'dark'; live?: boolean; lazy?: boolean | 'wait'; class?: string }
+const { view, alt, side, live = false, lazy = false, class: cls } = Astro.props;
+const v = views[view];
+if (!v && !lazy) throw new Error(`No window is drawn for "${view}"`);
+---
+<div class:list={['win', cls]} data-view={view} role={live ? 'group' : 'img'} aria-label={alt ?? v?.alt} data-side={lazy ? side : undefined} data-lazy={lazy === 'wait' ? 'wait' : lazy ? '' : undefined}>{!lazy && <div class:list={['app', v.classic && 'classic', live && 'live']} data-side={side} inert={!live} set:html={v.draw(live)} />}</div>
+{lazy && <script>import { watch } from './lazy'; watch();</script>}

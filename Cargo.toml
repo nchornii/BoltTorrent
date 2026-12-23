@@ -13,12 +13,13 @@ members = [
     "crates/upnp",
     "crates/tracker_comms",
     "crates/dualstack_sockets",
-    "crates/bolttorrent_api",
     "crates/bolttorrent_core",
     "crates/bolttorrent",
+    "crates/bolttorrent_lang",
+    "crates/bolttorrent_lang_macros",
+    "crates/bolttorrent_words",
     "crates/bolttorrent_services",
     "crates/bolttorrent_desktop",
-    "crates/bolttorrent_server",
     "crates/bolttorrent_winint",
     "crates/bolttorrent_setup",
     "crates/i2p_sam",
@@ -51,6 +52,33 @@ codegen-units = 4
 strip = true
 opt-level = 3
 
+# The window's own crates and the services for size: they build trees of elements, thousands of calls that run
+# once a frame each, and answer commands. The window's crates alone take 24 MB of 119 off, and a frame of a list
+# of five thousand costs some 18 % more. The engine, the hashing, the codecs and GPUI itself (layout, text, painting) stay at 3.
+# Of what else was tried: one codegen unit takes about 4 % off for more than twice the build, "z" 3 % more than "s".
+[profile.release.package.bolttorrent-desktop]
+opt-level = "s"
+[profile.release.package.gpui-base]
+opt-level = "s"
+[profile.release.package.gpui-component]
+opt-level = "s"
+[profile.release.package.gpui-kit]
+opt-level = "s"
+[profile.release.package.bolttorrent-services]
+opt-level = "s"
+[profile.release.package.bolttorrent]
+opt-level = "s"
+
+# The installer (tools\make-setup.ps1): people download it whole, and it is not compressed as what it carries is.
+# Everything for size, and slow to build; nothing in it runs long. A panic ends it: it undoes nothing on its way out
+# anyway, and one in the thread that installs left the window waiting for ever.
+[profile.setup]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
 # What tools\deploy.ps1 and tools\mac-deploy.ps1 build for the owner's own copies: release without LTO
 # across crates, in more parts and incremental, so that a change builds again in a fraction of the time.
 # What people download is still built with release (.github\workflows\release.yml).
@@ -60,12 +88,6 @@ lto = false
 codegen-units = 16
 incremental = true
 
-# The window for a browser: what counts there is the size of the download.
-[profile.web]
-inherits = "release"
-opt-level = "s"
-panic = "abort"
-
 # The patched socket layer (Windows adapter binding) must also be used by
 # librqbit-utp, which depends on the crates.io release of this crate.
 [patch.crates-io]
@@ -74,6 +96,8 @@ librqbit-dualstack-sockets = { path = "crates/dualstack_sockets" }
 schannel = { path = "vendor/schannel" }
 # Two fixes that are not on crates.io yet (see its Cargo.toml).
 librqbit-utp = { path = "vendor/librqbit-utp" }
+# A window on which nothing moves lets the computer rest (see its Cargo.toml).
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
 [workspace.dependencies]
 # Internal crates - keys are import names used in source code, package is the actual crate name
@@ -126,7 +150,6 @@ governor = "0.10"
 hex = "0.4"
 http = "1"
 httparse = "1"
-indexmap = "2"
 intervaltree = "0.2"
 itertools = "0.15"
 leaky-bucket = "1.1"
@@ -148,7 +171,6 @@ serde = "1"
 serde_derive = "1"
 serde_json = "1"
 serde_with = "3"
-size_format = "1"
 socket2 = "0.6"
 tempfile = "3"
 thiserror = "2"

@@ -10,7 +10,7 @@ use crate::ui::{
     theme::Palette,
     words,
 };
-use bolttorrent_setup::{i18n::L, plan::Step};
+use bolttorrent_setup::{i18n::{L, Lf}, plan::Step};
 
 /// `%APPDATA%\bolttorrent · 1,8 МБ`.
 pub fn data_detail(s: &State) -> String {
@@ -24,20 +24,13 @@ pub fn data_detail(s: &State) -> String {
 fn data_warning(s: &State) -> String {
     let size = s.data.map(|d| words::size(d.bytes)).unwrap_or_default();
     let what = match s.data.and_then(|d| d.seeds) {
-        Some(n) => format!(
-            "{}{}",
-            words::seeds(n),
-            L(", settings and logs", ", настройки и журнал")
-        ),
+        Some(n) => Lf!("{seeds}, settings and logs", "{seeds}, настройки и журнал", seeds = words::seeds(n)),
         None => L("Your list, settings and logs", "Список раздач, настройки и журнал").to_owned(),
     };
     // the folder is named in the row already
-    format!(
-        "{what} ({size}) {}",
-        L(
-            "go to the Recycle Bin. A new install will start with an empty list",
-            "уйдут в корзину. После переустановки BoltTorrent начнёт с пустого списка",
-        )
+    Lf!(
+        "{what} ({size}) go to the Recycle Bin. A new install will start with an empty list",
+        "{what} ({size}) уйдут в корзину. После переустановки BoltTorrent начнёт с пустого списка",
     )
 }
 
@@ -74,7 +67,7 @@ pub fn removal_lines(s: &State, states: bool, pal: &Palette) -> Vec<Line> {
         let back = s
             .previous
             .as_ref()
-            .map(|n| format!("{} {n}", L("back to", "вернём")))
+            .map(|n| Lf!("back to {n}", "вернём {n}"))
             .unwrap_or_default();
         out.push(
             Line::new("magnet", L(".torrent and magnet links", ".torrent и magnet-ссылки"))

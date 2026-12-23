@@ -7,21 +7,20 @@ use crate::theme::KeyStop as _;
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DismissEvent, DragMoveEvent,
     Entity, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     anchored, canvas, deferred, div, prelude::FluentBuilder as _, px, relative,
 };
 
 use crate::{
-    api::{IntakeLink, Kind, Link, SpeedMode, StartupStep, ThemePref},
+    api::{IntakeLink, Kind, Link, SpeedMode, StartupStep},
     app::CloseTop,
     brand, chrome,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, SettingsSection},
     motion,
     present::{engine_text, startup_details, startup_part, startup_short, startup_text},
@@ -34,6 +33,7 @@ use crate::{
             anim::{self, hit_area, pressed},
             figures_width,
         },
+        update::button,
     },
 };
 
@@ -55,8 +55,12 @@ pub struct TitleBarView {
     menu_gone: Option<(Entity<PopupMenu>, Point<Pixels>)>,
     /// Where a dragged tab would land: beside which tab, after it or before.
     tab_drop: Option<(TabId, bool)>,
-    /// The speed menu under the rocket.
+    /// The number of the badge: how much there is to mend.
+    mend: super::classic::tally::Mend,
+    /// The speed menu under the gauge.
     speed: SpeedMenu,
+    /// The pill of a newer version (`views::update::button`).
+    update: button::Pill,
 }
 
 /// A tab being dragged to another place.
@@ -74,7 +78,9 @@ impl TitleBarView {
             menu: None,
             menu_gone: None,
             tab_drop: None,
+            mend: Default::default(),
             speed: SpeedMenu::default(),
+            update: button::Pill::default(),
         }
     }
 
@@ -143,14 +149,14 @@ impl TitleBarView {
             };
             let mut menu = menu
                 .label(tabs.name(t))
-                .item(PopupMenuItem::new(L("Rename…", "Переименовать…")).on_click(rename))
+                .item(theme::menu_item(L("Rename…", "Переименовать…")).on_click(rename))
                 .item(
-                    PopupMenuItem::new(L("Move left", "Сдвинуть влево"))
+                    theme::menu_item(L("Move left", "Сдвинуть влево"))
                         .disabled(i == 0)
                         .on_click(edit(|tabs, t| tabs.step(t, true))),
                 )
                 .item(
-                    PopupMenuItem::new(L("Move right", "Сдвинуть вправо"))
+                    theme::menu_item(L("Move right", "Сдвинуть вправо"))
                         .disabled(i + 1 >= shown.len())
                         .on_click(edit(|tabs, t| tabs.step(t, false))),
                 )
@@ -158,46 +164,41 @@ impl TitleBarView {
             // One network has nothing to split.
             if t != TabId::Stats && air_on {
                 let label = if tabs.merged {
-                    match lang() {
-                        Lang::En => format!("Split into «{air}» and «{intake}»"),
-                        Lang::Ru => format!("Разделить на «{air}» и «{intake}»"),
-                    }
+                    Lf!("Split into «{air}» and «{intake}»", "Разделить на «{air}» и «{intake}»")
                 } else {
-                    match lang() {
-                        Lang::En => format!("Merge «{air}» and «{intake}» into one tab"),
-                        Lang::Ru => format!("Объединить «{air}» и «{intake}» в одну вкладку"),
-                    }
+                    Lf!(
+                        "Merge «{air}» and «{intake}» into one tab",
+                        "Объединить «{air}» и «{intake}» в одну вкладку",
+                    )
                 };
                 menu = menu.item(
-                    PopupMenuItem::new(label).on_click(edit(|tabs, _| tabs.merged = !tabs.merged)),
+                    theme::menu_item(label).on_click(edit(|tabs, _| tabs.merged = !tabs.merged)),
                 );
             }
             if t == TabId::Stats {
                 menu = menu.item(
-                    PopupMenuItem::new(L("Hide this tab", "Скрыть вкладку"))
+                    theme::menu_item(L("Hide this tab", "Скрыть вкладку"))
                         .on_click(edit(|tabs, _| tabs.stats_hidden = true)),
                 );
             } else if tabs.stats_hidden {
-                let label = match lang() {
-                    Lang::En => format!("Show «{}»", tabs.name(TabId::Stats)),
-                    Lang::Ru => format!("Показать «{}»", tabs.name(TabId::Stats)),
-                };
+                let label = Lf!("Show «{name}»", "Показать «{name}»", name = tabs.name(TabId::Stats));
                 menu = menu.item(
-                    PopupMenuItem::new(label).on_click(edit(|tabs, _| tabs.stats_hidden = false)),
+                    theme::menu_item(label).on_click(edit(|tabs, _| tabs.stats_hidden = false)),
                 );
             }
             if tabs.renamed(t) {
-                let label = match lang() {
-                    Lang::En => format!("Back to «{}»", t.default_name()),
-                    Lang::Ru => format!("Вернуть название «{}»", t.default_name()),
-                };
+                let label = Lf!(
+                    "Back to «{default_name}»",
+                    "Вернуть название «{default_name}»",
+                    default_name = t.default_name(),
+                );
                 menu = menu
-                    .item(PopupMenuItem::new(label).on_click(edit(|tabs, t| tabs.set_name(t, ""))));
+                    .item(theme::menu_item(label).on_click(edit(|tabs, t| tabs.set_name(t, ""))));
             }
             let open = model.clone();
             menu.separator()
                 .item(
-                    PopupMenuItem::new(L("Tab settings…", "Настроить вкладки…")).on_click(
+                    theme::menu_item(L("Tab settings…", "Настроить вкладки…")).on_click(
                         move |_, _, cx| {
                             open.update(cx, |m, cx| {
                                 m.open_settings(true, Some(SettingsSection::Layout), cx)
@@ -300,10 +301,7 @@ fn measure(
     .size_full()
 }
 
-fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView {
-    let text: SharedString = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-}
+use crate::views::tip::tip;
 
 /// What the pill says about the network of the open tab: colours (text, background, border),
 /// glyph, label, the label short (for a narrow bar), tooltip.
@@ -357,10 +355,9 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
         tip,
         progress: None,
     };
-    let port = |n: Option<u16>| match (n, lang()) {
-        (Some(n), Lang::En) => format!(", port {n}"),
-        (Some(n), Lang::Ru) => format!(", порт {n}"),
-        (None, _) => String::new(),
+    let port = |n: Option<u16>| match n {
+        Some(n) => Lf!(", port {n}", ", порт {n}"),
+        None => String::new(),
     };
     if m.mode == Kind::Intake {
         // A start with a long list takes minutes: its step and how far it got, in the pill
@@ -415,29 +412,21 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
                 };
                 // How peers are found is for the tooltip: nobody acts on «DHT · UPnP · LSD».
                 let on = (!extras.is_empty()).then(|| {
-                    let list = extras.join(", ");
-                    match lang() {
-                        Lang::En => format!(" Also on: {list}."),
-                        Lang::Ru => format!(" Включены {list}."),
-                    }
+                    let list = extras.join(crate::i18n::comma());
+                    Lf!(" Also on: {list}.", " Включены {list}.")
                 });
                 let label = short.to_owned();
-                let tip = match (lang(), air, listen_port) {
-                    (Lang::En, true, n) => format!(
-                        "Everything except VPN seeding uses your regular internet connection{}. It keeps going when the VPN adapter is gone.",
-                        port(*n)
+                let tip = match (air, listen_port) {
+                    (true, n) => Lf!(
+                        "Everything except VPN seeding uses your regular internet connection{port}. It keeps going when the VPN adapter is gone.",
+                        "Всё, кроме раздачи через VPN, идёт через обычный интернет{port}. Без адаптера VPN это не останавливается.",
+                        port = port(*n),
                     ),
-                    (Lang::Ru, true, n) => format!(
-                        "Всё, кроме раздачи через VPN, идёт через обычный интернет{}. Без адаптера VPN это не останавливается.",
-                        port(*n)
+                    (false, Some(n)) => Lf!(
+                        "BoltTorrent takes connections on port {n}. Click for the network settings.",
+                        "BoltTorrent принимает подключения на порту {n}. Щёлкните, чтобы открыть настройки сети.",
                     ),
-                    (Lang::En, false, Some(n)) => format!(
-                        "BoltTorrent takes connections on port {n}. Click for the network settings."
-                    ),
-                    (Lang::Ru, false, Some(n)) => format!(
-                        "BoltTorrent принимает подключения на порту {n}. Щёлкните, чтобы открыть настройки сети."
-                    ),
-                    (_, false, None) => L(
+                    (false, None) => L(
                         "Click for the network settings.",
                         "Щёлкните, чтобы открыть настройки сети.",
                     )
@@ -451,11 +440,9 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
     let name = m.adapter_name();
     match snap.map(|s| &s.link) {
         None | Some(Link::Starting { .. }) => wait(
-            &match (lang(), &name) {
-                (Lang::En, Some(n)) => format!("Checking {n}…"),
-                (Lang::Ru, Some(n)) => format!("Проверяем {n}…"),
-                (Lang::En, None) => "Checking the adapter…".to_owned(),
-                (Lang::Ru, None) => "Проверяем адаптер…".to_owned(),
+            &match &name {
+                Some(n) => Lf!("Checking {n}…", "Проверяем {n}…"),
+                None => L("Checking the adapter…", "Проверяем адаптер…").to_owned(),
             },
             L("Checking…", "Проверка…"),
             L(
@@ -494,14 +481,10 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
             .to_owned(),
             L("No adapter", "Нет адаптера"),
             // Where to choose another one, if it does not come back by itself.
-            format!(
-                "{}. {}",
-                engine_text(reason).trim_end_matches('.'),
-                // «Здоровье Эфира» has the way to choose another one too.
-                L(
-                    "Click to see what is wrong and choose another",
-                    "Щёлкните, чтобы посмотреть, что не так, и выбрать другой",
-                )
+            Lf!(
+                "{why}. Click to see what is wrong and choose another",
+                "{why}. Щёлкните, чтобы посмотреть, что не так, и выбрать другой",
+                why = engine_text(reason).trim_end_matches(crate::i18n::STOPS),
             ),
         ),
         Some(Link::Up {
@@ -510,20 +493,11 @@ fn pill(p: &Palette, m: &AppModel) -> Pill {
             listen_port,
         }) => {
             let where_ = format!("{address}{}", port(*listen_port));
-            let (label, tip) = match lang() {
-                Lang::En => (
-                    format!("Only {adapter} · kill switch"),
-                    format!(
-                        "Air, seeding through the VPN, goes only through {adapter} ({where_}). If the adapter disappears, Air stops at once; everything else keeps going. Click for Air's health."
-                    ),
-                ),
-                Lang::Ru => (
-                    format!("Только через {adapter}"),
-                    format!(
-                        "Эфир, раздача через VPN, идёт только через {adapter} ({where_}). Если адаптер пропадёт, Эфир сразу остановится, а остальное продолжит работать. Щёлкните, чтобы открыть «Здоровье Эфира»."
-                    ),
-                ),
-            };
+            let label = Lf!("Only {adapter} · kill switch", "Только через {adapter}");
+            let tip = Lf!(
+                "Air, seeding through the VPN, goes only through {adapter} ({where_}). If the adapter disappears, Air stops at once; everything else keeps going. Click for Air's health.",
+                "Эфир, раздача через VPN, идёт только через {adapter} ({where_}). Если адаптер пропадёт, Эфир сразу остановится, а остальное продолжит работать. Щёлкните, чтобы открыть «Здоровье Эфира».",
+            );
             // The light theme tints the pill a little less (`:root.light .pill-ok`).
             Pill {
                 name: true,
@@ -575,12 +549,17 @@ struct Widths {
     net_dot: f32,
     /// The short label may be cut (`Pill::name`).
     net_name: bool,
-    /// The speed, the theme and Settings (the gaps between them are among the bar's seven).
+    /// The speed and Settings (the gaps between them are among the bar's six).
     tools: f32,
-    /// What the speed button says beside its sign, with the gap: the limits or «Тихо».
+    /// What the speed button says beside its sign, with the gap: what holds the speeds and at
+    /// what; and in one word, where that is shorter.
     limits: f32,
+    limits_brief: f32,
     /// The badge of what needs mending with its gap; 0 while there is nothing.
     fixes: f32,
+    /// The pill of a newer version with its gap: with its word, and its sign alone; 0 while there
+    /// is none.
+    update: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +576,10 @@ struct Fit {
     kbd: bool,
     word: bool,
     limits: bool,
+    /// The limits in one word.
+    brief: bool,
+    /// The pill of a newer version says its word.
+    update: bool,
     name: bool,
     counts: bool,
     /// Between the parts of the bar.
@@ -605,19 +588,34 @@ struct Fit {
     tab_max: f32,
 }
 
-/// A narrow window or big text: the bar gives way in a planned order. The network status
+/// A narrow window or big text: the bar gives way in a planned order. What holds the speeds is
+/// said in a word («Тихо», without the numbers its tooltip has). The network status
 /// shortens (an adapter's name is cut with "…" at the last; for words of ours the command box
 /// gives its shortcut first), then keeps only its dot; the command box drops
 /// its shortcut, then its word; the speed button its limits (it stays amber); the name beside the
 /// mark goes; the tabs drop their counts, the parts stand closer, and
 /// at last the tabs' names are cut short. The tabs, the badge «Что починить» and the window buttons
 /// always stay.
+///
+/// The pill of a newer version pushes nothing out: it says its word only where the rest of the bar
+/// stays as it is beside its sign alone.
 fn fit(w: &Widths) -> Fit {
+    let with = |update: f32| fit_beside(w, update);
+    let sign = with(w.update[1]);
+    // At its narrowest the bar gives nothing more, whatever stands in it.
+    let word = sign.tab_max > TAB_MIN && Fit { update: false, ..with(w.update[0]) } == sign;
+    Fit { update: word, ..sign }
+}
+
+/// `fit` with so much of the bar taken by the pill of a newer version.
+fn fit_beside(w: &Widths, update: f32) -> Fit {
     let mut f = Fit {
         net: Net::Full,
         kbd: true,
         word: true,
         limits: true,
+        brief: false,
+        update: false,
         name: true,
         counts: true,
         gap: GAP,
@@ -638,17 +636,29 @@ fn fit(w: &Widths) -> Fit {
             + if f.word { w.word } else { 0. }
             + if f.kbd { w.kbd } else { 0. }
             + w.tools
-            + if f.limits { w.limits } else { 0. }
+            + match (f.limits, f.brief) {
+                (false, _) => 0.,
+                (_, true) => w.limits_brief,
+                _ => w.limits,
+            }
             + w.fixes
+            + update
             + SPACER
-            + f.gap * 7.
+            + f.gap * 6.
     };
     if w.room <= 0. {
         return f;
     }
-    let left = w.room - rest(&f);
+    let mut left = w.room - rest(&f);
     if left >= w.net_full {
         return f;
+    }
+    if w.limits_brief < w.limits {
+        f.brief = true;
+        left = w.room - rest(&f);
+        if left >= w.net_full {
+            return f;
+        }
     }
     if left >= if w.net_name { w.net_short.min(NET_MIN) } else { w.net_short } {
         f.net = Net::Short;
@@ -693,17 +703,22 @@ impl Render for TitleBarView {
         let engine = m.engine_now();
         let quiet_on = engine.as_ref().is_some_and(|s| s.speed_mode == SpeedMode::Quiet);
         let limits = engine.as_ref().and_then(speed_menu::limits_text);
-        let held = if quiet_on {
-            Some(L("Quiet", "Тихо").to_owned())
-        } else {
-            limits.clone()
+        // What it says, and the same in a word.
+        let held = match (&limits, quiet_on) {
+            (Some(l), true) => {
+                let quiet = L("Quiet", "Тихо");
+                Some([format!("{quiet} · {l}"), quiet.to_owned()])
+            }
+            (Some(l), false) => Some([l.clone(), l.clone()]),
+            (None, true) => Some([L("Quiet", "Тихо"); 2].map(str::to_owned)),
+            (None, false) => None,
         };
-        let theme_pref = m.prefs.theme;
         let settings_open = m.settings_open;
         let remote_saved = m.remote_saved;
         let pill = pill(&p, m);
-        let (fixes_n, fixes_red) = fixes::tally(m);
+        let (fixes_n, fixes_red) = self.mend.tally(m);
         let fixes_probe = fixes::badge_probe(m);
+        let say = m.update_say();
         let maximized = window.is_maximized();
         let tabs = m.tabs();
         let shown = tabs.shown();
@@ -722,9 +737,9 @@ impl Render for TitleBarView {
             };
             let n = shown.len().min(3) as f32;
             let dot = if pill.spin { 12. } else { 6. };
-            let held_w = held
-                .as_deref()
-                .map_or(0., |s| 5. + tw(window, s, 12., FontWeight::SEMIBOLD));
+            let [held_w, brief_w] = held.as_ref().map_or([0.; 2], |both| {
+                [0, 1].map(|i| 5. + tw(window, &both[i], 12., FontWeight::SEMIBOLD))
+            });
             let mut tab_widths = Vec::new();
             for &t in shown.iter().take(3) {
                 let label = if renaming_tab == Some(t) {
@@ -742,7 +757,7 @@ impl Render for TitleBarView {
             }
             fit(&Widths {
                 // A few pixels of slack for the rounding of the layout.
-                room: window.viewport_size().width.as_f32()
+                room: crate::chrome::room(window).width.as_f32()
                     - chrome::lead(16., window)
                     - GAP
                     - chrome::captions()
@@ -758,22 +773,26 @@ impl Render for TitleBarView {
                 tabs_frame: 8. + 2. + 6. + 2. * (n - 1.).max(0.) + n * (10. + 12. + 16. + 8.),
                 tabs: tab_widths,
                 palette: 34.,
-                word: 8. + tw(window, L("Commands", "Команды"), 12., FontWeight::NORMAL),
+                // Its edges too: without the word the box is a square of its own width.
+                word: 2. + 8. + tw(window, L("Commands", "Команды"), 12., FontWeight::NORMAL),
                 kbd: 8. + 12. + 7. + tw(window, &crate::keys::shown("Ctrl+P"), 10.5, FontWeight::MEDIUM),
                 net_full: 16. + dot + 8. + tw(window, &pill.label, 11.5, FontWeight::MEDIUM),
                 net_short: 16. + dot + 8. + tw(window, &pill.short, 11.5, FontWeight::MEDIUM),
                 net_dot: 16. + dot,
                 net_name: pill.name,
                 tools: if held.is_some() { SPEED_HELD } else { 34. }
-                    + 2. * 34.
+                    + 34.
                     + if remote_saved { GAP + 34. } else { 0. },
                 limits: held_w,
+                limits_brief: brief_w,
                 fixes: if fixes_n > 0 {
                     let n = tw(window, &fixes_n.to_string(), 12., FontWeight::SEMIBOLD);
                     GAP + 2. + 20. + 12. + 6. + n
                 } else {
                     0.
                 },
+                update: button::widths(&say, window)
+                    .map(|w| if w > 0. { GAP + w } else { 0. }),
             })
         };
 
@@ -862,34 +881,29 @@ impl Render for TitleBarView {
                 TabId::All => L("Seeds and downloads together", "Раздачи и загрузки вместе"),
             };
             // What the number counts, in the words of the chip that shows the same.
-            let counted = match (t, lang()) {
-                (TabId::Air, Lang::En) => format!(" · {count} seeding"),
-                (TabId::Air, Lang::Ru) => format!(
-                    " · {count} {}",
-                    crate::i18n::plural(count as u64, ["", ""], ["отдаёт", "отдают", "отдают"])
+            let counted = match t {
+                TabId::Air => Lf!(
+                    " · {count} seeding",
+                    " · {count} {ru_word}",
+                    ru_word = crate::i18n::plural(count as u64, ["", ""], ["отдаёт", "отдают", "отдают"]),
                 ),
-                (TabId::Intake, Lang::En) => format!(" · {count} downloading"),
-                (TabId::Intake, Lang::Ru) => format!(
-                    " · {count} {}",
-                    crate::i18n::plural(count as u64, ["", ""], ["качается", "качаются", "качаются"])
+                TabId::Intake => Lf!(
+                    " · {count} downloading",
+                    " · {count} {ru_word}",
+                    ru_word = crate::i18n::plural(count as u64, ["", ""], ["качается", "качаются", "качаются"]),
                 ),
-                (TabId::All, Lang::En) => format!(" · {count} active"),
-                (TabId::All, Lang::Ru) => format!(
-                    " · {count} {}",
-                    crate::i18n::plural(count as u64, ["", ""], ["активна", "активны", "активны"])
+                TabId::All => Lf!(
+                    " · {count} active",
+                    " · {count} {ru_word}",
+                    ru_word = crate::i18n::plural(count as u64, ["", ""], ["активна", "активны", "активны"]),
                 ),
-                (TabId::Stats, _) => String::new(),
+                TabId::Stats => String::new(),
             };
-            let hint = match lang() {
-                Lang::En => format!(
-                    "{what}{counted} (Ctrl+{}) · double-click to rename, right-click for more",
-                    slot + 1
-                ),
-                Lang::Ru => format!(
-                    "{what}{counted} (Ctrl+{}) · двойной щелчок — переименовать, правый — ещё",
-                    slot + 1
-                ),
-            };
+            let hint = Lf!(
+                "{what}{counted} (Ctrl+{slot}) · double-click to rename, right-click for more",
+                "{what}{counted} (Ctrl+{slot}) · двойной щелчок — переименовать, правый — ещё",
+                slot = slot + 1,
+            );
             let hint = crate::i18n::here(hint);
             // The label lights up as the highlight arrives under it (same weight, only colour).
             let color = theme::mix(p.text, p.text_2, lit[slot]);
@@ -1070,7 +1084,7 @@ impl Render for TitleBarView {
                 let tip = if pill.tip.is_empty() {
                     pill.label
                 } else {
-                    format!("{}. {}", pill.label, pill.tip)
+                    format!("{}{stop}{}", pill.label, pill.tip, stop = crate::i18n::stop())
                 };
                 ((fit.net == Net::Short).then_some(pill.short), tip)
             }
@@ -1158,6 +1172,9 @@ impl Render for TitleBarView {
                 }))
         });
 
+        let model = self.model.clone();
+        let update = self.update.draw(&model, fit.update, &p, window, cx);
+
         let (tool_hover_bg, tool_hover_fg) = (p.raise_2, p.text);
         // Short of room it drops its shortcut, then its word: a square with the magnifier.
         let palette_face = div()
@@ -1204,14 +1221,14 @@ impl Render for TitleBarView {
         )
         .tooltip(tip(L(
             "Command palette — search actions, torrents & settings (Ctrl+P)",
-            "Палитра команд — быстрый поиск действий, торрентов и настроек (Ctrl+P)",
+            "Палитра команд: быстрый поиск действий, раздач и настроек (Ctrl+P)",
         )))
         .on_click(cx.listener(|this, _, _, cx| {
             this.model.update(cx, |m, cx| m.toggle_palette(cx));
         }));
 
-        // The speed: a rocket while nothing holds it; amber, with what does, when a limit or
-        // Quiet mode is on. A press opens its menu, Ctrl+Shift+Q is Quiet at once.
+        // The speed limits: a gauge, as in their menu; amber, with what holds the speeds, when one
+        // is set or Quiet mode is on. A press opens the menu, Ctrl+Shift+Q is Quiet at once.
         let speed_open = self.speed.is_open();
         let (speed_bg, speed_hover, speed_fg, speed_hover_fg) = if held.is_some() {
             let on = p.amber.opacity(0.24);
@@ -1222,13 +1239,19 @@ impl Render for TitleBarView {
         } else {
             (gpui_kit::transparent_black(), tool_hover_bg, p.text_2, tool_hover_fg)
         };
-        let speed_tip = match (&limits, quiet_on, lang()) {
-            (None, _, Lang::En) => "No speed limits. Click to set one\nCtrl+Shift+Q: Quiet mode at once".to_owned(),
-            (None, _, Lang::Ru) => "Скорость без пределов. Щёлкните, чтобы задать предел\nCtrl+Shift+Q — сразу тихий режим".to_owned(),
-            (Some(l), true, Lang::En) => format!("Quiet mode: {l}. Click to change the limits\nCtrl+Shift+Q: back to full speed"),
-            (Some(l), true, Lang::Ru) => format!("Тихий режим: {l}. Щёлкните, чтобы сменить пределы\nCtrl+Shift+Q — вернуть полную скорость"),
-            (Some(l), false, Lang::En) => format!("Speed limits: {l}. Click to change them\nCtrl+Shift+Q: Quiet mode at once"),
-            (Some(l), false, Lang::Ru) => format!("Пределы скорости: {l}. Щёлкните, чтобы сменить\nCtrl+Shift+Q — сразу тихий режим"),
+        let speed_tip = match (&limits, quiet_on) {
+            (None, _) => L(
+                "No speed limits. Click to set one\nCtrl+Shift+Q: Quiet mode at once",
+                "Скорость без пределов. Щёлкните, чтобы задать предел\nCtrl+Shift+Q — сразу тихий режим",
+            ).to_owned(),
+            (Some(l), true) => Lf!(
+                "Quiet mode: {l}. Click to change the limits\nCtrl+Shift+Q: back to full speed",
+                "Тихий режим: {l}. Щёлкните, чтобы сменить пределы\nCtrl+Shift+Q — вернуть полную скорость",
+            ),
+            (Some(l), false) => Lf!(
+                "Speed limits: {l}. Click to change them\nCtrl+Shift+Q: Quiet mode at once",
+                "Пределы скорости: {l}. Щёлкните, чтобы сменить\nCtrl+Shift+Q — сразу тихий режим",
+            ),
         };
         let speed_face = div()
             .relative()
@@ -1255,15 +1278,11 @@ impl Render for TitleBarView {
             .child(self.speed.probe())
             // What is on is filled.
             .child(theme::svg_icon_inherit_as(
-                match (quiet_on, held.is_some()) {
-                    (true, _) => "feather",
-                    (_, true) => "gauge",
-                    _ => "rocket",
-                },
+                if quiet_on { "feather" } else { "gauge" },
                 16.,
                 held.is_some(),
             ))
-            .children(held.filter(|_| fit.limits));
+            .children(held.filter(|_| fit.limits).map(|[full, brief]| if fit.brief { brief } else { full }));
         let speed_btn = tool("tb-speed", speed_face, speed_hover, speed_hover_fg, None)
             .debug_selector(|| "tb-speed".into())
             .when(!speed_open, |d| d.tooltip(tip(speed_tip)))
@@ -1274,40 +1293,17 @@ impl Render for TitleBarView {
                     cx.stop_propagation();
                     window.prevent_default();
                     let model = this.model.clone();
-                    SpeedMenu::press(this, |v| &mut v.speed, &model, false, window, cx);
+                    SpeedMenu::press(this, |v| &mut v.speed, &model, window, cx);
                 }),
             )
             .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                 if matches!(e, ClickEvent::Keyboard(_)) {
                     let model = this.model.clone();
-                    SpeedMenu::press(this, |v| &mut v.speed, &model, false, window, cx);
+                    SpeedMenu::press(this, |v| &mut v.speed, &model, window, cx);
                 }
             }));
-        let speed_menu = self.speed.draw("tb-speed-menu", false, window, cx);
+        let speed_menu = self.speed.draw("tb-speed-menu", window, cx);
 
-        let (theme_icon, theme_tip) = match theme_pref {
-            ThemePref::Dark => (
-                "moon",
-                L(
-                    "Theme: Dark — click to switch (Ctrl+Shift+T)",
-                    "Тема: тёмная — переключить (Ctrl+Shift+T)",
-                ),
-            ),
-            ThemePref::Light => (
-                "sun",
-                L(
-                    "Theme: Light — click to switch (Ctrl+Shift+T)",
-                    "Тема: светлая — переключить (Ctrl+Shift+T)",
-                ),
-            ),
-            ThemePref::System => (
-                "monitor",
-                L(
-                    "Theme: Match Windows — click to switch (Ctrl+Shift+T)",
-                    "Тема: как в Windows — переключить (Ctrl+Shift+T)",
-                ),
-            ),
-        };
         let square = || {
             div()
                 .flex_shrink_0()
@@ -1318,20 +1314,6 @@ impl Render for TitleBarView {
                 .items_center()
                 .justify_center()
         };
-        let theme_btn = tool(
-            "tb-theme",
-            square()
-                .text_color(p.text_2)
-                .child(theme::svg_icon_inherit(theme_icon, 16.)),
-            tool_hover_bg,
-            tool_hover_fg,
-            None,
-        )
-        .tooltip(tip(theme_tip))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.model.update(cx, |m, cx| m.cycle_theme(cx));
-        }));
-
         // Only for who has one: the page of a qBittorrent on another computer.
         let remote = remote_saved.then(|| {
             tool(
@@ -1367,52 +1349,6 @@ impl Render for TitleBarView {
             this.model
                 .update(cx, |m, cx| m.open_settings(true, None, cx));
         }));
-
-        let cap = |id: &'static str, g: char, area: WindowControlArea, close: bool| {
-            let (hover_bg, hover_fg): (Hsla, Hsla) = if close {
-                // Windows' own red of the close button (`.cap-x:hover`).
-                (gpui_kit::rgb(0xc42b1c).into(), gpui_kit::white())
-            } else {
-                (p.raise_2, p.text)
-            };
-            div()
-                .id(id)
-                .w(px(size::CAPTION_BUTTON))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(p.text_2)
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .window_control_area(area)
-                .child(theme::caption_icon(g, 10.))
-        };
-        let caps = div()
-            .flex()
-            .flex_shrink_0()
-            .h_full()
-            .child(cap(
-                "cap-min",
-                glyph::MINIMIZE,
-                WindowControlArea::Min,
-                false,
-            ))
-            .child(cap(
-                "cap-max",
-                if maximized {
-                    glyph::RESTORE
-                } else {
-                    glyph::MAXIMIZE
-                },
-                WindowControlArea::Max,
-                false,
-            ))
-            .child(cap(
-                "cap-close",
-                glyph::CLOSE,
-                WindowControlArea::Close,
-                true,
-            ));
 
         // A tab's menu drops in at the pointer and leaves the same way.
         let menu_v = anim::pop(window, cx, "tb-tab-menu", self.menu.is_some());
@@ -1489,14 +1425,14 @@ impl Render for TitleBarView {
                     .child(switch)
                     .child(palette_btn)
                     .child(div().flex_1().min_w(px(SPACER)))
+                    .children(update)
                     .children(fixes_badge)
                     .child(net)
                     .children(remote)
                     .child(speed_btn)
-                    .child(theme_btn)
                     .child(settings),
             )
-            .children((chrome::captions() > 0.).then_some(caps))
+            .child(chrome::buttons(&p, maximized))
             .children(menu_el)
             .children(speed_menu)
     }
@@ -1520,14 +1456,16 @@ mod tests {
             net_short: 110.,
             net_dot: 22.,
             net_name: true,
-            tools: 126.,
+            tools: 92.,
             limits: 0.,
+            limits_brief: 0.,
             fixes: 0.,
+            update: [0.; 2],
         }
     }
 
-    /// Everything but the network pill: 60 + 70 + 150 + 190 + 32 + 34 + 60 + 50 + 126 + 92.
-    const REST: f32 = 864.;
+    /// Everything but the network pill: 60 + 70 + 150 + 190 + 32 + 34 + 60 + 50 + 92 + 80.
+    const REST: f32 = 818.;
 
     /// The badge takes its room from the others and never goes itself.
     #[test]
@@ -1543,12 +1481,27 @@ mod tests {
         assert_eq!(with(REST + 22.), fit(&widths(REST + 22. - 60.)));
     }
 
+    /// A newer version pushes nothing out with its word, and with its sign no more than the sign.
+    #[test]
+    fn the_pill_of_a_newer_version_says_its_word_where_there_is_room_to_spare() {
+        let with = |room: f32| fit(&Widths { update: [110., 40.], ..widths(room) });
+        let f = with(REST + 110. + 220.);
+        assert!(f.update && f.net == Net::Full);
+        let f = with(REST + 109. + 220.);
+        assert!(!f.update && f.net == Net::Full, "the network keeps its words, the pill its sign");
+        for room in [300., 500., 700., 800., 900., 1000., 1100.] {
+            let beside = Fit { update: false, ..with(room) };
+            assert_eq!(beside, Fit { update: false, ..fit(&widths(room - 40.)) }, "{room}");
+        }
+    }
+
     /// The words of the speed button go after those of the command box, before the name.
     #[test]
     fn the_limits_give_way_after_the_commands() {
         let with = |room: f32| {
             fit(&Widths {
                 limits: 80.,
+                limits_brief: 80.,
                 ..widths(room)
             })
         };
@@ -1557,6 +1510,11 @@ mod tests {
         assert!(!f.word && f.limits && f.name);
         let f = with(REST + 80. + 22. - 111.);
         assert!(!f.limits && f.name);
+        // The numbers go before anything else does, the word stays.
+        let quiet = |room: f32| fit(&Widths { limits: 120., limits_brief: 45., ..widths(room) });
+        assert!(!quiet(REST + 120. + 220.).brief);
+        let f = quiet(REST + 45. + 220.);
+        assert!(f.brief && f.limits && f.net == Net::Full && f.kbd);
     }
 
     #[test]

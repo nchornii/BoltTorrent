@@ -148,6 +148,55 @@ impl BoundTrackerNet {
         max_body: usize,
         insecure_tls: bool,
     ) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+        let (resp, _conn) = self.send(url, method, headers, body, insecure_tls).await?;
+        let status = resp.status().as_u16();
+        let location = location_of(resp.headers());
+        let body = timeout(
+            REQUEST_TIMEOUT,
+            Limited::new(resp.into_body(), max_body).collect(),
+        )
+        .await
+        .context("tracker response timed out")?
+        .map_err(|e| anyhow::anyhow!("error reading tracker response: {e}"))?
+        .to_bytes();
+        Ok((status, location, body.to_vec()))
+    }
+
+    /// GET with its body left to be read (`Session::http_get`): the last status, where the
+    /// redirects led, the headers and the body.
+    pub(crate) async fn get_streamed(
+        &self,
+        mut url: Url,
+        headers: http::HeaderMap,
+        max_redirects: usize,
+    ) -> anyhow::Result<(u16, Url, http::HeaderMap, BoundBody)> {
+        for _ in 0..=max_redirects {
+            let (resp, conn) = self
+                .send(&url, http::Method::GET, headers.clone(), Bytes::new(), false)
+                .await?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(to) = location_of(resp.headers())
+            {
+                url = url.join(&to).context("bad redirect location")?;
+                continue;
+            }
+            let (head, body) = resp.into_parts();
+            return Ok((status, url, head.headers, BoundBody { body, _conn: conn }));
+        }
+        bail!("too many redirects")
+    }
+
+    /// Sends one request through the adapter; its answer's body is still to come, over the
+    /// connection that goes with the answer.
+    async fn send(
+        &self,
+        url: &Url,
+        method: http::Method,
+        headers: http::HeaderMap,
+        body: Bytes,
+        insecure_tls: bool,
+    ) -> anyhow::Result<(http::Response<hyper::body::Incoming>, ConnTask)> {
         let https = match url.scheme() {
             "http" => false,
             "https" => true,
@@ -214,35 +263,19 @@ impl BoundTrackerNet {
         async fn exchange<S>(
             io: S,
             req: http::Request<Full<Bytes>>,
-            max_body: usize,
-        ) -> anyhow::Result<(u16, Option<String>, Vec<u8>)>
+        ) -> anyhow::Result<(http::Response<hyper::body::Incoming>, ConnTask)>
         where
             S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
         {
             let (mut sender, conn) =
                 hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-            let conn_task = tokio::spawn(async move {
+            let conn_task = ConnTask(tokio::spawn(async move {
                 let _ = conn.await;
-            });
+            }));
             let resp = timeout(REQUEST_TIMEOUT, sender.send_request(req))
                 .await
                 .context("tracker request timed out")??;
-            let status = resp.status().as_u16();
-            let location = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let body = timeout(
-                REQUEST_TIMEOUT,
-                Limited::new(resp.into_body(), max_body).collect(),
-            )
-            .await
-            .context("tracker response timed out")?
-            .map_err(|e| anyhow::anyhow!("error reading tracker response: {e}"))?
-            .to_bytes();
-            conn_task.abort();
-            Ok((status, location, body.to_vec()))
+            Ok((resp, conn_task))
         }
 
         if https {
@@ -257,17 +290,51 @@ impl BoundTrackerNet {
                 async move { connector.connect(tls_host, stream).await }
             };
             // The system's own check would ask for missing certificates past the adapter.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let connecting = crate::tls_roots::connect(tls_host, stream, insecure_tls)?;
             let tls = timeout(CONNECT_TIMEOUT, connecting)
                 .await
                 .context("TLS handshake timed out")?
                 .context("TLS handshake failed")?;
-            exchange(tls, req, max_body).await
+            exchange(tls, req).await
         } else {
-            exchange(stream, req, max_body).await
+            exchange(stream, req).await
         }
     }
+}
+
+/// The task that carries one connection; it ends with its answer.
+struct ConnTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The body of an answer that came through the adapter.
+pub(crate) struct BoundBody {
+    body: hyper::body::Incoming,
+    _conn: ConnTask,
+}
+
+impl BoundBody {
+    pub(crate) async fn chunk(&mut self) -> anyhow::Result<Option<Bytes>> {
+        while let Some(frame) = self.body.frame().await {
+            // Trailers say nothing about the file.
+            if let Ok(data) = frame?.into_data() {
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn location_of(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get(http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
 }
 
 impl librqbit_upnp::UpnpHttp for BoundTrackerNet {

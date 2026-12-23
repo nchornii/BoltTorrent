@@ -66,11 +66,11 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = OURS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut out = gpui_kit::assets::AllAssets.list(path)?;
+        let mut out = gpui_kit::assets::Assets.list(path)?;
         out.extend(
             OURS.iter()
                 .map(|(p, _)| *p)

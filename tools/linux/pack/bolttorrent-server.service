@@ -1,0 +1,50 @@
+# BoltTorrent as a server without a window, for systemd. docs/SERVER.md has every step; in short:
+#
+#   sudo install -m755 bolttorrent-server /usr/local/bin/
+#   sudo install -m644 bolttorrent-server.service /etc/systemd/system/
+#   sudo systemctl enable --now bolttorrent-server
+#   journalctl -u bolttorrent-server          # the password for the first sign-in stands there
+#
+# What to change is best kept apart from this file: sudo systemctl edit bolttorrent-server
+
+[Unit]
+Description=BoltTorrent server
+Documentation=https://github.com/Piwqust/BoltTorrent/blob/main/docs/SERVER.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bolttorrent-server
+
+# A user made for it, and the folder /var/lib/bolttorrent-server, which stays the same. To write into folders of yours,
+# say who you are instead: User=ann, and DynamicUser=no.
+DynamicUser=yes
+StateDirectory=bolttorrent-server
+Environment=BOLTTORRENT_DATA_DIR=%S/bolttorrent-server
+Environment=BOLTTORRENT_DOWNLOAD_DIR=%S/bolttorrent-server/downloads
+
+# The Web UI answers on this computer only. For the whole network:
+#Environment=BOLTTORRENT_WEBUI_ADDRESS=*
+
+# A stop saves the list, then tells the trackers.
+Environment=BOLTTORRENT_STOP_TIMEOUT=25
+TimeoutStopSec=35
+Restart=on-failure
+RestartSec=5
+
+# It needs nothing of all this. Folders outside /var/lib/bolttorrent-server: ReadWritePaths=/srv/media
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

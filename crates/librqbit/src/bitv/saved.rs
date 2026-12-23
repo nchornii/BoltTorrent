@@ -70,7 +70,7 @@ pub(crate) fn read_part(bytes: &[u8], bitfield_len: usize) -> Option<(BF, BF)> {
 }
 
 /// Writes a whole file that is on the disk before it takes its name.
-fn write_whole(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let mut file =
@@ -81,7 +81,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("error renaming {tmp:?} to {path:?}"))
 }
 
-fn remove_if_there(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn remove_if_there(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("error removing {path:?}"))

@@ -11,7 +11,7 @@ impl World {
         let torrent = fs::read(self.root().join("Pack.torrent")).unwrap();
         let mut world = Self {
             layout: TorrentLayout::of(torrent.clone().into(), NameRules::Utf8).unwrap(),
-            engine: Some(Self::engine_at(root.path())),
+            engine: Some(offline(root.path())),
             dir: root,
             session: None,
             hash: self.hash.clone(),
@@ -98,7 +98,7 @@ async fn made_up_ends_are_not_believed() {
     seed.deleted_files.insert(1, KeptEnds { head: 1, tail: 0 });
     seed.deleted_files.insert(77, KeptEnds { head: u64::MAX, tail: 9 });
     let root = tempfile::tempdir().unwrap();
-    let engine = World::engine_at(root.path());
+    let engine = offline(root.path());
     let done = engine.restore(vec![Returning::new(seed, torrent).unwrap()]).await.unwrap();
     assert_eq!(done.added.len(), 1);
     assert!(engine.shared.seed(&w.hash).unwrap().deleted_files.is_empty());

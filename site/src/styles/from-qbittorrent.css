@@ -1,0 +1,112 @@
+/* From qBittorrent: two racks on one line, then what moves, how, and what your other programs see */
+html:not(.js) .fq-js { display: none !important; }
+
+.fq-top { position: relative; height: calc(100svh - var(--head)); min-height: 44rem; overflow: clip; }
+.fq-fig { position: absolute; inset: 0; }
+.fq-svg { position: absolute; inset: 0; }
+.fq-top > .cols { position: relative; height: 100%; pointer-events: none; }
+.fq-top > .cols > * { pointer-events: auto; }
+.fq-top h1 { position: absolute; right: var(--m); top: 2.75rem; width: calc(5 * var(--col) - var(--pad)); font-size: 5.25rem; }
+.fq-lead { position: absolute; right: var(--m); top: 14.25rem; width: calc(3 * var(--col) - var(--pad)); padding-right: 1rem; font-size: 1.375rem; }
+.fq-do { position: absolute; left: calc(var(--m) + var(--pad)); bottom: 2.75rem; width: calc(2.3 * var(--col)); }
+.fq-do p { font-size: 1.1875rem; line-height: 1.4; margin-bottom: 1rem; font-weight: 500; }
+.fq-btns { display: flex; gap: .5rem; }
+.fq-btns .btn { white-space: nowrap; }
+.fq-things { position: absolute; right: calc(var(--m)); bottom: 2.75rem; width: calc(2 * var(--col)); padding: .375rem; margin: 0; border: 1px solid var(--line); border-radius: 1.25rem; background: var(--card); }
+.fq-things legend { float: left; width: 100%; padding: .5rem .875rem .45rem; font-weight: 500; }
+.fq-things label { position: relative; display: block; clear: both; cursor: pointer; }
+.fq-things input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.fq-things span { display: block; padding: .45rem .875rem .55rem; border-radius: .875rem; font-size: 1.125rem; line-height: 1.35; transition: background-color .14s, color .14s; }
+.fq-things label:hover span { background: var(--tint); }
+.fq-things input:checked + span { background: var(--lemon); color: var(--on-lemon); font-weight: 500; }
+.fq-things input:focus-visible + span { outline: 2px solid var(--ink); outline-offset: 2px; position: relative; z-index: 1; }
+.js .fq-table { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.fq-table table { border-collapse: collapse; } .fq-table :is(th, td) { text-align: left; padding: .4rem 1rem .4rem 0; border-top: 1px solid var(--line); } .fq-table caption { text-align: left; }
+html:not(.js) .fq-top { height: auto; min-height: 0; padding-block: 3rem 5rem; } html:not(.js) .fq-top > .cols { display: block; } html:not(.js) .fq-top > .cols > * { position: static; width: auto; margin-bottom: 2rem; padding-inline: var(--pad); }
+
+.fq-row { cursor: grab; touch-action: pan-y; outline: none; } .fq-row:active { cursor: grabbing; } .fq-row.done { cursor: default; }
+.fq-row:focus-visible .f-thick { stroke-width: 2.6; }
+.fq-copy { pointer-events: none; }
+.fq-face text { font-weight: 500; letter-spacing: -.012em; fill: var(--ink); user-select: none; }
+.fq-face rect { fill: var(--lemon); } .settled .fq-face rect { transition: x .24s calc(var(--i) * 22ms) var(--snap), width .24s calc(var(--i) * 22ms) var(--snap); } .fq-face .v { fill: var(--on-lemon); font-variant-numeric: normal; }
+.fq-copy .fq-face text { fill: var(--on-lemon); } .fq-copy .fq-face rect { fill: #131215; } .fq-copy .fq-face .v { fill: #e4f21a; }
+.fq-copy .f-left, .fq-copy .f-right { transition: fill .3s; }
+.fq-copy.stopped .f-left { fill: var(--f-left); } .fq-copy.stopped .f-right { fill: var(--f-right); } .fq-copy.stopped .fq-face text:first-child { fill: var(--ink); }
+.fq-copy.stopped .fq-face rect { fill: var(--ink); } .fq-copy.stopped .fq-face .v { fill: var(--paper); }
+.fq-sock { fill: none; stroke: #a19f9a; stroke-width: .9; stroke-dasharray: 5 4; }
+.fq-name { font-weight: 600; letter-spacing: -.035em; fill: var(--ink); }
+
+/* What moves, what changes, what stays */
+.fq-one { grid-column: 1 / 4; } .fq-parts { margin: 2.5rem 2.5rem 0 var(--pad); } .fq-parts svg { width: 100%; height: auto; overflow: visible; } .fq-one .note { margin-top: 1rem; width: fit-content; }
+.fq-comes > div { transition: background-color .14s, color .14s; } .fq-moves .fq-comes > div.on { background: var(--lemon); color: var(--on-lemon); }
+.fq-moves .cols { row-gap: 5rem; }
+.fq-comes { --mark-r: 1.25rem; } .fq-moves dl { padding: .375rem; border: 1px solid var(--line); border-radius: var(--r4); background: var(--card); }
+.fq-moves dl > div { position: relative; display: grid; padding: .8rem .375rem 1rem; border-radius: 1.25rem; }
+.fq-moves dl > div + div::before { content: ""; position: absolute; inset: 0 1.125rem auto; height: 1px; background: var(--line); } .fq-moves dl > div.on::before, .fq-moves dl > div.on + div::before { visibility: hidden; }
+.fq-moves dt { font-weight: 500; font-size: 1.375rem; line-height: 1.3; letter-spacing: -.014em; padding-inline: var(--pad); } .fq-moves dd { padding-inline: var(--pad); text-wrap: pretty; }
+.fq-comes { grid-column: 4 / 9; } .fq-comes > div { grid-template-columns: 2fr 3fr; } .fq-comes dd { padding-top: .2rem; }
+.fq-change { grid-column: 1 / 5; } .fq-stay { grid-column: 5 / 9; } .fq-change, .fq-stay { display: contents; }
+.fq-moves .fq-change h2, .fq-moves .fq-stay h2 { font-size: 2.25rem; padding-inline: var(--pad); align-self: end; grid-row: 2; } .fq-change h2 { grid-column: 1 / 5 !important; } .fq-stay h2 { grid-column: 5 / 9 !important; }
+.fq-change dl, .fq-stay dl { grid-row: 3; margin-top: -3.75rem; align-self: start; } .fq-change dl { grid-column: 1 / 5; margin-right: .625rem; } .fq-stay dl { grid-column: 5 / 9; } .fq-change dd, .fq-stay dd { margin-top: .2rem; max-width: 38rem; }
+
+/* How it is done */
+.fq-how h2 { grid-column: 1 / 7; margin-bottom: 2.75rem; }
+.fq-steps { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .625rem; }
+.fq-steps li { display: flex; flex-direction: column; padding: .5rem 1.25rem 1.5rem; border: 1px solid var(--line); border-radius: var(--r4); background: var(--card); }
+.fq-steps li > b { font-size: 6.5rem; font-weight: 500; line-height: 1; letter-spacing: -.05em; margin: .5rem 0 1rem -.04em; width: fit-content; padding-right: .08em; }
+.fq-steps li > div { } .fq-steps h3 { font-size: 1.5rem; margin-bottom: .4rem; } .fq-steps p + p { margin-top: .75rem; }
+.fq-bar { display: flex; flex-direction: column; padding: .25rem; border: 1px solid var(--line-2); border-radius: var(--r3); background: var(--lift); font-weight: 500; font-size: .9375rem; line-height: 1.35; } .fq-bar span { padding: .55rem .7rem .6rem; } .fq-bar i { font-style: normal; background: var(--lemon); color: var(--on-lemon); border-radius: .75rem; padding: .4rem .7rem .5rem; }
+.fq-after { grid-column: 1 / 5; margin-top: 4rem; padding: 0 2.5rem 0 var(--pad); } .fq-after h3 { font-size: 2.25rem; line-height: 1.2; letter-spacing: -.03em; margin-bottom: 1rem; } .fq-after p, .fq-after h3 { } .fq-after p { font-size: 1.1875rem; line-height: 1.5; max-width: 34rem; }
+.fq-says { grid-column: 5 / 9; margin-top: 4rem; align-self: start; border: 1px solid var(--line); border-radius: var(--r4); background: var(--card); overflow: hidden; } .fq-says h3 { padding: 1.1rem 1.25rem .8rem; font-size: 1.5rem; }
+.fq-says details { border-top: 1px solid var(--line); }
+.fq-says summary { display: flex; justify-content: space-between; gap: 1.5rem; padding: .75rem 1.25rem .85rem; font-weight: 500; font-size: 1.0625rem; line-height: 1.4; list-style: none; transition: background-color .14s, color .14s; } .fq-says summary::-webkit-details-marker { display: none; }
+.fq-says summary:hover { background: var(--lift); } .fq-says summary:focus-visible { outline-offset: -3px; border-radius: 1rem; }
+.fq-says details p { padding: 0 3rem 1.1rem 1.25rem; }
+
+/* The Classic window */
+.fq-way h2, .fq-tools h2 { grid-column: 1 / 5; } .fq-way .lead { grid-column: 5 / 9; }
+.fq-same { grid-column: 1 / 3; margin-top: 2.75rem; align-self: start; padding: .375rem; border: 1px solid var(--line); border-radius: 1.25rem; background: var(--card); }
+.fq-same button { display: block; width: 100%; text-align: left; padding: .7rem .9rem .85rem; border-radius: .875rem; transition: background-color .14s, color .14s; } .fq-same button:hover { background: var(--lift); } .fq-same button:focus-visible { border-radius: .875rem; }
+.fq-same b { display: block; font-weight: 500; font-size: 1.25rem; line-height: 1.3; letter-spacing: -.014em; } .fq-same span { font-size: .9375rem; line-height: 1.4; display: block; margin-top: .15rem; }
+.fq-same [aria-pressed="true"] { background: var(--lemon); color: var(--on-lemon); }
+.fq-classic { grid-column: 3 / 9; margin: 2.75rem 0 0 1.25rem; } .fq-classic .fq-win, .fq-access .fq-win { position: relative; outline: 0; }
+.fq-classic .fq-win { border-radius: .875rem; box-shadow: var(--high); }
+.fq-diff { grid-column: span 4; margin-top: 2.75rem; padding: 1.35rem 1.5rem 1.5rem; border: 1px solid var(--line); border-radius: var(--r4); background: var(--card); } .fq-diff + .fq-diff { margin-left: .625rem; } .fq-diff > * { }
+.fq-diff h3 { font-size: 2.25rem; line-height: 1.1; letter-spacing: -.03em; padding-bottom: 1rem; } .fq-diff li { border-top: 1px solid var(--line); padding: .65rem 0 .8rem; font-size: 1.125rem; line-height: 1.45; } .fq-diff ul + p { padding-top: .6rem; font-size: 1.1875rem; line-height: 1.45; }
+
+/* The other programs */
+.fq-told { grid-column: 5 / 9; } .fq-told p + p { margin-top: 1rem; max-width: 36rem; }
+.fq-access { grid-column: 1 / 5; margin: 2.75rem 1.5rem 0 0; overflow: hidden; grid-row: 2 / 4; align-self: start; }
+.fq-access { position: relative; aspect-ratio: 962 / 800; border-radius: 1.125rem; box-shadow: 0 0 0 1px var(--line-2), 0 1rem 2.5rem #1a170f1f; } .fq-access .fq-win { position: absolute; width: calc(1682 / 962 * 100%); left: calc(-352 / 962 * 100%); top: calc(-160 / 800 * 100%); border-radius: 0; }
+.fq-form { grid-column: 5 / 9; margin-top: 2.75rem; } .fq-form .pair { display: grid; grid-auto-columns: 1fr; margin-bottom: .625rem; } .fq-form .pair span { font-size: 1.0625rem; padding-block: .5rem .6rem; } .fq-form .note { margin-top: .9rem; padding-inline: var(--pad); min-height: 4.2em; } .fq-form .facts div { grid-template-columns: 1fr 2.6fr; }
+.fq-talk { grid-column: 5 / 9; margin-top: 3rem; padding-inline: var(--pad); } .fq-talk > * { } .fq-talk h3 { font-size: 1.5rem; padding-bottom: .75rem; }
+.fq-talk pre { background: #131215; color: #edebe7; border-radius: 1.25rem; padding: 1.25rem 1.5rem 1.4rem; font-size: 1.0625rem; line-height: 1.6; overflow-x: auto; margin-inline: calc(-1 * var(--pad)); } html[data-theme=night] .fq-talk pre { background: #000; }
+.fq-talk pre code { font-size: inherit; background: none; padding: 0; } .fq-talk mark { background: #e4f21a; color: #131215; padding: 0 .35em; margin-left: -.05em; border-radius: .3em; } .fq-talk p { padding-top: 1rem; max-width: 36rem; }
+
+/* A server of its own */
+.fq-remote { padding-top: 4.5rem; } .fq-remote h2 { grid-column: 1 / 5; } .fq-remote .lead { grid-column: 5 / 9; }
+.fq-server { position: relative; margin: 2.75rem var(--m) 0; aspect-ratio: 1682 / 780; border-radius: 1.125rem; box-shadow: 0 0 0 1px var(--line-2), 0 1rem 2.5rem #1a170f1f; overflow: hidden; } .fq-server .win { border-radius: 0; }
+.fq-rem { padding-block: 3rem 6rem; } .fq-rem p { grid-column: span 3; padding-right: 2rem; } .fq-rem p:last-child { grid-column: span 2; padding-right: 0; }
+.fq-rem b:first-child { font-weight: 600; }
+
+.fq-end h2 { grid-column: 1 / 4; } .fq-end .cols > div { grid-column: 4 / 7; } .fq-end .cols > .fq-links { grid-column: 7 / 9; } .fq-links li + li { margin-top: .7rem; }
+
+@media (max-width: 860px) {
+  .fq-top { height: auto; min-height: 0; padding-bottom: 2.5rem; } .fq-top > .cols { display: flex; flex-direction: column; height: auto; }
+  .fq-top h1, .fq-lead, .fq-do { position: static; width: auto; } .fq-things { position: relative; inset: auto; width: auto; } .fq-top h1 { font-size: 2.875rem; margin-top: 1.5rem; } .fq-lead { font-size: 1.125rem; margin-top: 1rem; padding: 0; }
+  .fq-fig { position: relative; inset: auto; height: calc((100vw - 2rem) * .985); margin-top: 1rem; } .fq-top { display: flex; flex-direction: column; } .fq-top > .cols { display: contents; } .fq-top h1, .fq-lead, .fq-do, .fq-things { margin-inline: var(--m); } .fq-top h1 { order: 1; } .fq-lead { order: 2; } .fq-fig { order: 3; } .fq-do { order: 4; } .fq-things { order: 5; margin-top: 1.75rem; }
+  .fq-do p { display: flex; align-items: end; min-height: 4.3em; font-size: 1.0625rem; } .fq-btns .btn { flex: 1 1 auto; justify-content: center; padding-inline: .7rem; font-size: 1.0625rem; }
+  .fq-things { display: grid; grid-template-columns: 1fr 1fr; } .fq-things legend { padding-inline: 0; } .fq-things label { clear: none; } .fq-things legend { grid-column: 1 / -1; }
+  .fq-top > .cols > .fq-table { order: 6; }
+  .fq-moves .cols { row-gap: 1.5rem; } .fq-parts { margin: 1.25rem 2rem 0; }
+  .fq-one, .fq-comes, .fq-change h2, .fq-stay h2, .fq-change dl, .fq-stay dl { grid-column: 1 / -1 !important; grid-row: auto !important; margin: 0 !important; } .fq-moves .fq-change h2, .fq-moves .fq-stay h2 { margin-top: 1rem !important; } .fq-comes > div { grid-template-columns: 1fr; }
+  .fq-how h2, .fq-after, .fq-says, .fq-way h2, .fq-tools h2, .fq-way .lead, .fq-same, .fq-classic, .fq-told, .fq-form, .fq-access, .fq-talk, .fq-remote h2, .fq-remote .lead, .fq-rem p, .fq-rem p:last-child, .fq-end h2, .fq-end .cols > div, .fq-end .cols > .fq-links { grid-column: 1 / -1; grid-row: auto; }
+  .fq-how h2 { margin-bottom: 1.5rem; } .fq-steps { grid-template-columns: 1fr; } .fq-steps li { flex-direction: row; gap: 1rem; padding: 1rem 1rem 1.25rem; } .fq-steps li > b { font-size: 3.5rem; margin: 0; width: 2.75rem; flex: none; line-height: .95; }
+  .fq-after, .fq-says { margin-top: 2.5rem; padding-right: 0; } .fq-after { padding-right: var(--pad); } .fq-after h3 { font-size: 1.75rem; } .fq-says details p { padding-right: var(--pad); }
+  .fq-way .lead, .fq-told, .fq-remote .lead, .fq-end .cols > div, .fq-end .cols > .fq-links { margin-top: 1.25rem; }
+  .fq-same { margin-top: 1.75rem; } .fq-classic { margin: 1.25rem calc(-1 * var(--m)) 0; padding: 0 var(--m) 2.5rem; overflow-x: auto; } .fq-classic .fq-win { width: 190vw; }
+  .fq-diff { grid-column: 1 / -1; margin-top: 1.25rem; padding: 1.1rem 1rem 1.25rem; } .fq-diff + .fq-diff { margin: .5rem 0 0; } .fq-diff h3 { font-size: 1.75rem; } .fq-diff li, .fq-diff ul + p { font-size: 1.0625rem; }
+  .fq-access { margin: 1.75rem 0 0; } .fq-form { margin-top: 1.75rem; } .fq-form .facts div { grid-template-columns: 1fr 2fr; } .fq-talk { margin-top: 2rem; }
+  .fq-remote { padding-top: 3.5rem; } .fq-server { margin-top: 1.75rem; aspect-ratio: 1.15; } .fq-server .win { width: 190%; }
+  .fq-rem { padding-block: 1.75rem 3.5rem; row-gap: 1.25rem; } .fq-rem p { padding-right: var(--pad); }
+}

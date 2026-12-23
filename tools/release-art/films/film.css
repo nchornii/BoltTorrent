@@ -1,0 +1,27 @@
+/* The stage of a release film: 3 by 2 like the cards of a release, everything laid out for 1200 x 800. */
+@font-face { font-family: Display; font-weight: 700; src: url(../../../crates/bolttorrent_desktop/assets/fonts/InterDisplay-Bold.ttf); }
+@font-face { font-family: Display; font-weight: 600; src: url(../../../crates/bolttorrent_desktop/assets/fonts/InterDisplay-SemiBold.ttf); }
+@font-face { font-family: Text; font-weight: 400; src: url(../../../crates/bolttorrent_desktop/assets/fonts/Inter-Regular.ttf); }
+@font-face { font-family: Text; font-weight: 600; src: url(../../../crates/bolttorrent_desktop/assets/fonts/Inter-SemiBold.ttf); }
+
+* { box-sizing: border-box; margin: 0; }
+:root { --ink: #0a0a0b; --lemon: #e4f21a; --chalk: #f4f4f5; --grey: #a3a3ab; --red: #ef3b36; }
+html, body { background: var(--ink); overflow: hidden; }
+#stage { position: absolute; left: 0; top: 0; width: 1200px; height: 800px; overflow: hidden; background: var(--ink); font: 400 16px/1.2 Text; }
+#stage > * { position: absolute; left: 0; top: 0; }
+#stage > canvas { width: 1200px; height: 800px; }
+
+/* the phrase at the end, two lines at the top */
+#phrase { left: 60px; top: 38px; font: 700 148px/142px Display; letter-spacing: -0.04em; white-space: nowrap; color: var(--chalk); }
+#phrase div { height: 142px; }
+.m { display: inline-block; overflow: hidden; vertical-align: top; padding: 0.06em 0.03em 0.16em; margin: -0.06em -0.03em -0.16em; }
+.c { display: inline-block; }
+
+/* the one piece of the app a film shows: a card with a question and its buttons, in the words of the app */
+.ask { background: #202024; border-radius: 34px; box-shadow: inset 0 0 0 2px #35353c, 0 30px 70px rgba(0, 0, 0, .55); color: var(--chalk); }
+.ask > * { position: absolute; white-space: nowrap; }
+.ask .t { left: 40px; top: 34px; font: 600 45px/55px Display; letter-spacing: -0.02em; }
+.ask .b { bottom: 36px; height: 84px; border-radius: 22px; font: 600 38px/82px Text; letter-spacing: -0.02em; text-align: center; background: #35353c; }
+
+.pointer { width: 0; height: 0; z-index: 50; transform-origin: 0 0; }
+.pointer svg { position: absolute; left: -8px; top: -8px; }

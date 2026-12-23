@@ -21,7 +21,7 @@ tracing.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 data-encoding.workspace = true
-crypto-hash.workspace = true
+sha1w = { workspace = true, features = ["sha1-crypto-hash"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }

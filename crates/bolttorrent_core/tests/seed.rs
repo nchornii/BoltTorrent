@@ -2,7 +2,6 @@
 //!
 //! The loopback pseudo-adapter plays the role of the VPN adapter for Air. Intake uses
 //! regular routing and these tests contact only loopback peers and trackers.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -186,9 +185,7 @@ async fn incoming_accept_counts_for_air_and_resets_only_when_air_restarts() {
 async fn intakes_port_of_config_toml_is_not_changed_alone_either() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_config(tmp.path());
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.intake_listen_port = free.local_addr().unwrap().port();
-    drop(free);
+    cfg.intake_listen_port = free_port();
     let fixed = cfg.intake_listen_port;
     let engine = Engine::start(
         cfg.clone(),
@@ -304,6 +301,8 @@ async fn airs_adapter_is_chosen_while_running_and_kept() {
     assert!(engine.set_air_adapter(Some("  ".to_owned())).await.is_err());
 
     engine.set_air_adapter(Some(loopback.clone())).await.unwrap();
+    // None of them came back: each time another one was chosen.
+    assert!(engine.events().iter().all(|e| e.kind != EventKind::AdapterBack), "{:?}", engine.events());
     engine.shutdown().await;
     drop(engine);
     let engine = start();
@@ -785,10 +784,7 @@ async fn without_the_adapter_air_does_not_listen_or_announce() {
     let torrent_path = write_torrent(tmp.path(), &rel);
 
     // Pick a port and make sure the engine does not open it.
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let mut cfg = test_config(tmp.path());
     cfg.listen_port = port;
     let engine = Engine::start(
@@ -1350,8 +1346,13 @@ async fn a_download_never_targets_files_seeded_in_air() {
         format!("{err:#}").contains("being seeded in Air"),
         "{err:#}"
     );
-    // the same path spelled with other letter case and slashes is still the same file
-    let shouted = PathBuf::from(air_dir.to_string_lossy().to_uppercase().replace('\\', "/"));
+    // the same path spelled with other letter case and slashes is still the same file; on Linux
+    // it is another folder
+    let shouted = if cfg!(target_os = "linux") {
+        tmp.path().join("REAL").join("PAYLOAD")
+    } else {
+        PathBuf::from(air_dir.to_string_lossy().to_uppercase().replace('\\', "/"))
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1379,12 +1380,15 @@ async fn a_download_never_targets_files_seeded_in_air() {
         "{error:#}"
     );
 
-    assert!(
-        engine
-            .add_request(intake(Source::File(twin_torrent.clone()), shouted))
-            .await
-            .is_err()
-    );
+    let result = engine
+        .add_request(intake(Source::File(twin_torrent.clone()), shouted))
+        .await;
+    if cfg!(target_os = "linux") {
+        engine.remove(&result.unwrap(), true).await.unwrap();
+        assert_eq!(std::fs::read(&air.source_file).unwrap(), original);
+    } else {
+        assert!(result.is_err());
+    }
     // another folder is fine
     let hash = engine
         .add_request(intake(Source::File(twin_torrent), tmp.path().join("dl")))
@@ -1643,20 +1647,6 @@ async fn explicit_session_restore_reuses_fastresume_without_auto_adding_torrents
         "an unchanged bitmap should have been read rather than recomputed"
     );
     restored.stop().await;
-}
-
-/// A port nobody has, and below those Windows gives to outgoing connections: the other tests of
-/// this file make hundreds of them, and one took the port before the engine opened it.
-fn free_port() -> u16 {
-    use std::sync::atomic::AtomicU16;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let start = 20_000 + (std::process::id() % 20_000) as u16;
-    loop {
-        let port = start + NEXT.fetch_add(1, Ordering::SeqCst);
-        if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 /// A port set in config.toml is the one that is open: the window's box used to say "saved"

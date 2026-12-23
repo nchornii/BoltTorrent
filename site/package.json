@@ -1,0 +1,32 @@
+{
+  "name": "bolttorrent-site",
+  "private": true,
+  "type": "module",
+  "version": "0.0.1",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "words": "node scripts/words.mjs",
+    "offline": "npm run build && node scripts/offline.mjs"
+  },
+  "dependencies": {
+    "@astrojs/sitemap": "^3.7.8",
+    "@fontsource/overused-grotesk": "^5.2.1",
+    "astro": "^7.5.2",
+    "lottie-web": "^5.13.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "axe-core": "^4.14.1",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "sharp": "^0.35.6",
+    "typescript": "^6.0.3",
+    "ultrahtml": "^1.7.0"
+  }
+}

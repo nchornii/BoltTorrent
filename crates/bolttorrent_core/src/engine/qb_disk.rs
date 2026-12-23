@@ -4,8 +4,7 @@
 //! and folders inside a torrent. The file side lives in `crate::disk`.
 
 use std::{
-    collections::BTreeSet,
-    future::Future,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,9 +12,10 @@ use std::{
 use anyhow::{Context, ensure};
 use librqbit::{Session, TorrentStatsState, file_info::PieceOrder};
 
-use super::{Engine, Shared, endings, path_key, paths, read_seed_metainfo, torrent_handle};
+use super::{Answer, Engine, Shared, endings, path_key, paths, read_seed_metainfo, torrent_handle};
 use crate::{
     disk::{self, DiskLayout},
+    file_found::FilesCheckEnd,
     preflight::Metainfo,
     store::{Kind, Seed},
 };
@@ -30,40 +30,24 @@ pub(super) fn piece_order(seed: &Seed) -> PieceOrder {
 impl Engine {
     /// Downloads the pieces in the torrent's order (qBittorrent's "Download in sequential
     /// order"). Pieces a player waits for still come first. Intake only; applies at once.
-    pub fn set_sequential(
-        &self,
-        hash: &str,
-        on: bool,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn set_sequential(&self, hash: &str, on: bool) -> Answer<()> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.set_piece_order(&hash, Some(on), None).await })
+        self.run(|sh| async move { sh.set_piece_order(&hash, Some(on), None).await })
     }
 
     /// Fetches the first and last pieces of each file before the others (qBittorrent's
     /// "Download first and last pieces first"). Intake only; applies at once.
-    pub fn set_first_last_pieces(
-        &self,
-        hash: &str,
-        on: bool,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn set_first_last_pieces(&self, hash: &str, on: bool) -> Answer<()> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.set_piece_order(&hash, None, Some(on)).await })
+        self.run(|sh| async move { sh.set_piece_order(&hash, None, Some(on)).await })
     }
 
     /// Renames a file of a download, or a folder (every file under it), on disk and in the
     /// list: `from` is the path inside the torrent as `files()` gives it, `new_name` the new
     /// last part. Kept across restarts, rechecks and moves. Never for Air.
-    pub fn rename_path(
-        &self,
-        hash: &str,
-        from: Vec<String>,
-        new_name: String,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
-        let sh = self.shared.clone();
+    pub fn rename_path(&self, hash: &str, from: Vec<String>, new_name: String) -> Answer<()> {
         let hash = hash.to_owned();
-        self.on_rt(async move { sh.rename_path(&hash, from, new_name).await })
+        self.run(|sh| async move { sh.rename_path(&hash, from, new_name).await })
     }
 
     /// Intake's disk options (qBittorrent: Options → Downloads): preallocate wanted files,
@@ -77,31 +61,28 @@ impl Engine {
         incomplete_folder: Option<PathBuf>,
         incomplete_ext: bool,
         move_completed_files: bool,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'static + use<> {
+    ) -> Answer<()> {
         let incomplete_folder = incomplete_folder.filter(|p| !p.as_os_str().is_empty());
-        let checked = match &incomplete_folder {
-            Some(folder) => std::path::absolute(folder)
-                .with_context(|| format!("{} is not a valid folder path", folder.display()))
-                .map(Some),
-            None => Ok(None),
-        };
-        let sh = self.shared.clone();
-        let update = checked.map(|folder| {
-            self.update_settings(move |s| {
+        self.run(|sh| async move {
+            let folder = incomplete_folder
+                .map(|folder| {
+                    std::path::absolute(&folder)
+                        .with_context(|| format!("{} is not a valid folder path", folder.display()))
+                })
+                .transpose()?;
+            sh.update_settings(|s| {
                 s.preallocate = preallocate;
                 s.incomplete_folder = folder;
                 s.incomplete_ext = incomplete_ext;
                 s.move_completed_files = move_completed_files;
                 Ok(())
             })
-        });
-        async move {
-            update?.await?;
+            .await?;
             for layout in sh.layouts.lock().values() {
                 layout.set_incomplete_ext(incomplete_ext);
             }
             Ok(())
-        }
+        })
     }
 }
 
@@ -289,9 +270,16 @@ impl Shared {
     /// and closes the complete ones for writing. Whether the list changed (`endings.rs`).
     pub(super) fn sync_disk_names(&self, session: Option<&Arc<Session>>) -> bool {
         let Some(session) = session else { return false };
-        let chosen = {
+        // One that waits for the user's word keeps every name: a file in it may not be its own.
+        let (chosen, waiting) = {
             let store = self.store.lock();
-            disk::checked_suffix(Some(&store.settings.incomplete_suffix)).to_owned()
+            let waiting: HashSet<String> = store
+                .seeds
+                .iter()
+                .filter(|s| s.found_part.is_some())
+                .map(|s| s.info_hash.clone())
+                .collect();
+            (disk::checked_suffix(Some(&store.settings.incomplete_suffix)).to_owned(), waiting)
         };
         fn not_read(unread: &[u64]) -> impl Fn(usize) -> bool + '_ {
             |index| unread.get(index).is_some_and(|bytes| *bytes > 0)
@@ -302,12 +290,18 @@ impl Shared {
             .layouts
             .lock()
             .iter()
+            .filter(|(h, _)| !waiting.contains(*h))
             .map(|(h, l)| (h.clone(), l.clone()))
             .collect();
         for (hash, layout) in layouts {
             let Some(handle) = torrent_handle(Some(session), &hash) else {
                 continue;
             };
+            // Complete ones, most of a long list, are done here: nothing of them has changed.
+            let wants_ending = layout.wants_ending(&chosen);
+            if !wants_ending && handle.bytes_in_files().is_some_and(|have| layout.in_order(have)) {
+                continue;
+            }
             // Before the progress: a file with a piece not read yet may be whole, and keeps the
             // name it has until its check has said so (issue #32).
             let unread = handle.unread_files();
@@ -318,7 +312,7 @@ impl Shared {
             ) {
                 continue;
             }
-            if layout.wants_ending(&chosen)
+            if wants_ending
                 && layout.has_unfinished(&stats.file_progress, stats.finished)
             {
                 others.push((hash, layout, stats.file_progress, unread));
@@ -388,6 +382,7 @@ impl Shared {
         self.ensure_not_moving(hash)?;
         self.ensure_drop_over(hash)?;
         self.ensure_no_leftover(hash)?;
+        self.end_file_check(hash, FilesCheckEnd::Interrupted).await;
         let meta = match self.metainfo(hash) {
             Ok(meta) => meta,
             Err(_) => Arc::new(read_seed_metainfo(&seed)?.1),

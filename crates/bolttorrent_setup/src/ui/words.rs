@@ -3,17 +3,13 @@
 
 use std::path::Path;
 
-use bolttorrent_setup::i18n::{L, Lang, lang};
+use bolttorrent_lang::numbers::decimal as marked;
+use bolttorrent_setup::i18n::{L, Lc, Lf, plural};
 
 const NBSP: char = '\u{a0}';
 
-fn ru() -> bool {
-    lang() == Lang::Ru
-}
-
 fn decimal(n: f64, places: usize) -> String {
-    let s = format!("{n:.places$}");
-    if ru() { s.replace('.', ",") } else { s }
+    marked(format!("{n:.places$}"))
 }
 
 /// «113 МБ», «1,8 МБ», «212 ГБ», «640 КБ».
@@ -39,50 +35,27 @@ pub fn size(bytes: u64) -> String {
 /// Bytes as whole megabytes of `total`: «48 из 113 МБ».
 pub fn of_size(done: u64, total: u64) -> String {
     let mb = |b: u64| (b as f64 / 1048576.).round() as u64;
-    format!(
-        "{} {} {}",
-        mb(done),
-        L("of", "из"),
-        size(total)
-    )
-}
-
-/// The Russian form for `n`: 1 раздача, 2 раздачи, 5 раздач.
-pub fn plural_ru<'a>(n: u64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let (d10, d100) = (n % 10, n % 100);
-    if d10 == 1 && d100 != 11 {
-        one
-    } else if (2..=4).contains(&d10) && !(12..=14).contains(&d100) {
-        few
-    } else {
-        many
-    }
+    Lf!("{done} of {total}", "{done} из {total}", done = mb(done), total = size(total))
 }
 
 /// «37 раздач» / «37 seeds».
 pub fn seeds(n: usize) -> String {
-    let n = n as u64;
-    if ru() {
-        format!("{n}{NBSP}{}", plural_ru(n, "раздача", "раздачи", "раздач"))
-    } else if n == 1 {
-        format!("1{NBSP}seed")
-    } else {
-        format!("{n}{NBSP}seeds")
-    }
+    format!("{n}{NBSP}{}", plural(n as u64, ["seed", "seeds"], ["раздача", "раздачи", "раздач"]))
 }
 
 /// «Заменён 1 файл» / «1 file replaced».
 pub fn files_replaced(n: usize) -> String {
     let n = n as u64;
-    if ru() {
-        let verb = if plural_ru(n, "1", "2", "5") == "1" { "Заменён" } else { "Заменено" };
-        format!("{verb} {n}{NBSP}{}", plural_ru(n, "файл", "файла", "файлов"))
-    } else if n == 1 {
-        "1 file replaced".to_owned()
-    } else {
-        format!("{n} files replaced")
-    }
+    Lf!(
+        "{n} {files}",
+        "{ru_verb} {n}\u{a0}{ru_files}",
+        files = plural(n, ["file replaced", "files replaced"], ["", "", ""]),
+        ru_files = plural(n, ["", ""], ["файл", "файла", "файлов"]),
+        ru_verb = plural(n, ["", ""], ["Заменён", "Заменено", "Заменено"]),
+    )
 }
+
+const AFTER_A_DAY: &str = "a month after its day, as in “27 January”";
 
 /// yyyymmdd → «15 декабря 2026» / «December 15, 2026».
 pub fn date(ymd: &str) -> Option<String> {
@@ -93,19 +66,13 @@ pub fn date(ymd: &str) -> Option<String> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    const RU: [&str; 12] = [
-        "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
-        "октября", "ноября", "декабря",
-    ];
-    const EN: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
-    ];
-    Some(if ru() {
-        format!("{d}{NBSP}{} {y}", RU[m - 1])
-    } else {
-        format!("{} {d}, {y}", EN[m - 1])
-    })
+    let month = [
+        Lc(AFTER_A_DAY, "January", "января"), Lc(AFTER_A_DAY, "February", "февраля"), Lc(AFTER_A_DAY, "March", "марта"), Lc(AFTER_A_DAY, "April", "апреля"),
+        Lc(AFTER_A_DAY, "May", "мая"), Lc(AFTER_A_DAY, "June", "июня"), Lc(AFTER_A_DAY, "July", "июля"), Lc(AFTER_A_DAY, "August", "августа"),
+        Lc(AFTER_A_DAY, "September", "сентября"), Lc(AFTER_A_DAY, "October", "октября"), Lc(AFTER_A_DAY, "November", "ноября"), Lc(AFTER_A_DAY, "December", "декабря"),
+    ][m - 1];
+    // translators: A date with the whole name of its month: "December 15, 2026".
+    Some(Lf!("{month} {d}, {y}", "{d}\u{a0}{month} {y}"))
 }
 
 /// The last `keep` parts of a path after «…\»: `…\AppData\Local\Programs\BoltTorrent`.
@@ -157,7 +124,7 @@ pub fn reason(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bolttorrent_setup::i18n::set_lang;
+    use bolttorrent_setup::i18n::{Lang, set_lang};
 
     #[test]
     fn russian_words() {

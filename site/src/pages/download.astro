@@ -1,0 +1,191 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import { builds, site } from '../data/site';
+import { facts, files, row, source, terminal } from '../data/download';
+import { SIDE, floor, stack } from '../draw/download';
+import '../styles/download.css';
+
+const U = 20, W = SIDE * U * Math.cos(Math.PI / 6), systems = ['windows', 'mac', 'linux'] as const, named = { windows: 'Windows', mac: 'Mac', linux: 'Linux' };
+const eights = (s: string) => s.match(/.{8}/g)!;
+---
+<Sheet title="Download" description={`BoltTorrent ${site.version} for Windows, Mac and Linux: the installer, the disk images, the AppImage and the packages, their checksums, and what to press at the first start.`}>
+<div class="p-get">
+  <section class="g-take" id="take" aria-labelledby="g-h1">
+    <script is:inline>
+      // A phone cannot run it, and says so before anything is drawn
+      (function (h, n) {
+        if (/Android|iPhone|iPod|Mobile/.test(n.userAgent) || (/Mac/.test(n.userAgent) && n.maxTouchPoints > 2)) h.dataset.device = 'phone';
+      })(document.documentElement, navigator);
+    </script>
+    <div class="g-top">
+      <h1 id="g-h1"><span class="g-computer">BoltTorrent {site.version}<br />for <span class="for-windows">Windows</span><span class="for-mac">Mac</span><span class="for-linux">Linux</span></span><span class="g-phone">BoltTorrent runs on a computer.</span></h1>
+      <p class="g-facts">
+        <span class="g-computer">Released {site.releasedWords}. <a class="more" href="/releases/">What is new</a></span>
+        <span class="g-phone">Windows, Mac or Linux. Send yourself this page and open it there.</span>
+      </p>
+    </div>
+    <div class="g-bands g-computer">
+      <a class="g-band for-windows" href={builds.setup.href} data-build="setup"><b>Download</b><strong>{builds.setup.mb}</strong><span>The installer, for your user only. No administrator rights</span></a>
+      <a class="g-band for-mac" href={builds.arm.href} data-build="arm"><b>Apple silicon</b><strong>{builds.arm.mb}</strong><span>Your chip is an Apple M1 or later</span></a>
+      <a class="g-band for-mac g-intel" href={builds.intel.href} data-build="intel"><b>Intel</b><strong>{builds.intel.mb}</strong><span>Your processor is an Intel</span></a>
+      <a class="g-band for-linux" href={builds.appimage.href} data-build="appimage"><b>AppImage</b><strong>{builds.appimage.mb}</strong><span>One file for x86-64. Nothing to install, and it updates itself</span></a>
+      <a class="g-band for-linux g-intel" href={builds.appimageArm.href} data-build="appimageArm"><b>For ARM</b><strong>{builds.appimageArm.mb}</strong><span>A 64-bit ARM processor: uname -m says aarch64</span></a>
+      <p class="for-mac g-which">Apple menu, About This Mac: it names a chip or a processor. <span id="g-chip" role="status"></span></p>
+    </div>
+    <div class="g-bands g-phone">
+      <button type="button" class="g-band" id="g-share"><b>Copy the link</b><strong aria-hidden="true">↗</strong><span>Nothing is sent from here. The link goes to your clipboard</span></button>
+    </div>
+    <div class="g-below" data-live>
+      <ul class="g-row cols" id="g-row" aria-label="The files for every system">
+        {row.map(({ b, d }) => {
+          const n = Math.round(b.size / 1e6), s = stack(n, U);
+          return <li><a href={b.href} data-build={b.id} data-n={n}>
+            <svg viewBox={`${-1} ${-W * 0.58 - 4 * U} ${2 * W + 2} ${W * 1.155 + 4 * U + 2}`} aria-hidden="true"><path class="g-floor" d={floor(U)} /><path class="f-left" d={s.left} /><path class="f-right" d={s.right} /><path class="f-top" d={s.top} /><path class="f-thin" d={s.thin} /><path class="f-thick" d={s.thick} /></svg>
+            <span class="g-name"><b>{b.label}</b> {b.kind}</span><strong>{b.mb}</strong><small>{d}</small>
+          </a></li>;
+        })}
+      </ul>
+      {systems.map((os) => <div class="g-now" id={`g-now-${os}`} hidden>
+        <p class="g-now-h" tabindex="-1"><b data-file></b> is on its way. <span>Nothing came? <a data-again>Fetch it again</a></span></p>
+        <ol class="cols">
+          {os === 'windows' ? <>
+            <li><b>Open it</b><p>It installs for your user only and puts a shortcut into the Start menu.</p></li>
+            <li><b>More info, then Run anyway</b><p>Windows warns about every new file without a paid signature. <a href="#start">See it drawn</a></p></li>
+            <li><b>Allow it in the firewall</b><p>If Windows asks. Then other peers can connect to you.</p></li>
+          </> : os === 'linux' ? <>
+            <li><b>Allow it to run</b><p>In its properties: Executable as a program. <a href="#start">See it drawn</a></p></li>
+            <li><b>Open it</b><p>Leave the file where it can stay. It updates itself in that place.</p></li>
+            <li><b>Put it into the menu</b><p>Settings, General: let it open .torrent files. Then it stands in the menu with its icon.</p></li>
+          </> : <>
+            <li><b>Drag it into Applications</b><p>Open the disk image first. The folder is beside the icon.</p></li>
+            <li><b>Open it, and let macOS stop it</b><p>Then System Settings, Privacy &amp; Security, Open Anyway. <a href="#start">See it drawn</a></p></li>
+            <li><b>Say yes, if it asks</b><p>To incoming connections, and to devices on the local network.</p></li>
+          </>}
+          <li><b>Want to be sure first?</b><p><a href="#check">Drop the file on the bench</a> below. It is compared with the published sum, here in your browser.</p></li>
+        </ol>
+        <button type="button" class="more" data-back>Show the files again</button>
+      </div>)}
+      <p class="g-size note">One cube is one megabyte.</p>
+    </div>
+  </section>
+
+  <section class="g-check" id="check" aria-labelledby="g-h-check">
+    <div class="cols g-check-top">
+      <div class="g-says ink" role="status" data-live><h2 id="g-h-check">Check the file.</h2></div>
+      <p class="g-why ink" id="g-why" data-live>Give it to this page. It is read in your browser and sent nowhere, and its SHA-256 sum is held against the published ones. A sum is 64 digits made from every byte. Change one byte, and about 60 of them change.</p>
+    </div>
+    <div class="g-bench" id="bench" data-live>
+      <div class="g-ask cols">
+        <p><span class="g-can">Drop the file anywhere on this sheet, or</span> <label class="btn solid" for="g-pick"><span class="g-can">choose it</span><span class="g-touch">Choose the file</span></label><input type="file" id="g-pick" class="vh" /></p>
+        <p class="note g-can">A sum you have already worked out can be pasted here too.</p>
+        <noscript><p class="note">The bench needs scripts. The commands below do the same.</p></noscript>
+      </div>
+      <div class="g-pair" hidden>
+        <p class="g-line"><b id="g-mine"></b><span id="g-mine-size"></span><button type="button" class="more" id="g-other">Check another file</button></p>
+        <div class="g-pieces" aria-hidden="true"><i></i></div>
+        <p class="g-hex cols" id="g-sum" aria-hidden="true">{Array.from({ length: 8 }, () => <span></span>)}</p>
+        <p class="g-hex cols" id="g-that" aria-hidden="true">{Array.from({ length: 8 }, () => <span></span>)}</p>
+        <p class="g-line"><b id="g-theirs"></b><span id="g-theirs-size"></span></p>
+      </div>
+    </div>
+    <ul class="g-sums" aria-label={`The published sums of ${site.version}`}>
+      {files.map((f) => <li data-name={f.name} data-size={f.size} data-sum={f.sha256} data-kind={f.kind}>
+        <p class="g-line"><a href={f.href}>{f.name}</a><span>{f.kind}, {f.mb}</span><button type="button" class="more" data-copy={f.sha256} aria-label={`Copy the sum of ${f.name}`}>Copy</button></p>
+        <p class="g-hex cols"><span class="vh">{f.sha256}</span>{eights(f.sha256).map((e) => <span aria-hidden="true">{e}</span>)}</p>
+      </li>)}
+    </ul>
+    <p class="g-list note">The same list is on GitHub: <a href={site.links.sums}>SHA256SUMS.txt</a>.</p>
+  </section>
+
+  <section class="g-type" id="terminal" aria-labelledby="g-h-type">
+    <h2 id="g-h-type" class="cols"><span class="ink">Or type it.</span></h2>
+    <ul class="g-cmds">
+      {terminal.map((t) => <li class={t.os === 'both' ? '' : `only-${t.os}`}><p class="g-cmd"><code>{t.c.split(' ').map((w) => <><span>{w}</span>{' '}</>)}</code><button type="button" data-copy={t.c} aria-label={`Copy the command for ${t.t}`}>Copy</button></p><p class="g-cmd-t"><b>{t.t}</b> {t.d}</p></li>)}
+    </ul>
+  </section>
+
+  <section class="g-start" id="start" aria-labelledby="g-h-start">
+    <div class="cols">
+      <h2 id="g-h-start" class="ink"><span class="for-windows">Windows stops it once.</span><span class="for-mac">macOS stops it once.</span><span class="for-linux">Linux wants a yes first.</span></h2>
+      <div class="g-switch"><fieldset class="pair"><legend>System</legend>{systems.map((os) => <label><input type="radio" name="g-os" value={os} /><span>{named[os]}</span></label>)}</fieldset></div>
+      <p class="lead ink g-lead"><span class="for-windows">BoltTorrent has no paid code signature yet, and SmartScreen warns about every new file without one. <span class="g-can">Practise here: the drawing can be pressed.</span></span><span class="for-mac">Apple has not notarized the app yet, so macOS refuses the first start. <span class="g-can">Practise here: the drawing can be pressed.</span></span><span class="for-linux">A file from the web may not run until you allow it. That is one switch in its properties. <span class="g-can">Practise here: the drawing can be pressed.</span></span></p>
+    </div>
+    <div class="cols g-act">
+      <div class="g-stage" data-live>
+        <div class="g-dlg g-win for-windows" data-dlg="windows" data-step="0" role="group" aria-label="A drawing of the SmartScreen warning">
+          <div class="g-face" data-on="0 1">
+            <p class="g-dlg-h">Windows protected your PC</p>
+            <i class="g-grey" style="width:92%"></i><i class="g-grey" style="width:64%"></i>
+            <p data-on="0"><button type="button" class="g-press" data-go="1">More info</button></p>
+            <dl data-on="1"><div><dt>App</dt><dd>bolttorrent-setup.exe</dd></div><div><dt>Publisher</dt><dd>Unknown publisher</dd></div></dl>
+            <div class="g-btns"><button type="button" class="btn g-press" data-go="2" data-on="1">Run anyway</button><button type="button" class="btn" data-go="3">Don’t run</button></div>
+          </div>
+          <div class="g-face g-end" data-on="2"><img src="/brand/bolttorrent-icon.svg" alt="" width="96" height="96" /><p class="g-dlg-h">That was the hurdle.</p><p>Updates do not ask again: BoltTorrent checks their signature itself.</p><button type="button" class="more" data-go="0">Practise again</button></div>
+          <div class="g-face g-end" data-on="3"><p class="g-dlg-h">Also fine.</p><p><a href="#check">Check the file first</a>, then come back.</p><button type="button" class="more" data-go="0">Put the warning back</button></div>
+        </div>
+        <div class="g-dlg g-macos for-mac" data-dlg="mac" data-step="0" role="group" aria-label="A drawing of System Settings on a Mac">
+          <ul data-on="0 1"><li><i class="g-grey" style="width:60%"></i></li><li><i class="g-grey" style="width:75%"></i></li><li><i class="g-grey" style="width:48%"></i></li><li><button type="button" class="g-press" data-go="1">Privacy &amp; Security</button></li><li><i class="g-grey" style="width:66%"></i></li><li><i class="g-grey" style="width:52%"></i></li></ul>
+          <div class="g-face" data-on="0"><p class="g-dlg-h">System Settings</p><i class="g-grey" style="width:80%"></i><i class="g-grey" style="width:88%"></i><i class="g-grey" style="width:45%"></i></div>
+          <div class="g-face" data-on="1"><p class="g-dlg-h">Privacy &amp; Security</p><i class="g-grey" style="width:80%"></i><i class="g-grey" style="width:56%"></i><div class="g-blocked"><p><b>BoltTorrent</b><i class="g-grey" style="width:88%"></i><i class="g-grey" style="width:58%"></i></p><button type="button" class="btn g-press" data-go="2">Open Anyway</button></div></div>
+          <div class="g-face g-end" data-on="2"><img src="/brand/bolttorrent-icon.svg" alt="" width="96" height="96" /><p class="g-dlg-h">That was the hurdle.</p><p>macOS asks only once. The next start is a double click.</p><button type="button" class="more" data-go="0">Practise again</button></div>
+        </div>
+        <div class="g-dlg g-linux for-linux" data-dlg="linux" data-step="0" role="group" aria-label="A drawing of the properties of a file on Linux">
+          <div class="g-face" data-on="0 1">
+            <p class="g-dlg-h">Properties</p>
+            <dl><div><dt>Name</dt><dd>bolttorrent-linux-x86_64.AppImage</dd></div><div><dt>Folder</dt><dd>~/Applications</dd></div></dl>
+            <p class="g-allow"><b>Executable as a program</b><button type="button" class="g-press g-knob" data-go="1" data-on="0" aria-label="Allow it to run"><i></i></button><span class="g-knob on" data-on="1"><i></i></span></p>
+            <div class="g-btns"><button type="button" class="btn g-press" data-go="2" data-on="1">Open</button></div>
+          </div>
+          <div class="g-face g-end" data-on="2"><img src="/brand/bolttorrent-icon.svg" alt="" width="96" height="96" /><p class="g-dlg-h">That was the hurdle.</p><p>Updates do not ask again: the new file takes the permission of the old one.</p><button type="button" class="more" data-go="0">Practise again</button></div>
+        </div>
+      </div>
+      <div class="g-steps">
+        <ol class="for-windows">
+          <li><b>Open bolttorrent-setup.exe</b><p>It installs for your user only. No administrator rights.</p></li>
+          <li><b>More info, then Run anyway</b><p>The second button appears after the first press.</p></li>
+          <li><b>Allow it in the firewall</b><p>If Windows asks. Then other peers can connect to you.</p></li>
+          <li><b>Pick a look</b><p>It asks on the first start. Then drop a .torrent on the window, or paste a link with <kbd>Ctrl</kbd> <kbd>V</kbd>.</p></li>
+        </ol>
+        <ol class="for-mac">
+          <li><b>Drag it into Applications</b><p>Open the disk image first.</p></li>
+          <li><b>Open it, and let macOS stop it</b><p>Only after that does the button exist.</p></li>
+          <li><b>System Settings, Privacy &amp; Security, Open Anyway</b><p>The button stands under Security, beside the name of the app.</p></li>
+          <li><b>Say yes, if it asks</b><p>Incoming connections let other peers reach you. The local network lets it open the port on your router.</p></li>
+          <li><b>Pick a look</b><p>It asks on the first start. Then drop a .torrent on the window, or paste a link with <kbd>⌘</kbd> <kbd>V</kbd>.</p></li>
+        </ol>
+        <ol class="for-linux">
+          <li><b>Put it where it can stay</b><p>For example into Applications in your home folder. It updates itself there.</p></li>
+          <li><b>Properties, Executable as a program</b><p>In a terminal the same is <code>chmod +x</code> and the name.</p></li>
+          <li><b>Open it</b><p>A double click. Nothing is installed.</p></li>
+          <li><b>Pick a look</b><p>It asks on the first start. Then drop a .torrent on the window, or paste a link with <kbd>Ctrl</kbd> <kbd>V</kbd>.</p></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <section class="sheet next g-keep" id="where" aria-labelledby="g-h-where">
+    <div class="cols">
+      <h2 id="g-h-where" class="ink">What goes where.</h2>
+      {systems.map((os) => <dl class={`facts for-${os}`}>{facts[os].map((f) => <div><dt>{f.t}</dt><dd set:html={f.d} /></div>)}</dl>)}
+    </div>
+  </section>
+
+  <section class="g-source" id="build" aria-labelledby="g-h-build">
+    <div class="cols"><h2 id="g-h-build">Or build it yourself.</h2>{systems.map((os) => <p class={`for-${os}`}>{source[os].need}</p>)}</div>
+    {systems.map((os) => <ul class={`g-cmds for-${os}`}>{source[os].lines.map((l) => <li><p class="g-cmd"><code>{l.c.split(' ').map((w) => <><span>{w}</span>{' '}</>)}</code><button type="button" data-copy={l.c} aria-label={`Copy: ${l.d}`}>Copy</button></p><p class="g-cmd-t">{l.d}</p></li>)}</ul>)}
+  </section>
+
+  <section class="g-next" aria-label="Where to go from here">
+    <ul class="cols">
+      <li><a href="/from-qbittorrent/"><b>Coming from qBittorrent</b><span>What comes over, and what stays</span></a></li>
+      <li><a href="/keyboard/"><b>The keyboard</b><span>Every shortcut, and a drill</span></a></li>
+      <li><a href="/help/"><b>Something went wrong</b><span>Answers, and where to write to</span></a></li>
+      <li><a href={site.links.release}><b>The release on GitHub</b><span>Every file, and the list of sums</span></a></li>
+    </ul>
+  </section>
+</div>
+</Sheet>
+<script>
+  import '../scripts/download/page';
+  import '../scripts/download/bench';
+</script>

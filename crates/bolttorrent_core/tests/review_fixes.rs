@@ -2,7 +2,6 @@
 //! a download's own folder, adding with "skip hash check" while a folder for incomplete
 //! downloads is set, duplicates across Air and Intake. Everything runs on loopback, like
 //! `controls.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -364,10 +363,7 @@ async fn app_downloads_go_over_intakes_network() {
     assert!(engine.fetch_over_intake(&missing, 1024).await.is_err());
     assert!(engine.fetch_over_intake(&url, 2).await.is_err(), "size limit");
 
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = format!("127.0.0.1:{}", free_port());
     engine
         .set_engine_options(bolttorrent_core::EngineOptions {
             intake_proxy: Some(format!("socks5://{dead}")),

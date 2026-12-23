@@ -1,5 +1,6 @@
 use std::{
     marker::PhantomData,
+    ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -10,6 +11,7 @@ use librqbit_core::{
     merkle,
     torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
+use parking_lot::Mutex;
 use peer_binary_protocol::{DoubleBufHelper, Piece};
 use sha1w::{ISha1, Sha1};
 use tracing::{debug, trace, warn};
@@ -20,6 +22,58 @@ use crate::{
     torrent_state::check_progress::CheckProgress,
     type_aliases::{BF, FileInfos, PeerHandle},
 };
+
+/// BoltTorrent (issue #66): a piece is read for its hash so many bytes at once. On a hard disk that others
+/// read too each read costs a way of the arm; in steps of 64 KiB a piece of 8 MiB was 128 of them.
+const HASH_STEP: usize = 1 << 20;
+// The leaves of a v2 piece are made of whole blocks.
+const _: () = assert!(HASH_STEP.is_multiple_of(merkle::BLOCK_SIZE as usize));
+
+/// What a piece is read into for its hash. The next one takes the same memory: made anew each time it
+/// cost a small piece as much as a part of its hash. When nobody hashes any more one is kept.
+pub(crate) struct HashBuffer(Vec<u8>);
+
+struct HashBuffers {
+    free: Vec<Vec<u8>>,
+    in_use: usize,
+}
+
+static HASH_BUFFERS: Mutex<HashBuffers> = Mutex::new(HashBuffers { free: Vec::new(), in_use: 0 });
+
+impl HashBuffer {
+    pub(crate) fn take() -> Self {
+        let mut buffers = HASH_BUFFERS.lock();
+        buffers.in_use += 1;
+        let free = buffers.free.pop();
+        drop(buffers);
+        Self(free.unwrap_or_else(|| vec![0; HASH_STEP]))
+    }
+}
+
+impl Drop for HashBuffer {
+    fn drop(&mut self) {
+        let mut buffers = HASH_BUFFERS.lock();
+        buffers.in_use -= 1;
+        buffers.free.push(std::mem::take(&mut self.0));
+        if buffers.in_use == 0 {
+            buffers.free.truncate(1);
+        }
+    }
+}
+
+impl Deref for HashBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl DerefMut for HashBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
 
 pub fn update_hash_from_file<Sha1: ISha1>(
     file_id: usize,
@@ -120,7 +174,7 @@ impl<'a> FileOps<'a> {
 
         let mut current_file = file_iterator.next().context("empty input file list")?;
 
-        let mut read_buffer = vec![0u8; 65536];
+        let mut read_buffer = HashBuffer::take();
 
         for piece_info in self.torrent.lengths().iter_piece_infos() {
             if pause_requested.load(Ordering::Relaxed) {
@@ -237,11 +291,11 @@ impl<'a> FileOps<'a> {
         let total = (f.length - in_file).min(v2.piece_length as u64);
         let mut left = total;
         let mut pos = in_file;
-        let mut buf = [0u8; merkle::BLOCK_SIZE as usize];
+        let mut buf = HashBuffer::take();
         let mut leaves = Vec::with_capacity(merkle::blocks_per_piece(v2.piece_length) as usize);
         while left > 0 {
             #[allow(clippy::cast_possible_truncation)]
-            let n = left.min(merkle::BLOCK_SIZE as u64) as usize;
+            let n = left.min(buf.len() as u64) as usize;
             self.files
                 .pread_exact(f.file_index, pos, &mut buf[..n])
                 .with_context(|| {
@@ -250,7 +304,7 @@ impl<'a> FileOps<'a> {
                         f.file_index, fi.relative_filename
                     )
                 })?;
-            leaves.push(merkle::sha256(&buf[..n]));
+            leaves.extend(buf[..n].chunks(merkle::BLOCK_SIZE as usize).map(merkle::sha256));
             also(&buf[..n]);
             pos += n as u64;
             left -= n as u64;
@@ -369,7 +423,7 @@ impl<'a> FileOps<'a> {
         let mut h = Sha1::new();
         let piece_length = self.torrent.lengths().piece_length(piece_index);
         let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
-        let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
+        let mut buf = HashBuffer::take();
 
         let mut piece_remaining_bytes = piece_length as usize;
 
@@ -617,10 +671,12 @@ mod tests {
         storage::TorrentStorage,
     };
 
-    /// Files in memory that count the bytes read from them.
+    /// Files in memory that count the bytes read from them, and the reads.
+    #[derive(Default)]
     struct MemFiles {
         files: RwLock<Vec<Vec<u8>>>,
         read: AtomicU64,
+        reads: AtomicU64,
     }
 
     impl TorrentStorage for MemFiles {
@@ -636,6 +692,7 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("no such file"))?;
             buf.copy_from_slice(bytes);
             self.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         fn pwrite_all(&self, _: usize, _: u64, _: &[u8]) -> anyhow::Result<()> {
@@ -704,7 +761,7 @@ mod tests {
             .collect();
         let files = MemFiles {
             files: RwLock::new(contents),
-            read: AtomicU64::new(0),
+            ..Default::default()
         };
         let ops = FileOps::new(&info, &files, &file_infos);
         let pieces = info.lengths().total_pieces();
@@ -726,6 +783,48 @@ mod tests {
         let piece = |i| info.lengths().validate_piece_index(i).unwrap();
         assert!(!ops.check_piece(piece(1)).unwrap());
         assert!(ops.check_piece(piece(0)).unwrap());
+    }
+
+    /// Issue #66: a piece is read a megabyte at once, whatever its hashes are, and a check of another one
+    /// meanwhile has memory of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_piece_is_read_in_large_steps() {
+        const PIECE: u32 = 4 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        let data: Vec<u8> = (0..2 * PIECE + 5 * 16384 + 100).map(|i| (i / 7 + i / 65521).to_le_bytes()[0]).collect();
+        std::fs::write(&file, &data).unwrap();
+        for format in [TorrentFormat::V1, TorrentFormat::V2, TorrentFormat::Hybrid] {
+            let options = crate::CreateTorrentOptions {
+                piece_length: Some(PIECE),
+                format,
+                ..Default::default()
+            };
+            let spawner = crate::spawn_utils::BlockingSpawner::new(1);
+            let made = crate::create_torrent(&file, options, &spawner).await.unwrap();
+            let torrent = made.as_info();
+            let mut info = torrent.info.data.clone().validate().unwrap();
+            info.attach_piece_layers(torrent.piece_layers.as_ref()).unwrap();
+            let meta = TorrentMetadata::new(info, made.as_bytes().unwrap(), Default::default()).unwrap();
+            let contents = meta.file_infos.iter().map(|f| if f.attrs.padding { Vec::new() } else { data.clone() });
+            let files = MemFiles { files: RwLock::new(contents.collect()), ..Default::default() };
+            let ops = FileOps::new(&meta.info, &files, &meta.file_infos);
+            let piece = |i| meta.lengths().validate_piece_index(i).unwrap();
+            let reads = |i| {
+                let before = files.reads.load(Ordering::Relaxed);
+                assert!(ops.check_piece(piece(i)).unwrap(), "{format:?}: piece {i}");
+                files.reads.load(Ordering::Relaxed) - before
+            };
+            assert_eq!([reads(0), reads(1), reads(2)], [4, 4, 1], "{format:?}");
+            std::thread::scope(|s| {
+                for i in 0..12 {
+                    let (ops, piece) = (&ops, &piece);
+                    s.spawn(move || assert!(ops.check_piece(piece(i % 3)).unwrap()));
+                }
+            });
+            files.files.write()[0][PIECE as usize + (3 << 20)] ^= 1;
+            assert!(!ops.check_piece(piece(1)).unwrap(), "{format:?}: a changed byte in the last step");
+        }
     }
 
     /// Issue #9: the full check says, file by file, what it read and what it found whole, and
@@ -773,7 +872,7 @@ mod tests {
         a_bad[20_000] ^= 1;
         let files = MemFiles {
             files: RwLock::new(vec![a_bad, b, Vec::new()]),
-            read: AtomicU64::new(0),
+            ..Default::default()
         };
         let progress = crate::torrent_state::check_progress::CheckProgress::new(3);
         progress.set_phase(crate::CheckPhase::Full);
@@ -798,7 +897,7 @@ mod tests {
         // check finds the same.
         let files = MemFiles {
             files: RwLock::new(vec![a.clone(), files.files.read()[1][..5000].to_vec(), Vec::new()]),
-            read: AtomicU64::new(0),
+            ..Default::default()
         };
         let lengths = *info.lengths();
         let on_disk = [Some(40_000), Some(5000), None];

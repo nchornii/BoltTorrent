@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{
     api::BackupChange,
     format,
-    i18n::{L, count},
+    i18n::{L, Lang, count},
 };
 
 /// How a value is read.
@@ -41,9 +41,9 @@ use As::{Days, Gb, Kb, Kib, Limit, Lines, Link, Mb, Millis, Mins, Plain, Secret,
 const NAMES: &[(&str, &str, &str, As)] = &[
     // ---- the engine's
     ("upload_limit_kib", "Upload limit", "Предел отдачи", Kib),
-    ("download_limit_kib", "Download limit", "Предел загрузки", Kib),
+    ("download_limit_kib", "Download limit", "Предел приёма", Kib),
     ("alt.up_kib", "Upload in Quiet mode", "Отдача в тихом режиме", Kib),
-    ("alt.down_kib", "Download in Quiet mode", "Загрузка в тихом режиме", Kib),
+    ("alt.down_kib", "Download in Quiet mode", "Приём в тихом режиме", Kib),
     ("peer_limit_global", "Peers in total", "Пиров всего", Limit),
     ("peer_limit_default", "Peers per torrent", "Пиров на\u{a0}раздачу", Limit),
     ("max_active_downloads", "Downloads at once", "Качать одновременно", Limit),
@@ -55,7 +55,7 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("share.match_all", "Only when every limit is reached", "Только когда достигнуты все пределы", Plain),
     ("share.max_active_torrents", "Torrents at once, in total", "Всего раздач одновременно", Limit),
     ("share.skip_slow", "Slow torrents don't hold the queue", "Медленные не занимают очередь", Plain),
-    ("share.slow_down_kib", "Download slower than", "Загрузка медленнее", Kib),
+    ("share.slow_down_kib", "Download slower than", "Приём медленнее", Kib),
     ("share.slow_up_kib", "Upload slower than", "Отдача медленнее", Kib),
     ("share.slow_secs", "Slow for longer than", "Медленная дольше, чем", Secs),
     ("share.rotation.enabled", "Rarest downloads first", "Сначала самые редкие", Plain),
@@ -65,12 +65,15 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("rules.limit_lan", "Limits count peers on your home network", "Пределы считают пиров в\u{a0}домашней сети", Plain),
     ("rules.limit_overhead", "Limits count protocol overhead", "Пределы считают служебные данные протокола", Plain),
     ("rules.max_peer_requests", "Requests from one peer", "Запросов от одного пира", Limit),
+    ("rules.remembered_peers", "Peers a torrent remembers", "Скольких пиров помнит раздача", Plain),
+    ("rules.search_when_slow", "Look for more peers when a download is slow", "Искать ещё пиров, когда загрузка идёт медленно", Plain),
     ("rules.seeding_outgoing", "Finished downloads connect to peers", "Готовые загрузки сами подключаются к\u{a0}пирам", Plain),
     ("rules.upload_slots", "Upload to at once: peers in total", "Отдавать одновременно: пиров всего", Limit),
     ("rules.upload_slots_per_torrent", "Upload to at once: peers per torrent", "Отдавать одновременно: пиров на\u{a0}раздачу", Limit),
     ("move_completed_to", "Move finished downloads to", "Переносить готовые загрузки в", Plain),
     ("move_completed_files", "Move finished files to their folder one by one", "Переносить готовые файлы в\u{a0}папку загрузки по одному", Plain),
     ("incomplete_folder", "Folder for unfinished downloads", "Папка для недокачанного", Plain),
+    ("parts_folder", "Folder for parts of unchosen files", "Папка для частей невыбранных файлов", Plain),
     ("incomplete_ext", "An ending on unfinished files", "Окончание у\u{a0}недокачанных файлов", Plain),
     ("incomplete_suffix", "Ending to add", "Какое окончание добавлять", Plain),
     ("preallocate", "Reserve disk space for whole files", "Сразу занимать место под файлы целиком", Plain),
@@ -118,7 +121,7 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("net.tracker_port", "Tracker port", "Порт трекера", Plain),
     ("net.tracker_port_forwarding", "Forward the tracker's port on the router", "Пробрасывать порт трекера на роутере", Plain),
     ("net.validate_https_trackers", "Check HTTPS tracker certificates", "Проверять сертификаты HTTPS-трекеров", Plain),
-    ("behaviour.start_paused", "Start with every torrent paused", "Открываться с\u{a0}раздачами на паузе", Plain),
+    ("behaviour.start_paused", "Start with all torrents paused", "Запускаться с\u{a0}раздачами на паузе", Plain),
     ("behaviour.mark_of_the_web", "Mark downloads as from the internet", "Помечать скачанное как полученное из интернета", Plain),
     ("behaviour.max_checking", "Torrents checked at once", "Проверять раздач одновременно", Plain),
     ("behaviour.verify_on_upload", "Seed at once, check each piece on its first upload", "Раздавать сразу, проверяя кусок при первой отдаче", Plain),
@@ -146,7 +149,7 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("window.appearance", "Colours, fonts and text size", "Цвета, шрифты и размер текста", Whole),
     ("window.layout", "Panels and columns", "Панели и столбцы", Whole),
     ("window.vpn_seeding", "Seed through a VPN", "Раздавать через VPN", Plain),
-    ("window.remember_download_folder", "Remember last download folder", "Запоминать последнюю папку загрузки", Plain),
+    ("window.remember_download_folder", "Remember folder", "Запоминать папку", Plain),
     ("window.stats_flow", "Statistics: sent, received or both", "Статистика: отданное, скачанное или всё", Plain),
     ("window.stats_period", "Statistics: period", "Статистика: период", Whole),
     ("window.chart_span", "Speed chart", "График скорости", Whole),
@@ -165,6 +168,9 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("window.behaviour.confirm_exit", "Ask before quitting", "Спрашивать перед выходом", Plain),
     ("window.behaviour.confirm_recheck", "Ask before checking files again", "Спрашивать перед перепроверкой", Plain),
     ("window.behaviour.speed_in_title", "Speeds in the title bar", "Скорость в\u{a0}заголовке окна", Plain),
+    ("window.behaviour.speeds.down", "Download speeds in the menu", "Скорости приёма в\u{a0}меню", Kib),
+    ("window.behaviour.speeds.up", "Upload speeds in the menu", "Скорости отдачи в\u{a0}меню", Kib),
+    ("window.behaviour.speeds.torrent", "Speeds in a torrent's menu", "Скорости в\u{a0}меню раздачи", Kib),
     ("window.behaviour.lock_hash", "Lock password", "Пароль блокировки", Secret),
     ("window.behaviour.updates", "New versions", "Новые версии", Plain),
     ("window.behaviour.refresh_ms", "Refresh the window every", "Обновлять окно каждые", Millis),
@@ -187,6 +193,7 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("window.run_on_done", "Program when a download finishes", "Программа после завершения загрузки", Plain),
     // ---- notifications
     ("alerts.show", "Show notifications", "Показывать уведомления", Plain),
+    ("alerts.sound", "Notifications with a sound", "Уведомления со звуком", Plain),
     ("alerts.added", "Notify: torrent added", "Уведомлять: раздача добавлена", Plain),
     ("alerts.io_errors", "Notify: torrent errors", "Уведомлять: ошибки раздач", Plain),
     ("alerts.tracker_errors", "Notify: tracker errors", "Уведомлять: ошибки трекеров", Plain),
@@ -201,14 +208,14 @@ const NAMES: &[(&str, &str, &str, As)] = &[
     ("alerts.mail.auth", "E-mail: sign in to the server", "Письмо: вход на сервер", Plain),
     ("alerts.mail.username", "E-mail: user name", "Письмо: имя пользователя", Plain),
     ("alerts.mail.password", "E-mail: password", "Письмо: пароль", Secret),
-    ("indexers", "Search sites (Torznab)", "Поисковые сайты (Torznab)", Plain),
+    ("indexers", "Jackett and Prowlarr (Torznab)", "Jackett и Prowlarr (Torznab)", Plain),
     // ---- the schedule
     ("schedule.enabled", "Other limits on a schedule", "Другие пределы по расписанию", Plain),
     ("schedule.from", "Begins at", "Начало", Plain),
     ("schedule.to", "Ends at", "Конец", Plain),
     ("schedule.days", "Days", "Дни", Days),
     ("schedule.up_kib", "Upload on the schedule", "Отдача по расписанию", Kib),
-    ("schedule.down_kib", "Download on the schedule", "Загрузка по расписанию", Kib),
+    ("schedule.down_kib", "Download on the schedule", "Приём по расписанию", Kib),
     // ---- RSS
     ("rss.fetching", "Check feeds automatically", "Проверять ленты автоматически", Plain),
     ("rss.auto_download", "Download by the RSS rules", "Скачивать по правилам RSS", Plain),
@@ -277,8 +284,6 @@ const WORDS: &[(&str, &str, &str, &str)] = &[
     ("read_mode", "asked", "Asked blocks", "Запрошенное"),
     ("read_mode", "ahead", "Read ahead", "Наперёд"),
     ("read_mode", "whole", "Whole pieces", "Кусок целиком"),
-    ("window.lang", "en", "English", "English"),
-    ("window.lang", "ru", "Русский", "Русский"),
     ("window.look", "tablo", "Tablo", "Табло"),
     ("window.look", "classic", "Classic", "Классика"),
     ("window.theme", "system", "Match Windows", "Как в Windows"),
@@ -379,6 +384,9 @@ fn value(key: &str, how: As, v: &Value) -> String {
         (_, Value::String(s)) if s.trim().is_empty() => off(),
         (Lines, Value::String(s)) => lines(s.lines().filter(|l| !l.trim().is_empty()).count()),
         (Link, Value::String(s)) => site(s.trim()),
+        (_, Value::String(s)) if key == "window.lang" => {
+            Lang::parse(s).map_or_else(|| s.clone(), |l| l.name().to_owned())
+        }
         (_, Value::String(s)) => {
             match WORDS.iter().find(|(k, w, ..)| key.ends_with(k) && w == s) {
                 Some((_, _, en, ru)) => L(en, ru).to_owned(),
@@ -391,11 +399,15 @@ fn value(key: &str, how: As, v: &Value) -> String {
                 return L("every day", "каждый день").to_owned();
             }
             let days = list.iter().filter_map(|d| usize::try_from(d.as_u64()?).ok());
-            days.map(format::weekday_short).collect::<Vec<_>>().join(", ")
+            days.map(format::weekday_short).collect::<Vec<_>>().join(crate::i18n::comma())
         }
         (_, Value::Array(list)) => {
-            let texts: Option<Vec<&str>> = list.iter().map(Value::as_str).collect();
-            let whole = texts.map(|t| t.join(", ")).filter(|t| t.chars().count() <= LONG);
+            let speed = |v: &Value| Some(crate::views::speed_menu::kib(u32::try_from(v.as_u64()?).ok()?));
+            let texts: Option<Vec<String>> = match how {
+                Kib => list.iter().map(speed).collect(),
+                _ => list.iter().map(|v| v.as_str().map(str::to_owned)).collect(),
+            };
+            let whole = texts.map(|t| t.join(crate::i18n::comma())).filter(|t| t.chars().count() <= LONG);
             whole.unwrap_or_else(|| {
                 count(list.len() as u64, ["entry", "entries"], ["запись", "записи", "записей"])
             })
@@ -497,6 +509,8 @@ mod tests {
         assert_eq!(of("schedule.days", json!([0, 1, 2, 3, 4, 5, 6]), json!([0, 6])), is("every day", "Sun, Sat"));
         assert_eq!(of("window.watch_dirs", json!([]), json!(["D:\\In"])), is("none", "D:\\In"));
         assert_eq!(of("behaviour.read_mode", json!("off"), json!("ahead")), is("Off", "Read ahead"));
+        let speeds = of("window.behaviour.speeds.up", json!([]), json!([750, 20480]));
+        assert_eq!(speeds, is("none", "750\u{a0}KB/s, 20\u{a0}MB/s"));
         assert_eq!(
             of("behaviour.read_cache_mib", json!(64), json!(256)),
             is("64\u{a0}MB", "256\u{a0}MB")

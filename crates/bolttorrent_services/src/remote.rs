@@ -21,7 +21,6 @@
 
 mod cert;
 mod profiles;
-#[cfg(not(target_family = "wasm"))]
 mod session;
 mod types;
 
@@ -36,14 +35,11 @@ use std::{
 use parking_lot::Mutex;
 
 pub use cert::{CertTrouble, RemoteCert};
-#[cfg(not(target_family = "wasm"))]
 use profiles::Profiles;
 pub use profiles::{CarriedSecret, CarriedServer, RemotesCarried};
-#[cfg(not(target_family = "wasm"))]
 use session::Session;
 pub use types::*;
 
-#[cfg(not(target_family = "wasm"))]
 use crate::route::Route;
 
 /// The biggest .torrent file sent to the server (qBittorrent's own limit is 100 MiB, but a real
@@ -161,7 +157,6 @@ impl std::fmt::Debug for Secret {
 }
 
 /// The remote servers of the window: the saved ones and the open session.
-#[cfg(not(target_family = "wasm"))]
 pub struct Remote {
     profiles: Profiles,
     route: Route,
@@ -171,7 +166,6 @@ pub struct Remote {
     tries: AtomicU64,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Remote {
     pub fn new(data_dir: &Path, route: Route) -> Self {
         Self {
@@ -401,7 +395,6 @@ fn same_door(s: &RemoteServer, c: &profiles::Checked) -> bool {
 }
 
 /// Tells the server goodbye in the background, where there is one.
-#[cfg(not(target_family = "wasm"))]
 fn end(old: Option<Arc<Session>>) {
     if let Some(s) = old
         && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -410,7 +403,6 @@ fn end(old: Option<Arc<Session>>) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 async fn read_torrent(path: &Path) -> Result<(String, Vec<u8>)> {
     let name = path
         .file_name()
@@ -429,7 +421,6 @@ async fn read_torrent(path: &Path) -> Result<(String, Vec<u8>)> {
     Ok((name, data))
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     /// The remote qBittorrent servers of the window. Its calls run on the services' runtime.
     pub fn remote(&self) -> &Remote {

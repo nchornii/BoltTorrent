@@ -14,15 +14,17 @@ use gpui_kit::{
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use self::words::{part_name, say};
+use self::words::part_name;
+use crate::views::after::After as _;
+use crate::theme::Words as _;
 use crate::{
     api::{BackupDone, BackupLook, BackupPart, BackupParts, BackupTake},
-    i18n::L,
+    i18n::{L, Lf},
     model::{AppModel, SettingsFile, ToastAction, ToastTone},
     present::engine_text,
     theme::{self, Palette, glyph},
     views::dialogs::{
-        Btn, DialogFocus, Frame, Shown, Size, btn, check, dialog, folder_box, hint, icon_button,
+        Btn, DialogFocus, Frame, Shown, Size, btn, check, dialog, enter, folder_box, hint, icon_button,
         glyph_el, leaf, note, tip, wait,
     },
 };
@@ -45,13 +47,12 @@ pub fn open_export(model: &Entity<AppModel>, cx: &mut gpui_kit::App) {
 
 /// Asks for a file, then shows what it would change.
 pub fn pick_import<V: 'static>(model: Entity<AppModel>, cx: &mut Context<V>) {
-    let files = PathPromptOptions {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
         prompt: None,
-    };
-    let rx = crate::pick::paths(files, cx);
+    });
     cx.spawn(async move |_: WeakEntity<V>, cx: &mut AsyncApp| match rx.await {
         Ok(Ok(Some(paths))) => {
             if let Some(file) = paths.into_iter().next() {
@@ -145,27 +146,23 @@ impl SettingsFileView {
         self.again = !first;
         let turn = self.turn;
         let call = self.model.read(cx).backend().backup_look(file, self.folders.clone());
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let got = call.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.turn != turn {
-                    return;
-                }
-                this.again = false;
-                this.stage = match got {
-                    Ok(look) => {
-                        if first {
-                            this.parts.clone_from(&look.has);
-                            this.secrets = look.secrets && !look.own;
-                        }
-                        Stage::Ready(Box::new(look))
+        cx.after(call, move |this, got, cx| {
+            if this.turn != turn {
+                return;
+            }
+            this.again = false;
+            this.stage = match got {
+                Ok(look) => {
+                    if first {
+                        this.parts.clone_from(&look.has);
+                        this.secrets = look.secrets && !look.own;
                     }
-                    Err(e) => Stage::Failed(engine_text(&format!("{e:#}"))),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
+                    Stage::Ready(Box::new(look))
+                }
+                Err(e) => Stage::Failed(engine_text(&format!("{e:#}"))),
+            };
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -191,11 +188,8 @@ impl SettingsFileView {
             return;
         }
         let today = crate::clock::local().format("%Y-%m-%d");
-        let name = say(
-            format!("BoltTorrent settings {today}.json"),
-            format!("Настройки BoltTorrent {today}.json"),
-        );
-        let rx = crate::pick::place(&super::downloads_dir(), &name, cx);
+        let name = Lf!("BoltTorrent settings {today}.json", "Настройки BoltTorrent {today}.json");
+        let rx = cx.prompt_for_new_path(&super::downloads_dir(), Some(&name));
         let (parts, secrets, turn) = (self.parts.clone(), self.secrets, self.turn);
         let model = self.model.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -241,7 +235,7 @@ impl SettingsFileView {
 
     fn export_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let n = self.model.read(cx).snap.as_deref().map_or(0, |s| s.torrents.len());
-        let mut list = div().flex().flex_col();
+        let mut list = div().col();
         for part in BackupPart::ALL {
             let on = self.parts.contains(&part);
             let text = words::part_holds(part, n);
@@ -262,8 +256,7 @@ impl SettingsFileView {
             cx.notify();
         }));
         div()
-            .flex()
-            .flex_col()
+            .col()
             .child(list)
             .child(rule(p))
             .child(passwords)
@@ -330,7 +323,7 @@ impl SettingsFileView {
                     let bad = lines.iter().any(|(bad, _)| *bad);
                     let tone = if bad { ToastTone::Error } else { ToastTone::Ok };
                     let said = std::iter::once(L("Settings imported", "Настройки импортированы"))
-                        .chain(lines.iter().map(|(_, l)| l.trim_end_matches('.')));
+                        .chain(lines.iter().map(|(_, l)| l.trim_end_matches(crate::i18n::STOPS)));
                     m.toast(
                         said.collect::<Vec<_>>().join(". "),
                         tone,
@@ -350,7 +343,7 @@ impl SettingsFileView {
 
     /// Asks where a missing folder is here, then reads the file with it.
     fn choose_folder(&mut self, folder: String, cx: &mut Context<Self>) {
-        let rx = crate::pick::paths(super::folder_prompt(None), cx);
+        let rx = cx.prompt_for_paths(super::folder_prompt(None));
         let (model, turn) = (self.model.clone(), self.turn);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let Some(to) = super::picked_folder(rx, &model, cx).await else { return };
@@ -381,11 +374,10 @@ impl SettingsFileView {
     }
 
     fn import_body(&self, look: &BackupLook, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().child(
+        let mut body = div().col().child(
             div()
                 .mb(px(6.))
-                .text_size(theme::fs(12.))
-                .line_height(theme::fs(17.))
+                .text(12., 17.)
                 .text_color(p.text_3)
                 .child(words::made(look)),
         );
@@ -460,19 +452,16 @@ impl SettingsFileView {
             return None;
         }
         let mut out = div()
-            .flex()
-            .flex_col()
+            .col()
             .child(caption(L("Folders not on this computer", "Папки, которых здесь нет"), p));
         for (i, (from, to)) in self.folders.iter().enumerate() {
             out = out.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .row(8.)
                     .mb(px(8.))
                     .text_size(theme::fs(13.))
                     .child(theme::icon(glyph::CHECK, 16., p.green))
-                    .child(div().flex_1().min_w_0().child(format!("{from} → {}", to.display())))
+                    .child(div().rest().child(format!("{from} → {}", to.display())))
                     .child(
                         icon_button(
                             SharedString::from(format!("sf-unmap-{i}")),
@@ -542,8 +531,7 @@ impl SettingsFileView {
             rows.truncate(CHANGES_SHOWN);
         }
         let mut list = div()
-            .flex()
-            .flex_col()
+            .col()
             .rounded(theme::r(8.))
             .border_1()
             .border_color(p.line)
@@ -568,20 +556,18 @@ impl SettingsFileView {
                     .px(px(12.))
                     .py(px(6.))
                     .when(i > 0, |d| d.border_t_1().border_color(p.line))
-                    .text_size(theme::fs(13.))
-                    .line_height(theme::fs(18.))
-                    .child(div().flex_1().min_w_0().text_color(p.text_2).child(names::name(&c.key)))
+                    .text(13., 18.)
+                    .child(div().rest().text_color(p.text_2).child(names::name(&c.key)))
                     .child(div().w(px(250.)).flex_shrink_0().child(values)),
             );
         }
         let mut out = div()
-            .flex()
-            .flex_col()
+            .col()
             .child(caption(L("Settings that will change", "Какие настройки изменятся"), p))
             .child(list);
         if some_only || self.all_changes {
             let label = if some_only {
-                say(format!("Show all {all}"), format!("Показать все: {all}"))
+                Lf!("Show all {all}", "Показать все: {all}")
             } else {
                 L("Show fewer", "Свернуть").to_owned()
             };
@@ -600,7 +586,7 @@ impl SettingsFileView {
     }
 
     fn done_body(&self, done: &BackupDone, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex().flex_col();
+        let mut body = div().col();
         for (bad, text) in words::outcome(done) {
             body = body.child(line(bad, text, p));
         }
@@ -668,20 +654,17 @@ fn tick(
 ) -> gpui_kit::Stateful<Div> {
     let text: SharedString = text.into();
     let label = div()
-        .flex()
-        .flex_col()
+        .col()
         .child(
             div()
-                .text_size(theme::fs(14.))
-                .line_height(theme::fs(19.))
+                .text(14., 19.)
                 .text_color(p.text)
                 .child(title),
         )
         .when(!text.is_empty(), |d| {
             d.child(
                 div()
-                    .text_size(theme::fs(12.))
-                    .line_height(theme::fs(16.))
+                    .text(12., 16.)
                     .text_color(p.text_2)
                     .child(text),
             )
@@ -712,13 +695,13 @@ fn tick_line(
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .rest()
                 .text_size(theme::fs(13.))
                 .text_color(if quiet { p.text_3 } else { p.text_2 })
                 .child(text.into()),
         );
-    check(id, on, false, label, p).debug_selector(move || id.into()).py(px(5.))
+    // The box stands on the line of its name, however many lines the text beside it takes.
+    check(id, on, false, label, p).items_start().debug_selector(move || id.into()).py(px(5.))
 }
 
 fn rule(p: &Palette) -> Div {
@@ -729,8 +712,7 @@ fn caption(text: &'static str, p: &Palette) -> Div {
     div()
         .mt(px(16.))
         .mb(px(8.))
-        .text_size(theme::fs(13.))
-        .line_height(theme::fs(18.))
+        .text(13., 18.)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text)
         .child(text)
@@ -742,24 +724,20 @@ fn line(warn: bool, text: String, p: &Palette) -> Div {
         .flex()
         .gap(px(10.))
         .mb(px(6.))
-        .text_size(theme::fs(13.))
-        .line_height(theme::fs(18.))
+        .text(13., 18.)
         .child(div().flex_shrink_0().mt(px(1.)).child(if warn {
             theme::icon(glyph::WARNING, 16., p.amber)
         } else {
             theme::icon(glyph::INFO, 16., p.text_3)
         }))
-        .child(div().flex_1().min_w_0().text_color(if warn { p.text } else { p.text_2 }).child(text))
+        .child(div().rest().text_color(if warn { p.text } else { p.text_2 }).child(text))
 }
 
 fn show_file(file: String) -> ToastAction {
-    ToastAction {
-        label: L("Show in folder", "Показать в папке").to_owned(),
-        run: Rc::new(move |m, cx| {
-            let call = m.backend().reveal(&file);
-            m.act(L("Couldn't open the folder", "Не удалось открыть папку"), call, cx).detach();
-        }),
-    }
+    ToastAction::new(L("Show in folder", "Показать в папке"), move |m, cx| {
+        let call = m.backend().reveal(&file);
+        m.act(L("Couldn't open the folder", "Не удалось открыть папку"), call, cx).detach();
+    })
 }
 
 impl Render for SettingsFileView {
@@ -866,10 +844,10 @@ impl Render for SettingsFileView {
                 (title, Some(name), body, footer)
             }
         };
-        dialog(
+        let card = dialog(
             Frame {
                 id: "settings-file",
-                width: 620.,
+                width: super::LIST_W,
                 title: title.into(),
                 sub: sub.map(Into::into),
                 body,
@@ -882,6 +860,27 @@ impl Render for SettingsFileView {
             window,
             cx,
             Rc::new(|this: &mut Self, window, cx| this.close(window, cx)),
-        )
+        );
+        div()
+            .cover()
+            .when(open, |d| {
+                d.on_action(cx.listener(|this, _: &enter::PressMain, _, cx| this.press_main(cx)))
+            })
+            .child(card)
+            .into_any_element()
+    }
+}
+
+impl SettingsFileView {
+    /// «Сохранить в файл…» or «Импортировать», when it can be pressed.
+    fn press_main(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.parts.is_empty() {
+            return;
+        }
+        match self.stage {
+            Stage::Ready(_) if !self.again => self.import(cx),
+            _ if matches!(self.open_for, Some((_, SettingsFile::Export))) => self.save(cx),
+            _ => {}
+        }
     }
 }

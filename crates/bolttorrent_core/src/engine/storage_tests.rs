@@ -6,15 +6,6 @@ use crate::adding::AddOptions;
 use crate::share::{LimitChoice, SeedLimits, ShareAction};
 use std::fs;
 
-pub(super) fn offline(root: &Path) -> Engine {
-    let config = Config {
-        data_dir: Some(root.join("state")),
-        ..Config::default()
-    };
-    let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-    Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-}
-
 async fn download(engine: &Engine, root: &Path, name: &str, id: u8) -> anyhow::Result<String> {
     let mut bytes = format!(
         "d4:infod6:lengthi4e4:name{}:{}12:piece lengthi16384e6:pieces20:",
@@ -241,6 +232,49 @@ async fn removing_with_files_refuses_ambiguous_names() {
     engine.remove(&hash, false).await.unwrap();
 }
 
+/// The files of another torrent stay, Air's and a download's, whoever is asked to go with them;
+/// the refusal speaks of the files, not of a folder to choose. Without the files it leaves.
+#[tokio::test]
+async fn removing_with_files_leaves_those_another_torrent_uses() {
+    for kind in [Kind::Air, Kind::Intake] {
+        let (dir, engine, hash) = setup().await;
+        let sh = &engine.shared;
+        let file = dir.path().join("in/file");
+        fs::write(&file, b"data").unwrap();
+        let mut other = sh.seed(&hash).unwrap();
+        other.info_hash = "cd".repeat(20);
+        other.name = "The other one".into();
+        other.display_name = None;
+        other.kind = kind;
+        let mut meta = (*sh.metainfo(&hash).unwrap()).clone();
+        meta.info_hash = other.info_hash.clone();
+        sh.metadata.lock().insert(other.info_hash.clone(), Arc::new(meta));
+        sh.store.lock().seeds.push(other);
+        let used = engine.files_in_use(vec![hash.clone(), "ef".repeat(20)]).await.unwrap();
+        assert_eq!(used.len(), 1, "{kind:?}: told beforehand");
+        assert_eq!((used[0].by.as_str(), used[0].air), ("The other one", kind == Kind::Air));
+        let batch = engine.remove_many(vec![hash.clone()], true, true).await.unwrap();
+        assert!(batch.done.is_empty(), "{kind:?}");
+        assert_eq!(
+            batch.failed,
+            [(
+                hash.clone(),
+                "The files were not deleted, because the torrent \"The other one\" uses them too. \
+                 To take this one off the list, remove it without its files"
+                    .to_owned()
+            )],
+            "{kind:?}"
+        );
+        assert!(sh.seed(&hash).is_ok() && file.exists(), "{kind:?}: nothing changed");
+        // Who looks for a folder is still told to choose another one.
+        let meta = sh.metainfo(&hash).unwrap();
+        let folder = format!("{:#}", sh.check_download_paths(&dir.path().join("in"), &meta).unwrap_err());
+        assert!(folder.ends_with("Choose a different folder"), "{kind:?}: {folder}");
+        engine.remove(&hash, false).await.unwrap();
+        assert!(file.exists(), "{kind:?}");
+    }
+}
+
 /// Deleting can take long, and Windows can ask a question: the engine's lock is free by then
 /// (the adapter is checked under it), and the files stay reserved.
 #[tokio::test]
@@ -456,6 +490,65 @@ async fn downloads_already_at_their_limit_are_counted_and_can_be_kept() {
     assert_eq!(seed.share.action, Some(ShareAction::Stop));
     engine.shared.remove_at_limit(&hash, true).await.unwrap();
     assert!(engine.shared.seed(&hash).is_ok());
+}
+
+/// A folder made for a tracker, then shared with a friend by a link: it is the same torrent, so the
+/// one that is there answers, and its announce address with the owner's key stays out of the link.
+#[tokio::test]
+async fn a_friends_link_has_no_trackers_key() {
+    let (dir, engine, _) = setup().await;
+    let folder = dir.path().join("Photos");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("one.jpg"), vec![7; 50_000]).unwrap();
+    let make = |output: &str, trackers: Vec<String>| CreateRequest {
+        path: folder.clone(),
+        output: dir.path().join(output),
+        trackers,
+        seed: Some(Kind::Intake),
+        ..Default::default()
+    };
+    let key = "http://tracker.example/0123456789abcdef/announce";
+    let first = engine.create_torrent(make("a.torrent", vec![key.into()])).await.unwrap();
+    assert!(first.seed_error.is_none(), "{first:?}");
+    let again = engine.create_torrent(make("b.torrent", Vec::new())).await.unwrap();
+    assert_eq!(again.info_hash, first.info_hash);
+    assert!(again.seed_error.is_some_and(|e| e.contains("already in the list")));
+    let link = engine.magnet_link(&first.info_hash).unwrap();
+    assert!(link.contains("0123456789abcdef"), "the person's own link has it: {link}");
+    let link = engine.bare_link(&first.info_hash).unwrap();
+    assert_eq!(link, format!("magnet:?xt=urn:btih:{}&dn=Photos", first.info_hash));
+}
+
+/// The same for limits given to one torrent: "delete with files" is the global action, and its own
+/// limit, or the global one it goes back to, is one it is past already.
+#[tokio::test]
+async fn a_torrents_own_limit_that_removes_it_at_once_is_known_before() {
+    let (_dir, engine, hash) = setup().await;
+    let edit = |f: &dyn Fn(&mut Seed)| {
+        engine.shared.edit_seed(&hash, |s| { f(s); Ok(()) }).unwrap();
+    };
+    let own = |ratio| SeedLimits { ratio, ..SeedLimits::default() };
+    edit(&|s| {
+        s.finished_unix = Some(1);
+        s.uploaded_total = s.total_bytes * 3 / 2;
+        s.set_share_limits(own(LimitChoice::Unlimited));
+    });
+    engine.update_settings(|s| {
+        s.share.action = ShareAction::RemoveWithFiles;
+        s.default_ratio_limit = Some(1.0);
+        Ok(())
+    }).await.unwrap();
+    let due = |ratio| {
+        let one = crate::share::TorrentTry { info_hash: hash.clone(), limits: own(ratio), category: None };
+        engine.would_remove_these(&[one])
+    };
+    assert_eq!(due(LimitChoice::Own(1.0)), [(hash.clone(), true)]);
+    assert_eq!(due(LimitChoice::Global), [(hash.clone(), true)]);
+    assert_eq!(due(LimitChoice::Own(0.0)), [(hash.clone(), true)], "«не раздавать»");
+    assert_eq!(due(LimitChoice::Own(2.0)), []);
+    assert_eq!(due(LimitChoice::Unlimited), []);
+    edit(&|s| s.finished_unix = None);
+    assert_eq!(due(LimitChoice::Own(1.0)), [], "it is still downloading");
 }
 
 #[tokio::test]
@@ -2042,6 +2135,34 @@ async fn pause_all_is_told_from_one_paused_alone() {
     assert_eq!(with_all(&two), (manual, false));
 }
 
+/// "Resume all" undoes "Pause all": one paused by itself before it stays paused and is told.
+/// With nothing paused by "Pause all" it resumes all that is paused, and one started by name in
+/// between changes nothing for the others.
+#[tokio::test]
+async fn resume_all_starts_what_pause_all_stopped() {
+    let (dir, engine, one) = setup().await;
+    let two = download(&engine, dir.path(), "two", 2).await.unwrap();
+    let three = download(&engine, dir.path(), "three", 3).await.unwrap();
+    let paused = |hash: &str| engine.shared.seed(hash).unwrap().pause_reason == Some(PauseReason::Manual);
+    engine.set_paused(&one, true).await.unwrap();
+    engine.pause_all(None, true).await.unwrap();
+    engine.set_paused(&three, false).await.unwrap();
+    let batch = engine.pause_all(None, false).await.unwrap();
+    assert_eq!((&batch.done, &batch.own_pause), (&vec![two.clone()], &vec![one.clone()]));
+    assert!(paused(&one) && !paused(&two) && !paused(&three));
+
+    // None of them was stopped by "Pause all": they are all meant.
+    let batch = engine.pause_all(None, false).await.unwrap();
+    assert_eq!((batch.done, batch.own_pause.len()), (vec![one.clone()], 0));
+    assert!(!paused(&one));
+
+    // By name, as the Web API's "all" does it, it makes no difference who paused them.
+    engine.set_paused(&one, true).await.unwrap();
+    engine.pause_all(None, true).await.unwrap();
+    let batch = engine.set_paused_many(vec![one.clone(), two, three], false).await.unwrap();
+    assert_eq!((batch.done.len(), batch.own_pause.len()), (3, 0));
+}
+
 /// A one-file download named `name`, added with `opts`.
 async fn add_with(engine: &Engine, root: &Path, name: &str, id: u8, opts: AddOptions) -> String {
     let mut bytes = format!(
@@ -2179,6 +2300,6 @@ async fn a_category_never_removes_a_download_at_once_by_surprise() {
 #[test]
 fn own_files_take_no_category_by_their_names() {
     let file = std::env::temp_dir().join("film.mkv");
-    let req = crate::engine::own_files(Source::File("x.torrent".into()), Kind::Intake, file, false);
+    let req = crate::engine::create::own_files(Source::File("x.torrent".into()), Kind::Intake, file, false);
     assert_eq!(req.opts.category.as_deref(), Some(""));
 }

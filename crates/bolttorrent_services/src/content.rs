@@ -8,6 +8,10 @@ use crate::state::AppState;
 impl AppState {
     /// Content of the largest selected file, cached once per torrent.
     pub fn content_hint(&self, t: &TorrentRow) -> &'static str {
+        if t.direct.is_some() {
+            // Its file has another ending while it downloads.
+            return content_of(&[(vec![t.original_name.clone()], 1)]);
+        }
         self.content.get_or(&t.info_hash, || {
             let files = self.engine.files(&t.info_hash).ok()?;
             let list: Vec<_> = files

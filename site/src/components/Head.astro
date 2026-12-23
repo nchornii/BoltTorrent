@@ -1,0 +1,22 @@
+---
+import Langs from './Langs.astro';
+import Wordmark from './Wordmark.astro';
+import { sheets, site } from '../data/site';
+const path = Astro.url.pathname;
+---
+<header class="head">
+  <div class="head-in">
+    <a class="head-logo" href="/" aria-label="BoltTorrent, the cover" aria-current={path === '/' ? 'page' : undefined}><Wordmark /></a>
+    <nav aria-label="Main">
+      {sheets.filter((s) => s.nav).map((s) => <a href={s.href} aria-current={path === s.href ? 'page' : undefined}>{s.t}</a>)}
+    </nav>
+    <div class="tools" role="group" aria-label="Tools">
+      <button type="button" data-tool="find" aria-label="Find anything on this site" title="Find ( / )"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5.5 5.5" /></svg></button>
+      <button type="button" data-tool="pen" class="pen" aria-pressed="false" aria-label="The marker" title="Marker ( M )"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4l5.5 5.5-8 8L6.5 12zM6.5 12L4 17.5 6.5 20l5.5-2.5M4 21h5" /></svg><span class="count" hidden></span></button>
+      <button type="button" data-tool="night" aria-pressed="false" aria-label="Night print" title="Night print ( N )"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" /></svg></button>
+      <Langs hang />
+      <button type="button" data-tool="menu" class="menu" aria-label="All sheets"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg></button>
+    </div>
+    <a class="head-get" href="/download/" aria-current={path === '/download/' ? 'page' : undefined}>Download <small>{site.version}</small></a>
+  </div>
+</header>

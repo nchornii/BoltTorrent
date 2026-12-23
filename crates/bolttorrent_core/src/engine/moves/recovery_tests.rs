@@ -28,7 +28,7 @@ async fn restart_uses_the_durable_folder_and_keeps_partial_extensions() {
                 .unwrap();
         }
         drop(engine);
-        let reopened = super::storage_tests::offline(dir.path());
+        let reopened = offline(dir.path());
         let expected = if committed { &to } else { &from };
         assert_eq!(reopened.shared.seed(&hash).unwrap().folder, *expected);
         assert_eq!(fs::read(expected.join("file.!qB")).unwrap(), b"data");
@@ -76,7 +76,7 @@ async fn a_move_from_two_folders_is_undone_into_both() {
                 .unwrap();
         }
         drop(engine);
-        let reopened = super::storage_tests::offline(root);
+        let reopened = offline(root);
         assert!(reopened.shared.held_moves.lock().is_empty());
         for (name, was) in [("a", &home), ("b", &apart), ("c", &home)] {
             let expected = if committed { &to } else { was };
@@ -119,7 +119,7 @@ async fn a_move_of_some_files_follows_the_list() {
                 .unwrap();
         }
         drop(engine);
-        let reopened = super::storage_tests::offline(root);
+        let reopened = offline(root);
         assert!(reopened.shared.held_moves.lock().is_empty());
         let seed = reopened.shared.seed(&hash).unwrap();
         assert_eq!(seed.split.is_none(), committed);
@@ -149,7 +149,7 @@ async fn a_move_of_some_files_follows_the_list() {
         .edit_seed(&hash, |s| s.put_files(&[1].into(), &home))
         .unwrap();
     drop(engine);
-    let reopened = super::storage_tests::offline(root);
+    let reopened = offline(root);
     assert!(reopened.shared.held_moves.lock().is_empty());
     assert_eq!(fs::read(home.join("b")).unwrap(), b"b");
     assert!(!apart.join("b").exists(), "the original went");
@@ -168,7 +168,7 @@ async fn a_move_of_some_files_follows_the_list() {
     let copy = Stamp::at(&home.join("b")).unwrap().unwrap();
     crate::store::save_json(&journal.receipt(0, true), &copy).unwrap();
     drop(engine);
-    let reopened = super::storage_tests::offline(root);
+    let reopened = offline(root);
     assert!(reopened.shared.held_moves.lock().is_empty());
     assert_eq!(fs::read(apart.join("b")).unwrap(), b"b");
     assert!(!home.join("b").exists(), "the copy went");
@@ -213,7 +213,7 @@ async fn a_manifest_of_a_file_renamed_since_holds_nothing_up() {
         .unwrap();
     drop(engine);
 
-    let engine = super::storage_tests::offline(root);
+    let engine = offline(root);
     let sh = &engine.shared;
     assert!(sh.held_moves.lock().is_empty(), "{:?}", sh.held_moves.lock());
     assert!(sh.seed_errors.lock().is_empty() && sh.moving.lock().is_empty());
@@ -317,7 +317,7 @@ async fn a_download_taken_off_the_list_leaves_no_original_behind() {
         match then {
             Then::Restarted => {
                 drop(engine);
-                engine = super::storage_tests::offline(root);
+                engine = offline(root);
             }
             Then::AnotherDownloadHasIt => another_download_over_the_original(&engine, root).await,
             _ => {}
@@ -394,7 +394,7 @@ async fn an_original_that_is_the_data_goes_into_the_recycle_bin() {
         removed.unwrap();
         if restart {
             drop(engine);
-            engine = super::storage_tests::offline(root);
+            engine = offline(root);
         }
         engine.shared.settle_left_now(&hash).await;
         assert!(!original.exists(), "{case}");
@@ -501,7 +501,7 @@ async fn an_undecidable_move_holds_only_its_download_until_the_user_decides() {
     fs::rename(to.join("file"), dir.path().join("elsewhere")).unwrap();
     drop(engine);
 
-    let engine = super::storage_tests::offline(dir.path());
+    let engine = offline(dir.path());
     let reason = engine.shared.seed_errors.lock().get(&hash).cloned().unwrap();
     for part in [from.to_str().unwrap(), to.to_str().unwrap(), "missing from both"] {
         assert!(reason.contains(part), "{reason}");
@@ -512,7 +512,7 @@ async fn an_undecidable_move_holds_only_its_download_until_the_user_decides() {
         "both folders stay reserved"
     );
     drop(engine);
-    let engine = super::storage_tests::offline(dir.path());
+    let engine = offline(dir.path());
     assert!(journal_file.exists(), "kept over another start");
     engine.remove(&hash, false).await.unwrap();
     assert!(!journal_file.exists());
@@ -588,7 +588,7 @@ async fn a_manifest_of_an_unknown_download_does_not_stop_the_start() {
     Journal::begin(engine.data_dir(), &other, &from, &to, &[("file".into(), 4)]).unwrap();
     fs::write(engine.data_dir().join("moves/broken.json"), b"\0\0").unwrap();
     drop(engine);
-    let engine = super::storage_tests::offline(dir.path());
+    let engine = offline(dir.path());
     assert_eq!(fs::read(from.join("file")).unwrap(), b"data");
     assert!(!journal::path_of(engine.data_dir(), &other).exists());
     assert!(engine.data_dir().join(format!("moves/{other}.json.old")).exists());

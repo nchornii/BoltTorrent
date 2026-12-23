@@ -1,0 +1,23 @@
+---
+// The languages, each under its own name. In the head they hang under the globe, in the foot they stand in a line.
+// If the reader's browser speaks one of them and this page is in another, the globe says so once; nothing sends him anywhere by itself.
+import { inLang, langs, type Lang } from '../i18n/langs';
+interface Props { hang?: boolean }
+const { hang = false } = Astro.props;
+const now = (Astro.currentLocale ?? 'en') as Lang, path = Astro.url.pathname;
+const all = Object.entries(langs) as [Lang, (typeof langs)[Lang]][];
+const offer: Record<Lang, string> = { en: 'This page is in English too', ru: 'Эта страница есть на русском', pt: 'Esta página também está em português', zh: '本页有简体中文版', hu: 'Ez az oldal magyarul is olvasható' };
+---
+{hang ? (
+  <div class="langs"><details>
+    <summary aria-label="Language" title="Language"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.25" /><path d="M3.75 12h16.5M12 3.75c2.4 2.4 3.5 5.1 3.5 8.25s-1.1 5.85-3.5 8.25c-2.4-2.4-3.5-5.1-3.5-8.25s1.1-5.85 3.5-8.25z" /></svg></summary>
+    <ul class="langs-list" translate="no">
+      {all.map(([id, l]) => <li><a href={inLang(path, id)} hreflang={l.tag} lang={l.tag} data-lang={id} aria-current={id === now ? 'true' : undefined}>{l.name}</a></li>)}
+    </ul>
+  </details>
+    <p class="langs-hint" translate="no" hidden data-offer={JSON.stringify(offer)}><a href="/" hreflang="x-default"></a><button type="button" aria-label="×">×</button></p>
+  </div>
+) : (
+  <p class="langs-line" translate="no">{all.map(([id, l]) => <a href={inLang(path, id)} hreflang={l.tag} lang={l.tag} data-lang={id} aria-current={id === now ? 'true' : undefined}>{l.name}</a>)}</p>
+)}
+{hang && <script>import '../scripts/langs';</script>}

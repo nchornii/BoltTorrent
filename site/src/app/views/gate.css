@@ -1,0 +1,50 @@
+/* Create .torrent and the dialog that adds a torrent (views/dialogs/create.rs, gate/) */
+.gt .db { padding-top: 13.6px; padding-bottom: 14.4px; }
+.gt.create .db { padding-top: 12px; padding-bottom: 15.2px; }
+.gt.create .gt-folder b { font-size: 14.5px; }
+.gt.create .gt-folder { height: 48px; }
+.app .gt-two > * { flex: 1; justify-content: center; padding: 5px 8px; font-size: 14.5px; line-height: 18px; }
+.gt-f { display: flex; flex-direction: column; gap: 5.6px; margin-top: 12px; font-size: 14.5px; line-height: 19.2px; color: var(--text-2); }
+.gt-f .a-field.mono { font-size: 14.5px; line-height: 20.8px; }
+.gt-hint { margin-top: 8px; padding-right: 36px; font-size: 13px; line-height: 18.4px; color: var(--text-3); }
+.gt-checks { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.gt-more { display: flex; align-items: center; gap: 9px; margin-top: 21.6px; font-size: 13px; line-height: 21px; color: var(--text-3); white-space: nowrap; }
+.gt.create .gt-more { margin-top: 13.6px; }
+.gt-more b { color: var(--text); }
+.gt-more .i { color: var(--text-2); }
+.gt-cat { display: flex; align-items: center; gap: 12px; margin-bottom: 9.6px; font-size: 15.5px; color: var(--text-2); }
+.gt-sel { display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 9.6px; border: 1px solid var(--line); border-radius: 7px; background: var(--raise-2); font-weight: 500; color: var(--text); }
+.gt-sel .i { color: var(--text-2); }
+.gt-folder { display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 8px; font-size: 15.5px; line-height: 21.6px; }
+.gt-folder > .i { color: var(--text-2); }
+.gt-folder > span:not([class]) { flex: 1; min-width: 0; color: var(--text); }
+.gt-folder b, .gt-folder small { display: block; }
+.gt-folder small { font-size: 13px; line-height: 17.6px; color: var(--text-3); }
+.gt-folder .a-dbtn { color: var(--text); }
+.gt-folder .a-dbtn .i { color: var(--text-2); }
+.gt-ways { display: flex; gap: 9.6px; margin-bottom: 8px; }
+.gt-ways > div { flex: 1; min-width: 0; display: flex; align-items: center; gap: 11.2px; height: 60px; padding: 0 12.8px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--text-2); white-space: nowrap; }
+.gt-ways > .on { background: var(--raise-3); }
+.gt-ways > .on > .i { color: var(--text); }
+.gt-ways b, .gt-ways small { display: block; }
+.gt-ways b { font-size: 15.5px; line-height: 21.6px; color: var(--text); }
+.gt-ways small { font-size: 13px; line-height: 17.6px; color: var(--text-2); }
+.gt-head { display: flex; align-items: center; gap: 24px; height: 28px; margin: 14.4px 0 6.8px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.gt-head b { flex: 1; font-size: 14.5px; color: var(--text); }
+.gt-head i { display: grid; place-items: center; width: 28px; height: 28px; margin: 0 1.6px 0 -8px; }
+.gt-head i.on { color: var(--text); }
+.gt-mask { display: flex; align-items: center; gap: 8px; margin: -1px 0 8px; }
+.gt-mask .a-field { flex: 1; min-width: 0; border-color: var(--text-3); }
+.gt-files { padding: 4px 0; border: 1px solid var(--line); border-radius: 8px; font-size: 14.5px; white-space: nowrap; }
+.gt-files > div { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12.6px 0 63.4px; }
+.gt-files .dir { padding-left: 0; font-weight: 600; }
+.gt-files .dir.in { padding-left: 17.6px; }
+.gt-files .dir > i { flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin: 0 0 0 -4px; color: var(--text-3); }
+.gt-files .is-hot { background: var(--raise); }
+.gt-files .a-check { flex: 1; min-width: 0; }
+.gt-files .a-check > span:last-child { display: flex; align-items: center; gap: 4px; }
+.gt-files .dir .a-check > span:last-child > .i { margin-right: 1.6px; color: var(--text-3); }
+.gt-files .out { color: var(--text-3); }
+.gt-files .gt-pen { display: grid; place-items: center; width: 25.6px; height: 25.6px; color: var(--text-3); }
+.gt-files em { flex: none; font-size: 12px; font-style: normal; color: var(--text-3); }
+.gt-files small { flex: none; width: 64px; text-align: right; font-size: 13px; font-weight: 400; font-feature-settings: "tnum"; color: var(--text-3); }

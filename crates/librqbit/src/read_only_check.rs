@@ -16,12 +16,15 @@ use std::{
 use anyhow::Context;
 use bytes::Bytes;
 use librqbit_core::torrent_metainfo::NameRules;
+use parking_lot::Mutex;
+use tracing::debug;
 
 use crate::{
     file_ops::FileOps,
-    storage::{kept::KeptEnds, readonly::ReadOnlyStorage},
+    storage::{TorrentStorage, kept::KeptEnds, readonly::ReadOnlyStorage},
     torrent_state::{
-        CheckFiles, CheckPhase, CheckStats, TorrentMetadata, check_progress::CheckProgress,
+        CheckFiles, CheckPhase, CheckStats, ManagedTorrentShared, TorrentMetadata,
+        check_progress::{CheckProgress, files_in},
         on_disk,
     },
     type_aliases::BF,
@@ -44,6 +47,20 @@ impl CheckedPieces {
     pub fn pieces(&self) -> usize {
         self.have.iter().map(|b| b.count_ones() as usize).sum()
     }
+}
+
+/// What the read of one piece told (issue #42, [`ReadOnlyCheck::read_piece`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PieceRead {
+    /// It is what the torrent says.
+    Whole,
+    /// All of it was read, and it is not. Of a piece that lies in several files this does not say
+    /// which of them is damaged.
+    Bad,
+    /// Bytes of it are on no disk: these files are not there, too short, or were deleted.
+    NotThere(Vec<usize>),
+    /// This file is there and could not be read, for this reason.
+    Unreadable(usize, String),
 }
 
 /// A full check of one torrent's files that only reads (see the module).
@@ -190,6 +207,94 @@ impl ReadOnlyCheck {
                 Ok(ops.check_piece(index).unwrap_or(false))
             })
             .collect()
+    }
+
+    /// BoltTorrent (issue #42): reads one piece and says what of it is there, and which file it is
+    /// for when it is not. An error: the torrent has no such piece, or no hash of it.
+    pub fn read_piece(&self, piece: u32) -> anyhow::Result<PieceRead> {
+        let (lengths, files) = (self.metadata.lengths(), &self.metadata.file_infos);
+        let index = lengths
+            .validate_piece_index(piece)
+            .with_context(|| format!("no piece {piece} in the torrent"))?;
+        let start = lengths.piece_offset(index);
+        let end = start + u64::from(lengths.piece_length(index));
+        let mut not_there = Vec::new();
+        for (id, f) in files_in(files, start, end).filter(|(_, f)| !f.attrs.padding) {
+            if let Some(why) = self.storage.refused(id) {
+                return Ok(PieceRead::Unreadable(id, why.to_owned()));
+            }
+            // The part of the file that is in this piece.
+            let from = start.max(f.offset_in_torrent) - f.offset_in_torrent;
+            let to = end.min(f.offset_in_torrent + f.len) - f.offset_in_torrent;
+            let there = self.storage.length_on_disk(id)?.unwrap_or(0);
+            let gone = self.storage.gone_from_disk(id);
+            if there < to || gone.is_some_and(|g| g.start < to && from < g.end) {
+                not_there.push(id);
+            }
+        }
+        if !not_there.is_empty() {
+            return Ok(PieceRead::NotThere(not_there));
+        }
+        let reader = Blames { files: &self.storage, failed: Mutex::new(None) };
+        let read = FileOps::new(&self.metadata.info, &reader, files).check_piece(index);
+        let failed = *reader.failed.lock();
+        match (read, failed) {
+            (Ok(true), _) => Ok(PieceRead::Whole),
+            (Ok(false), _) => Ok(PieceRead::Bad),
+            // Cut short between the look and the read.
+            (Err(e), Some(id)) if ended_early(&e) => {
+                debug!("piece {piece}: {e:#}");
+                Ok(PieceRead::NotThere(vec![id]))
+            }
+            (Err(e), Some(id)) => Ok(PieceRead::Unreadable(id, format!("{}", e.root_cause()))),
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// Issue #42: the length of file `index` on the disk now, None when it is not there. Of a
+    /// deleted one (issue #34) the length it has in the torrent, while its ends are there.
+    pub fn length_on_disk(&self, index: usize) -> Option<u64> {
+        self.storage.length_on_disk(index).ok()?
+    }
+}
+
+fn ended_early(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+    })
+}
+
+/// The storage as `read_piece` reads it: it remembers the file whose read failed.
+struct Blames<'a> {
+    files: &'a ReadOnlyStorage,
+    failed: Mutex<Option<usize>>,
+}
+
+impl TorrentStorage for Blames<'_> {
+    fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        self.files.pread_exact(id, offset, buf).inspect_err(|_| {
+            *self.failed.lock() = Some(id);
+        })
+    }
+
+    fn init(&mut self, _: &ManagedTorrentShared, _: &TorrentMetadata) -> anyhow::Result<()> {
+        anyhow::bail!("not a storage of its own")
+    }
+    fn pwrite_all(&self, _: usize, _: u64, _: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("a check never writes")
+    }
+    fn remove_file(&self, _: usize, _: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("a check never removes")
+    }
+    fn remove_directory_if_empty(&self, _: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("a check never removes")
+    }
+    fn ensure_file_length(&self, _: usize, _: u64) -> anyhow::Result<()> {
+        anyhow::bail!("a check never resizes")
+    }
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        anyhow::bail!("not a storage of its own")
     }
 }
 
@@ -385,6 +490,57 @@ mod tests {
         assert_eq!(found.unreadable, [false, false, false]);
         // 2 + 3 + 2 pieces, one of them broken.
         assert_eq!(found.pieces(), 6);
+    }
+
+    /// Issue #42: one piece read says whole, damaged, or whose bytes are not there. A piece two
+    /// files share is not blamed on either when it does not match.
+    #[tokio::test]
+    async fn a_piece_says_which_file_it_is_missing_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Show");
+        std::fs::create_dir_all(&show).unwrap();
+        create_new_file_with_random_content(&show.join("a.bin"), PIECE + 100);
+        create_new_file_with_random_content(&show.join("b.bin"), PIECE * 2);
+        let torrent = crate::create_torrent(
+            &show,
+            CreateTorrentOptions {
+                piece_length: Some(u32::try_from(PIECE).unwrap()),
+                ..Default::default()
+            },
+            &crate::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap();
+        // Pieces: 0 (a), 1 (a and b), 2 (b), 3 (b, short).
+        let read = |piece| {
+            ReadOnlyCheck::new(torrent.clone(), NameRules::Utf8, at(&show))
+                .unwrap()
+                .read_piece(piece)
+                .unwrap()
+        };
+        assert!((0..4).all(|p| read(p) == PieceRead::Whole));
+        // Longer than the torrent says: what it should have is read, and is whole.
+        let a = show.join("a.bin");
+        let whole = std::fs::read(&a).unwrap();
+        std::fs::write(&a, [&whole[..], &[7; 5000]].concat()).unwrap();
+        assert!((0..2).all(|p| read(p) == PieceRead::Whole));
+        std::fs::write(&a, &whole[..PIECE + 10]).unwrap();
+        assert_eq!(read(0), PieceRead::Whole);
+        assert_eq!(read(1), PieceRead::NotThere(vec![0]));
+        std::fs::write(&a, &whole).unwrap();
+        let b = show.join("b.bin");
+        let mut bytes = std::fs::read(&b).unwrap();
+        bytes[0] ^= 1;
+        bytes[PIECE] ^= 1;
+        std::fs::write(&b, bytes).unwrap();
+        assert_eq!([read(1), read(2)], [PieceRead::Bad, PieceRead::Bad]);
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(read(1), PieceRead::NotThere(vec![1]));
+        let check = ReadOnlyCheck::new(torrent.clone(), NameRules::Utf8, at(&show)).unwrap();
+        assert_eq!((check.length_on_disk(0), check.length_on_disk(1)), (Some(PIECE as u64 + 100), None));
+        assert!(check.read_piece(4).is_err());
     }
 
     #[tokio::test]

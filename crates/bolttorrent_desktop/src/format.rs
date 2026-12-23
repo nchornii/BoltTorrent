@@ -3,46 +3,107 @@
 
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeZone as _, Timelike as _};
 
+pub use bolttorrent_lang::numbers::{decimal, grouped, percent_sign};
+
 pub use crate::i18n::count;
-use crate::i18n::{L, Lang, lang};
+use crate::i18n::{L, Lc, Lf};
 
 /// A no-break space: a number keeps its unit on its line ("4,4 ГБ" never splits in two).
 pub const NB: char = '\u{a0}';
 
-const UNITS_EN: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-const UNITS_RU: [&str; 6] = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"];
-
-const MONTHS_EN: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-const MONTHS_RU: [&str; 12] = [
-    "янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
-];
-const WEEKDAYS_EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const WEEKDAYS_RU: [&str; 7] = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
-
-fn months() -> &'static [&'static str; 12] {
-    match lang() {
-        Lang::En => &MONTHS_EN,
-        Lang::Ru => &MONTHS_RU,
-    }
+/// The units of a size, the smallest first.
+pub fn units() -> [&'static str; 6] {
+    [L("B", "Б"), L("KB", "КБ"), L("MB", "МБ"), L("GB", "ГБ"), L("TB", "ТБ"), L("PB", "ПБ")]
 }
 
-fn weekdays() -> &'static [&'static str; 7] {
-    match lang() {
-        Lang::En => &WEEKDAYS_EN,
-        Lang::Ru => &WEEKDAYS_RU,
-    }
+/// Which "May" it is.
+pub const SHORT_MONTH: &str = "the short name of a month";
+
+fn months() -> [&'static str; 12] {
+    [
+        Lc(SHORT_MONTH, "Jan", "янв"), Lc(SHORT_MONTH, "Feb", "фев"), Lc(SHORT_MONTH, "Mar", "мар"), Lc(SHORT_MONTH, "Apr", "апр"), Lc(SHORT_MONTH, "May", "мая"), Lc(SHORT_MONTH, "Jun", "июн"),
+        Lc(SHORT_MONTH, "Jul", "июл"), Lc(SHORT_MONTH, "Aug", "авг"), Lc(SHORT_MONTH, "Sep", "сен"), Lc(SHORT_MONTH, "Oct", "окт"), Lc(SHORT_MONTH, "Nov", "ноя"), Lc(SHORT_MONTH, "Dec", "дек"),
+    ]
 }
 
-/// The words of this file: units, months and weekdays, which `L` does not see.
+/// From Sunday.
+fn weekdays() -> [&'static str; 7] {
+    [
+        L("Sun", "вс"), L("Mon", "пн"), L("Tue", "вт"), L("Wed", "ср"), L("Thu", "чт"), L("Fri", "пт"),
+        L("Sat", "сб"),
+    ]
+}
+
+/// The words of this file, which stand between figures: the layout check knows them for the window's.
 #[cfg(test)]
 pub fn words() -> Vec<&'static str> {
-    let units = match lang() {
-        Lang::En => ["B", "KB", "MB", "GB", "TB", "PB", "/s", "s", "min", "h", "d", "at"],
-        Lang::Ru => ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ", "/с", "с", "мин", "ч", "дн", "в"],
-    };
-    [&units[..], months(), weekdays()].concat()
+    let short = [per_second(), L("at", "в")];
+    [&units()[..], &short, &spans(), &months(), &weekdays()].concat()
+}
+
+/// "3 Dec" / "3 дек".
+pub fn day_month(d: NaiveDate) -> String {
+    // translators: A day with the short name of its month. A language may turn them round.
+    Lf!("{day} {month}", "{day} {month}", day = d.day(), month = month_short(d))
+}
+
+/// "3 Dec 2025" / "3 дек 2025".
+pub fn day_month_year(d: NaiveDate) -> String {
+    // translators: A date in short. A language may put its parts in another order.
+    Lf!("{day} {month} {year}", "{day} {month} {year}", day = d.day(), month = month_short(d), year = d.year())
+}
+
+/// How much wider "28 Sep" has to be in the language of a translation («szept. 28.»), where a
+/// column or a step of a chart was measured for the two languages of the code. Never narrower.
+pub fn day_wide() -> f32 {
+    if !matches!(crate::i18n::lang(), crate::i18n::Lang::Other(_)) {
+        return 1.;
+    }
+    let of = |m| NaiveDate::from_ymd_opt(2026, m, 28).map_or(0, |d| day_month(d).chars().count());
+    ((1..=12).map(of).max().unwrap_or(0) as f32 / 6.).max(1.)
+}
+
+/// "3 Dec" that stays on one line.
+pub fn day_month_whole(d: NaiveDate) -> String {
+    day_month(d).replace(' ', "\u{a0}")
+}
+
+/// "Tue, 3 Dec 2025" / "вт, 3 дек 2025".
+pub fn day_year(d: NaiveDate) -> String {
+    // translators: A day with its weekday and the year: "Tue, 3 Dec 2025"; {day} is "Tue, 3 Dec".
+    Lf!("{day} {year}", "{day} {year}", day = day(d), year = d.year())
+}
+
+/// "Nov 2026", of a month's name as it is to be written, short or whole.
+pub fn month_year(month: &str, d: NaiveDate) -> String {
+    // translators: A month and its year: "November 2026", also with a short name: "Nov 2026".
+    Lf!("{month} {year}", "{month} {year}", year = d.year())
+}
+
+/// "16–22 Nov", "30 Nov – 6 Dec", "1 Dec 2025 – 1 Dec 2026"; one day alone is just its date.
+pub fn days(from: NaiveDate, to: NaiveDate) -> String {
+    if from == to {
+        day_month(from)
+    } else if from.year() != to.year() {
+        format!("{} – {}", day_month_year(from), day_month_year(to))
+    } else if from.month() == to.month() {
+        // translators: Days of one month: "16–22 Nov".
+        Lf!("{from}–{to} {month}", "{from}–{to} {month}", from = from.day(), to = to.day(), month = month_short(from))
+    } else {
+        format!("{} – {}", day_month(from), day_month(to))
+    }
+}
+
+/// The same with the year they end in: "3–9 Dec 2026", "10 Nov – 9 Dec 2026".
+pub fn days_year(from: NaiveDate, to: NaiveDate) -> String {
+    if from == to {
+        day_month_year(to)
+    } else if from.year() != to.year() {
+        days(from, to)
+    } else {
+        // translators: Several days and their year: "3–9 Dec 2026", "10 Nov – 9 Dec 2026"; {days} is all but the year.
+        Lf!("{days} {year}", "{days} {year}", days = days(from, to), year = to.year())
+    }
 }
 
 /// `Number.prototype.toFixed`: an exact tie rounds up there, to even in Rust's formatter.
@@ -59,19 +120,12 @@ fn to_fixed(v: f64, digits: usize) -> String {
 
 /// A decimal number with the reader's decimal mark.
 fn num(v: f64, digits: usize) -> String {
-    let s = to_fixed(v, digits);
-    match lang() {
-        Lang::Ru => s.replace('.', ","),
-        Lang::En => s,
-    }
+    decimal(to_fixed(v, digits))
 }
 
 /// "4.2 GB" / "4,2 ГБ".
 pub fn bytes(n: u64) -> String {
-    let units = match lang() {
-        Lang::En => &UNITS_EN,
-        Lang::Ru => &UNITS_RU,
-    };
+    let units = units();
     if n == 0 {
         return format!("0{NB}{}", units[0]);
     }
@@ -92,7 +146,7 @@ pub fn bytes(n: u64) -> String {
     format!("{}{NB}{}", num(v, if v < 100.0 { 1 } else { 0 }), units[i])
 }
 
-fn per_second() -> &'static str {
+pub fn per_second() -> &'static str {
     L("/s", "/с")
 }
 
@@ -140,10 +194,7 @@ pub fn ratio(r: f64) -> String {
 /// "65%" / "65 %": English writes the sign close, Russian puts a no-break space before it.
 pub fn percent(f: f64) -> String {
     let p = f.clamp(0.0, 1.0) * 100.0;
-    let sign = match lang() {
-        Lang::En => "%",
-        Lang::Ru => "\u{a0}%",
-    };
+    let sign = percent_sign();
     if p > 0.0 && p < 1.0 {
         return format!("<1{sign}");
     }
@@ -154,12 +205,14 @@ pub fn percent(f: f64) -> String {
     format!("{}{sign}", (p + 1e-4).floor())
 }
 
+/// A second, a minute, an hour and a day, in short.
+fn spans() -> [&'static str; 4] {
+    [L("s", "с"), L("min", "мин"), L("h", "ч"), L("d", "дн")]
+}
+
 /// "6 min", "1 h 20 min", "2 d 3 h".
 pub fn duration(secs: u64) -> String {
-    let [s_, m_, h_, d_] = match lang() {
-        Lang::En => ["s", "min", "h", "d"],
-        Lang::Ru => ["с", "мин", "ч", "дн"],
-    };
+    let [s_, m_, h_, d_] = spans();
     let s = secs;
     if s < 60 {
         return format!("{s}{NB}{s_}");
@@ -199,10 +252,7 @@ pub fn eta(secs: u64) -> String {
 }
 
 fn eta_with_seconds(secs: u64) -> String {
-    let [s_, m_, h_] = match lang() {
-        Lang::En => ["s", "min", "h"],
-        Lang::Ru => ["с", "мин", "ч"],
-    };
+    let [s_, m_, h_, _] = spans();
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     if secs < 60 {
         format!("{s}{NB}{s_}")
@@ -236,11 +286,12 @@ pub fn clock(unix: u64, seconds: bool) -> String {
 
 /// "Tue, 3 Dec" / "вт, 3 дек".
 pub fn day(date: NaiveDate) -> String {
-    format!(
-        "{}, {} {}",
-        weekdays()[date.weekday().num_days_from_sunday() as usize],
-        date.day(),
-        month_short(date)
+    // translators: A day of this year in short, such as "Tue, 3 Dec".
+    Lf!(
+        "{weekday}, {day}",
+        "{weekday}, {day}",
+        weekday = weekdays()[date.weekday().num_days_from_sunday() as usize],
+        day = day_month(date),
     )
 }
 
@@ -265,48 +316,33 @@ pub fn ago(unix: u64, now: u64) -> String {
     }
     if s < 3600 {
         let m = (s as f64 / 60.0).round();
-        return match lang() {
-            Lang::En => format!("{m} min ago"),
-            Lang::Ru => format!("{m} мин назад"),
-        };
+        return Lf!("{m} min ago", "{m} мин назад");
     }
     let d = local(unix);
     let at = clock(unix, false);
     match days_between(unix, now) {
-        0 => match lang() {
-            Lang::En => format!("today at {at}"),
-            Lang::Ru => format!("сегодня в {at}"),
-        },
-        1 => match lang() {
-            Lang::En => format!("yesterday at {at}"),
-            Lang::Ru => format!("вчера в {at}"),
-        },
+        0 => Lf!("today at {at}", "сегодня в {at}"),
+        1 => Lf!("yesterday at {at}", "вчера в {at}"),
         2..=6 => {
             let wd = d.weekday().num_days_from_sunday() as usize;
-            match lang() {
-                Lang::En => format!("{} at {at}", WEEKDAYS_EN[wd]),
-                Lang::Ru => format!("{} в {at}", WEEKDAYS_RU[wd]),
-            }
+            Lf!("{weekday} at {at}", "{weekday} в {at}", weekday = weekdays()[wd])
         }
         _ => {
-            let year = if d.year() != local(now).year() {
-                format!(" {}", d.year())
-            } else {
-                String::new()
-            };
-            format!("{} {}{year}", d.day(), months()[d.month0() as usize])
+            let date = d.date_naive();
+            if d.year() != local(now).year() { day_month_year(date) } else { day_month(date) }
         }
     }
 }
 
-/// Short for a row of a journal, newest first: the clock for the last day and night, then the
-/// date ("3 Dec").
+/// Short for a row of a journal, newest first: the clock today, then the day. A clock of yesterday
+/// under one of today read as if the rows were out of order.
 pub fn journal_time(unix: u64, now: u64) -> String {
-    if now.saturating_sub(unix) < 24 * 3600 {
-        return clock(unix, false);
-    }
     let d = local(unix);
-    format!("{}{NB}{}", d.day(), months()[d.month0() as usize])
+    match days_between(unix, now) {
+        0 => clock(unix, false),
+        1 => L("yest.", "вчера").to_owned(),
+        _ => day_month(d.date_naive()).replace(' ', &NB.to_string()),
+    }
 }
 
 /// Short for a table cell: "14:02" today, "yesterday", "Thu", "3 Dec", "3 Dec 2025".
@@ -317,9 +353,9 @@ pub fn when(unix: u64, now: u64) -> String {
         1 => L("yesterday", "вчера").to_owned(),
         2..=6 => weekdays()[d.weekday().num_days_from_sunday() as usize].to_owned(),
         _ if d.year() != local(now).year() => {
-            format!("{} {} {}", d.day(), months()[d.month0() as usize], d.year())
+            day_month_year(d.date_naive())
         }
-        _ => format!("{} {}", d.day(), months()[d.month0() as usize]),
+        _ => day_month(d.date_naive()),
     }
 }
 
@@ -331,7 +367,7 @@ pub fn parse_ymd(s: &str) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{TEST_LOCK, set_lang};
+    use crate::i18n::{Lang, TEST_LOCK, set_lang};
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -432,7 +468,8 @@ mod tests {
         assert_eq!(when(thu, now), "Thu");
         assert_eq!(when(at(2026, 11, 3, 10, 0), now), "3 Nov");
         assert_eq!(when(at(2025, 11, 3, 10, 0), now), "3 Nov 2025");
-        assert_eq!(journal_time(now - 86_000, now), clock(now - 86_000, false));
+        assert_eq!(journal_time(at(2026, 12, 7, 0, 5), now), "00:05");
+        assert_eq!(journal_time(at(2026, 12, 6, 23, 50), now), "yest.", "no clock out of order");
         assert_eq!(journal_time(at(2026, 11, 3, 10, 0), now), "3\u{a0}Nov");
         let date = parse_ymd("2026-12-08").unwrap();
         assert_eq!(day(date), "Tue, 8 Dec");
@@ -446,7 +483,7 @@ mod tests {
 #[cfg(test)]
 mod eta_tests {
     use super::*;
-    use crate::i18n::{TEST_LOCK, set_lang};
+    use crate::i18n::{Lang, TEST_LOCK, set_lang};
 
     #[test]
     fn eta_shows_seconds_only_when_asked() {

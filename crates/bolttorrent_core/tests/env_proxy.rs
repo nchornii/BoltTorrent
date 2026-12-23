@@ -2,7 +2,6 @@
 //! only with "Use the system proxy", and never to a local indexer. Alone in its own test program:
 //! the environment is the whole process's, and the other tests must not go through the proxy
 //! set here.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

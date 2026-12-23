@@ -5,7 +5,7 @@ name: bolttorrent
 
 services:
   bolttorrent:
-    image: &image registry.valetzyzy.pp.ua/devops/bolttorrent:2.6.0
+    image: &image registry.valetzyzy.pp.ua/devops/bolttorrent:2.8.0
     container_name: bolttorrent
     environment:
       PUID: 1000 # `id -u` of the user the files should belong to
@@ -25,7 +25,7 @@ services:
     stop_grace_period: 1m # the list of torrents is saved
     restart: unless-stopped
 
-  # Sorts for Jellyfin what gets its category after it finished, see ../README.md. Only with
+  # Sorts for Jellyfin what gets its category after it finished, see README.md. Only with
   # `--profile jellyfin`; config/jellyfin-sort.py must be there first.
   jellyfin-sort:
     profiles: [jellyfin]

@@ -61,7 +61,7 @@ pub(super) async fn session_with(dir: &Path, change: impl FnOnce(&mut SessionOpt
 }
 
 /// A seeding session with one random file of `pieces` pieces of 16 KiB.
-async fn seeder(dir: &Path, pieces: usize) -> (Arc<Session>, ManagedTorrentHandle, bytes::Bytes) {
+pub(super) async fn seeder(dir: &Path, pieces: usize) -> (Arc<Session>, ManagedTorrentHandle, bytes::Bytes) {
     std::fs::create_dir_all(dir).unwrap();
     let file = dir.join("data.bin");
     create_new_file_with_random_content(&file, pieces * PIECE);
@@ -81,7 +81,7 @@ async fn seeder(dir: &Path, pieces: usize) -> (Arc<Session>, ManagedTorrentHandl
 }
 
 /// Adds `torrent` with no peers and waits until it is live.
-async fn leech(
+pub(super) async fn leech(
     session: &Arc<Session>,
     torrent: &bytes::Bytes,
     out: &Path,
@@ -126,6 +126,8 @@ pub(super) struct FakePeer {
     rb: ReadBuf,
     r: BoxAsyncReadVectored,
     w: OwnedWriteHalf,
+    /// Every byte of its peer ID.
+    id: u8,
 }
 
 impl FakePeer {
@@ -136,12 +138,13 @@ impl FakePeer {
             rb: ReadBuf::new(),
             r: Box::new(r),
             w,
+            id: 7,
         }
     }
 
     async fn send_handshake(&mut self, info_hash: Id20) {
         let mut buf = [0u8; 100];
-        let len = Handshake::new(info_hash, Id20::new([7; 20])).serialize_unchecked_len(&mut buf);
+        let len = Handshake::new(info_hash, Id20::new([self.id; 20])).serialize_unchecked_len(&mut buf);
         self.w.write_all(&buf[..len]).await.unwrap();
     }
 
@@ -155,6 +158,15 @@ impl FakePeer {
         Self::connect_from(Ipv4Addr::LOCALHOST, to, info_hash).await
     }
 
+    /// The same with another peer ID: another peer.
+    pub(super) async fn connect_as(id: u8, to: SocketAddr, info_hash: Id20) -> Self {
+        let mut p = Self::new(TcpStream::connect(to).await.unwrap());
+        p.id = id;
+        p.send_handshake(info_hash).await;
+        p.read_handshake().await;
+        p
+    }
+
     async fn connect_from(from: Ipv4Addr, to: SocketAddr, info_hash: Id20) -> Self {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind((from, 0).into()).unwrap();
@@ -165,8 +177,14 @@ impl FakePeer {
     }
 
     /// Takes the next connection of a session.
-    async fn accept(l: &TcpListener, info_hash: Id20) -> Self {
+    pub(super) async fn accept(l: &TcpListener, info_hash: Id20) -> Self {
+        Self::accept_as(7, l, info_hash).await
+    }
+
+    /// The same with another peer ID: another peer.
+    pub(super) async fn accept_as(id: u8, l: &TcpListener, info_hash: Id20) -> Self {
         let mut p = Self::new(l.accept().await.unwrap().0);
+        p.id = id;
         p.read_handshake().await;
         p.send_handshake(info_hash).await;
         p
@@ -193,7 +211,7 @@ impl FakePeer {
     }
 
     /// The next request for a block; other messages are skipped.
-    async fn next_request(&mut self, within: Duration) -> Request {
+    pub(super) async fn next_request(&mut self, within: Duration) -> Request {
         loop {
             if let Message::Request(r) = self.next(within).await.unwrap() {
                 return r;
@@ -972,7 +990,7 @@ async fn tracker() -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
                     field("downloaded="),
                     field("left=")
                 ));
-                let body = "d8:intervali1800e5:peers0:e";
+                let body = "d8:completei1e10:incompletei0e8:intervali1800e5:peers0:e";
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
                 let answer = format!("{head}Connection: close\r\n\r\n{body}");
                 let _ = s.write_all(answer.as_bytes()).await;
@@ -980,6 +998,59 @@ async fn tracker() -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
         }
     });
     (url, log)
+}
+
+/// Issue #56: a tracker whose answers say nothing of the swarm's size. Where it can be asked for
+/// that alone it is; what is known of the other is that it answered, and what it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracker_that_tells_no_numbers_is_known_for_one() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let s = session_with(dir.path(), |o: &mut SessionOptions| o.disable_trackers = false).await;
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let scrape = buf.starts_with(b"GET /scrape?");
+            let body = if scrape {
+                // The torrent it is asked about, as its address spells it.
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let hash = request.split([' ', '?']).nth(2).unwrap().trim_start_matches("info_hash=");
+                let hash = urlencoding::decode_binary(hash.as_bytes()).into_owned();
+                [&b"d5:filesd20:"[..], &hash, b"d8:completei7e10:incompletei2eeee"].concat()
+            } else {
+                b"d8:intervali1800e5:peers12:\x7f\x00\x00\x01\x00\x09\x7f\x00\x00\x01\x00\x0ae".to_vec()
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&[head.into_bytes(), body].concat()).await;
+        }
+    });
+    let file = dir.path().join("data.bin");
+    create_new_file_with_random_content(&file, PIECE);
+    let options = CreateTorrentOptions {
+        piece_length: Some(PIECE as u32),
+        // The second has no address to be asked for its numbers at.
+        trackers: vec![format!("{at}/announce"), format!("{at}/hello")],
+        ..Default::default()
+    };
+    let (_, handle) = s.create_and_serve_torrent(&file, options).await.unwrap();
+    let known = || handle.tracker_statuses();
+    let within = Duration::from_secs(10);
+    wait_for("both trackers and the numbers", within, || {
+        let all = known();
+        all.iter().all(|t| t.last_ok.is_some()) && all[0].seeders.is_some()
+    })
+    .await;
+    let all = known();
+    assert_eq!((all[0].seeders, all[0].leechers, all[0].sent_peers), (Some(7), Some(2), Some(2)));
+    assert_eq!((all[1].seeders, all[1].leechers, all[1].sent_peers), (None, None, Some(2)));
+    let told = handle.swarm_reports();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].1.announced, "we are in the swarm it counted");
+    s.stop().await;
 }
 
 /// What a tracker hears of a seed that is paused and of a download that is removed: true

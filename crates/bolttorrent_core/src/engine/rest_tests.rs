@@ -5,15 +5,18 @@ use librqbit::{ListenerMode, ListenerOptions};
 
 use super::{
     check_queue::tests::{
-        PIECE, listed_real, noise, offline, put_file, put_file_as, session_with_slots, state, stop,
+        PIECE, listed_real, noise, put_file, put_file_as, session_with_slots, state, stop,
         tick,
     },
     *,
 };
 use crate::status::{FileCheck, RestRow};
 
+mod chosen;
+mod complete;
 mod dropped;
 mod endings;
+mod names;
 
 type Files = Vec<(&'static str, Vec<u8>)>;
 
@@ -638,9 +641,11 @@ async fn files_that_go_away_meanwhile() {
     b.meet(unplugged, seeds[2].1).await;
     b.until("it is finished", || b.row(unplugged).finished).await;
     b.assert_whole(unplugged, &made[2]);
-    // Checked again, as the message says, the other one gets its file anew.
+    // Checked again, as the message says, the other one gets its file anew: from the peer it had,
+    // which nobody has to name again (issue #51).
     b.engine.recheck(&touched.info_hash).await.unwrap();
-    b.until("it is checked", || b.row(touched).progress_bytes == 7 * P).await;
+    b.until("it is whole again", || b.row(touched).finished).await;
+    b.assert_whole(touched, &made[1]);
     b.stop().await;
 }
 

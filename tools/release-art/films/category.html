@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- "Categories with rules" (2.6.0): a category takes new torrents by their names. Seen from the side, as shelves: a torrent comes
+     from above, the rule its name fits lights up, and it settles on that pile. At the end the piles sink by what was added. -->
+<meta charset="utf-8">
+<title>category</title>
+<link rel="stylesheet" href="film.css">
+<div id="stage"><canvas id="map"></canvas></div>
+<script src="film.js"></script>
+<script src="pieces.js"></script>
+<script>
+const FILM = { dur: 7000, still: 5500 };
+function START() {
+  const b = brush($("#map")), FLOOR = 606, WIDE = 9, GO = [150, 1650, 3150], OUT = 5950;
+  // what lies there, what comes: rows of nine tiles
+  const piles = [
+    { x: 57, name: "Video", rule: "*.mkv", rows: 7, file: ["holiday", ".mkv"], add: 3 },
+    { x: 437, name: "Music", rule: "*.flac", rows: 4, file: ["live set", ".flac"], add: 2 },
+    { x: 817, name: "Books", rule: "*.epub", rows: 6, file: ["atlas", ".epub"], add: 1 },
+  ];
+  const row = (x, y, o) => { for (let c = 0; c < WIDE; c++) b.tile({ x: x + c * PITCH + TILE / 2, y }, o); };
+
+  FILM.seek = (t) => {
+    b.look(FRONT);
+    piles.forEach((p, i) => {
+      const at = GO[i], sink = seg(t, OUT, OUT + 850, E.io3) * p.add, home = FLOOR - (p.rows + p.add) * PITCH;
+      const fits = seg(t, at + 350, at + 600) * (1 - seg(t, at + 2000, at + 2500));
+      b.inside(0, 0, 1200, FLOOR + 2, 0, () => {
+        for (let r = p.rows - 1; r >= 0; r--) row(p.x, FLOOR - (r + 0.5 - sink) * PITCH + 3);
+        if (t < at) return;
+        // from above to the middle, across to its pile, down on it
+        const x = mix(437, p.x, seg(t, at + 750, at + 1500, E.io3));
+        const y = track(t, [[at, -150], [at + 620, 92, E.out3], [at + 950, 92], [at + 1850, home, E.io3]]) + sink * PITCH;
+        const fresh = 1 - seg(t, at + 1750, at + 2250);
+        for (let r = p.add - 1; r >= 0; r--) row(x, y + (p.add - r - 0.5) * PITCH + 3, { c: blend(LEMON, WHITE, fresh) });
+        const o = 1 - seg(t, at + 1500, at + 1800);
+        b.font(56); const w = b.width(p.file[0]);
+        b.word(p.file[0], x - 2, y - 20, { size: 56, o });
+        b.word(p.file[1], x - 2 + w, y - 20, { size: 56, o, c: "#e4f21a" });
+      });
+      b.bar(p.x - 6, FLOOR + 6, WIDE * PITCH + 5, 5, "#3a3a42", 2);
+      b.word(p.name, p.x - 3, FLOOR + 82, { size: 68, weight: 700 });
+      b.word(p.rule, p.x - 2, FLOOR + 148, { size: 52, c: `rgb(${blend([140, 140, 150], LEMON, fits).join()})` });
+    });
+  };
+}
+</script>

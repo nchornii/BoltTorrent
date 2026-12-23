@@ -10,7 +10,7 @@ use crate::ui::{
 };
 use bolttorrent_setup::{
     Action,
-    i18n::{L, Lang},
+    i18n::{L, Lf},
 };
 
 fn head(title: &str, text: &str, p: &Palette) -> gpui_kit::Div {
@@ -85,12 +85,12 @@ pub fn done(s: &State, ui: &mut Ui) -> Page {
                 )
                 .to_owned()
             } else {
-                capitalize(&parts.join(", "))
+                capitalize(&parts.join(bolttorrent_lang::numbers::comma()))
             };
             (L("BoltTorrent is repaired", "BoltTorrent восстановлен").to_owned(), text)
         }
         _ if s.upgrade => (
-            format!("{} {ours}", L("BoltTorrent is updated to", "BoltTorrent обновлён до")),
+            Lf!("BoltTorrent is updated to {ours}", "BoltTorrent обновлён до {ours}"),
             if s.relaunched {
                 L(
                     "Your list and settings are in place. BoltTorrent is running again",
@@ -119,13 +119,9 @@ pub fn done(s: &State, ui: &mut Ui) -> Page {
             act(|v, _, cx| v.open_default_apps(cx)),
         );
         body = body.child(kit::note(
-            &format!(
-                "{} {name}. {}",
-                L("Windows kept .torrent with", "Windows оставила .torrent за"),
-                L(
-                    "You can pick BoltTorrent in Default apps",
-                    "Выбрать BoltTorrent можно в «Приложениях по умолчанию»",
-                )
+            &Lf!(
+                "Windows kept .torrent with {name}. You can pick BoltTorrent in Default apps",
+                "Windows оставила .torrent за {name}. Выбрать BoltTorrent можно в «Приложениях по умолчанию»",
             ),
             Some(open),
             &p,
@@ -149,10 +145,10 @@ pub fn removed(s: &State, ui: &mut Ui) -> Page {
         .to_owned()
     } else if let Some(dir) = &s.data_elsewhere {
         let dir = dir.display();
-        match bolttorrent_setup::i18n::lang() {
-            Lang::En => format!("Your list and settings stay in {dir}. A new install picks them up"),
-            Lang::Ru => format!("Список раздач и\u{a0}настройки остались в\u{a0}{dir}. Если установите BoltTorrent снова, он их подхватит"),
-        }
+        Lf!(
+            "Your list and settings stay in {dir}. A new install picks them up",
+            "Список раздач и\u{a0}настройки остались в\u{a0}{dir}. Если установите BoltTorrent снова, он их подхватит",
+        )
     } else {
         L(
             "Your list and settings stay in %APPDATA%\\bolttorrent. A new install picks them up",

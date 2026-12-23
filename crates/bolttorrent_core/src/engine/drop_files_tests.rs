@@ -5,10 +5,12 @@ use super::*;
 mod carried;
 #[path = "drop_files_tests/endings.rs"]
 mod endings;
+#[path = "drop_files_tests/undo.rs"]
+mod undo;
 
 /// The steps of a deletion a test can look at, or cut it off at as a power cut would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum At {
+pub(in crate::engine) enum At {
     /// The record and the small files are there, nothing is deleted.
     SidesWritten,
     BeforeDelete,
@@ -67,7 +69,7 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Every file under `folder`, by its path there with `/`, hidden ones too.
-fn tree(folder: &Path) -> Vec<String> {
+pub(in crate::engine) fn tree(folder: &Path) -> Vec<String> {
     fn walk(folder: &Path, at: &str, out: &mut Vec<String>) {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let name = format!("{at}{}", entry.file_name().to_str().unwrap());
@@ -87,32 +89,32 @@ fn tree(folder: &Path) -> Vec<String> {
 
 /// One download, whole on the disk, in a session without network. The engine can be closed and
 /// opened again on the same data, or on a copy of it made in the middle of a deletion.
-struct World {
+pub(in crate::engine) struct World {
     dir: tempfile::TempDir,
     engine: Option<Engine>,
     session: Option<Arc<Session>>,
-    hash: String,
+    pub(in crate::engine) hash: String,
     layout: TorrentLayout,
     files: Vec<(String, Vec<u8>)>,
 }
 
 /// How a torrent is made.
 #[derive(Default)]
-struct Make {
+pub(in crate::engine) struct Make {
     format: TorrentFormat,
     align_files_from: Option<u64>,
 }
 
 /// a | b b b | c: both ends of b lie in pieces a and c have a part in; piece 1 is b's alone and
 /// piece 3 is c's.
-const PACK: &[(&str, usize)] = &[("a.bin", 5000), ("b.bin", 40000), ("c.bin", 9000)];
+pub(in crate::engine) const PACK: &[(&str, usize)] = &[("a.bin", 5000), ("b.bin", 40000), ("c.bin", 9000)];
 
 impl World {
-    async fn new(files: &[(&str, usize)]) -> Self {
+    pub(in crate::engine) async fn new(files: &[(&str, usize)]) -> Self {
         Self::made(files, Make::default()).await
     }
 
-    async fn made(files: &[(&str, usize)], make: Make) -> Self {
+    pub(in crate::engine) async fn made(files: &[(&str, usize)], make: Make) -> Self {
         let mut world = Self::listed(files, make).await;
         world.put_all();
         world.open().await;
@@ -121,7 +123,7 @@ impl World {
     }
 
     /// In the list, nothing on the disk, and not in a session yet.
-    async fn listed(files: &[(&str, usize)], make: Make) -> Self {
+    pub(in crate::engine) async fn listed(files: &[(&str, usize)], make: Make) -> Self {
         /// Each test has a torrent of its own: `HOOKS` goes by the hash.
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let other = MADE.fetch_add(100, std::sync::atomic::Ordering::Relaxed);
@@ -153,7 +155,7 @@ impl World {
         let torrent = created.as_bytes().unwrap();
         fs::write(root.join("Pack.torrent"), &torrent).unwrap();
         fs::remove_dir_all(root.join("made")).unwrap();
-        let engine = Self::engine_at(&root);
+        let engine = offline(&root);
         let folder = root.join("dl");
         fs::create_dir_all(&folder).unwrap();
         let hash = engine
@@ -178,41 +180,32 @@ impl World {
         }
     }
 
-    fn engine_at(root: &Path) -> Engine {
-        let config = Config {
-            data_dir: Some(root.join("state")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-    }
-
-    fn root(&self) -> &Path {
+    pub(in crate::engine) fn root(&self) -> &Path {
         self.dir.path()
     }
 
-    fn engine(&self) -> &Engine {
+    pub(in crate::engine) fn engine(&self) -> &Engine {
         self.engine.as_ref().unwrap()
     }
 
-    fn sh(&self) -> &Arc<Shared> {
+    pub(in crate::engine) fn sh(&self) -> &Arc<Shared> {
         &self.engine().shared
     }
 
-    fn seed(&self) -> Seed {
+    pub(in crate::engine) fn seed(&self) -> Seed {
         self.sh().seed(&self.hash).unwrap()
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(in crate::engine) fn folder(&self) -> PathBuf {
         self.seed().folder
     }
 
     /// The download's folder of before any move.
-    fn home(&self) -> PathBuf {
+    pub(in crate::engine) fn home(&self) -> PathBuf {
         self.root().join("dl").join("Pack")
     }
 
-    fn put_all(&self) {
+    pub(in crate::engine) fn put_all(&self) {
         for (rel, data) in &self.files {
             let path = self.folder().join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -220,12 +213,12 @@ impl World {
         }
     }
 
-    fn data(&self, rel: &str) -> &[u8] {
+    pub(in crate::engine) fn data(&self, rel: &str) -> &[u8] {
         &self.files.iter().find(|(r, _)| r == rel).unwrap().1
     }
 
     /// The index in the torrent of the file at `rel` (padding files count).
-    fn index(&self, rel: &str) -> usize {
+    pub(in crate::engine) fn index(&self, rel: &str) -> usize {
         self.layout
             .files
             .iter()
@@ -233,15 +226,20 @@ impl World {
             .unwrap()
     }
 
-    fn side(&self, rel: &str) -> PathBuf {
+    pub(in crate::engine) fn side(&self, rel: &str) -> PathBuf {
         record::side_of(&self.folder(), &self.hash, self.index(rel))
     }
 
+    /// The engine starts, and finishes or undoes what was cut off; no session yet.
+    pub(in crate::engine) fn engine_again(&mut self) {
+        self.engine = Some(offline(self.dir.path()));
+    }
+
     /// Puts the download into a new session.
-    async fn open(&mut self) {
+    pub(in crate::engine) async fn open(&mut self) {
         let root = self.root().to_owned();
         if self.engine.is_none() {
-            self.engine = Some(Self::engine_at(&root));
+            self.engine = Some(offline(&root));
         }
         let session = Session::new_with_opts(
             root.join("unused"),
@@ -271,7 +269,7 @@ impl World {
         sh.attach(&session, &seed, Vec::new(), false).await;
     }
 
-    async fn close(&mut self) {
+    pub(in crate::engine) async fn close(&mut self) {
         if let Some(engine) = self.engine.take() {
             engine.shutdown().await;
         }
@@ -280,13 +278,13 @@ impl World {
         }
     }
 
-    async fn reopen(&mut self) {
+    pub(in crate::engine) async fn reopen(&mut self) {
         self.close().await;
         self.open().await;
         self.settle().await;
     }
 
-    async fn tick(&self) {
+    pub(in crate::engine) async fn tick(&self) {
         let (sh, session) = (self.sh(), self.session.as_ref().unwrap());
         let _guard = sh.op_lock.lock().await;
         sh.collect(Kind::Intake, session);
@@ -295,8 +293,10 @@ impl World {
     }
 
     /// Ticks until the download is opened and checked, and returns it.
-    async fn settle(&self) -> Arc<ManagedTorrent> {
-        for _ in 0..1500 {
+    pub(in crate::engine) async fn settle(&self) -> Arc<ManagedTorrent> {
+        // Hundreds of tests run at once: on a busy computer the few reads of a check take their time.
+        let end = std::time::Instant::now() + Duration::from_secs(90);
+        while std::time::Instant::now() < end {
             self.tick().await;
             if let Some(handle) = torrent_handle(self.session.as_ref(), &self.hash)
                 && matches!(
@@ -306,6 +306,8 @@ impl World {
                 // Issue #32: it runs before all of its files are checked.
                 && handle.rest_of_check().is_none()
             {
+                // The check may have ended after this tick: what the engine makes of it comes with the next.
+                self.tick().await;
                 return handle;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -319,33 +321,48 @@ impl World {
     }
 
     /// The pieces its session has.
-    async fn have(&self) -> Vec<bool> {
+    pub(in crate::engine) async fn have(&self) -> Vec<bool> {
         let bits = self.settle().await.have_pieces().unwrap().0;
         (0..self.layout.pieces).map(|p| has(&bits, p)).collect()
     }
 
+    /// The same once what may be on the disk is read, a second apart (issue #62).
+    pub(in crate::engine) async fn have_in_time(&self, have: &[bool]) {
+        for _ in 0..400 {
+            if self.have().await == have {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(self.have().await, have);
+    }
+
     /// The pieces that really are on the disk, hashed where the list has the files.
-    fn true_pieces(&self) -> Vec<bool> {
+    pub(in crate::engine) fn true_pieces(&self) -> Vec<bool> {
         let seed = self.seed();
         let (torrent, meta) = read_seed_metainfo(&seed).unwrap();
         let check = ReadOnlyCheck::new(torrent, seed.name_rules(), |index, _| {
+            if let Some((part, _)) = seed.part_of(index) {
+                return part.is_file().then_some(part);
+            }
             let file = meta.files.iter().find(|f| f.index == index)?;
             let path = seed.file_folder(index).join(file.path.iter().collect::<PathBuf>());
             disk::names_of(&path, &meta.endings).into_iter().find(|p| p.is_file())
         })
         .unwrap()
-        .kept(seed.deleted_files.clone());
+        .kept(seed.deleted_files.clone())
+        .kept(parts::kept_apart(&seed));
         check.check_pieces(&(0..self.layout.pieces).collect::<Vec<_>>()).unwrap()
     }
 
     /// What everyone can count on: the session has just the pieces that are there, and gives
     /// every file of `stay` byte for byte; the same after every piece was read again.
-    async fn sound(&self, have: &[bool], stay: &[&str]) {
+    pub(in crate::engine) async fn sound(&self, have: &[bool], stay: &[&str]) {
         for again in [false, true] {
             if again {
                 self.engine().recheck(&self.hash).await.unwrap();
             }
-            assert_eq!(self.have().await, have, "again: {again}");
+            self.have_in_time(have).await;
             assert_eq!(self.true_pieces(), have, "again: {again}");
             for rel in stay {
                 let mut stream =
@@ -360,12 +377,12 @@ impl World {
         }
     }
 
-    async fn delete(&self, rels: &[&str]) -> anyhow::Result<DeletedFiles> {
+    pub(in crate::engine) async fn delete(&self, rels: &[&str]) -> anyhow::Result<DeletedFiles> {
         let files = rels.iter().map(|rel| self.index(rel)).collect();
         self.engine().delete_files(&self.hash, files, false).await
     }
 
-    async fn refused(&self, rels: &[&str]) -> String {
+    pub(in crate::engine) async fn refused(&self, rels: &[&str]) -> String {
         let list = |w: &Self| serde_json::to_string(&w.seed()).unwrap();
         let before = (tree(&self.root().join("dl")), list(self));
         let files: Vec<usize> = rels.iter().map(|rel| self.index(rel)).collect();
@@ -382,7 +399,7 @@ impl World {
     }
 
     /// What `at` has on the disk comes back, as after a power cut there.
-    fn copy_at(&self, step: At, then: impl Fn(&Path) + Send + Sync + 'static) {
+    pub(in crate::engine) fn copy_at(&self, step: At, then: impl Fn(&Path) + Send + Sync + 'static) {
         let root = self.root().to_owned();
         let hook: Hook = Arc::new(move |at| {
             if at == step {
@@ -396,7 +413,7 @@ impl World {
         HOOKS.lock().push((self.hash.clone(), hook));
     }
 
-    async fn power_cut(&mut self) {
+    pub(in crate::engine) async fn power_cut(&mut self) {
         HOOKS.lock().retain(|(hash, _)| *hash != self.hash);
         self.close().await;
         let cut = self.root().join("cut");
@@ -406,7 +423,7 @@ impl World {
         }
     }
 
-    fn no_record(&self) {
+    pub(in crate::engine) fn no_record(&self) {
         assert!(!record::path_of(self.sh().data_dir.as_path(), &self.hash).exists());
         assert!(self.sh().drops.lock().is_empty());
         assert!(self.sh().moving.lock().is_empty());
@@ -714,7 +731,7 @@ async fn never_through_a_junction() {
     w.close().await;
     fs::rename(home.join("sub"), &elsewhere).unwrap();
     junction(&home.join("sub"), &elsewhere);
-    w.engine = Some(World::engine_at(w.root()));
+    w.engine = Some(offline(w.root()));
     let error =
         w.engine().delete_files(&w.hash, vec![w.index("sub/b.bin")], false).await.unwrap_err();
     assert!(format!("{error:#}").contains("Unsafe download path"), "{error:#}");
@@ -742,7 +759,12 @@ async fn what_others_use_is_refused() {
     // Another torrent with a file of that name in the same folder.
     let source = w.root().join("made").join("Pack");
     fs::create_dir_all(&source).unwrap();
-    for rel in ["B.BIN", "other.bin"] {
+    let shared = if cfg!(any(windows, target_os = "macos")) {
+        "B.BIN"
+    } else {
+        "b.bin"
+    };
+    for rel in [shared, "other.bin"] {
         fs::write(source.join(rel), b"other").unwrap();
     }
     let created =
@@ -1186,7 +1208,7 @@ async fn another_folder_after_a_deletion() {
 async fn a_file_kept_apart_from_the_others() {
     let mut w = World::new(PACK).await;
     w.close().await;
-    w.engine = Some(World::engine_at(w.root()));
+    w.engine = Some(offline(w.root()));
     let apart = w.root().join("inc").join("Pack");
     fs::create_dir_all(&apart).unwrap();
     fs::rename(w.home().join("b.bin"), apart.join("b.bin")).unwrap();

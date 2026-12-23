@@ -1,0 +1,165 @@
+---
+import Sheet from '../layouts/Sheet.astro';
+import Window from '../app/Window.astro';
+import { site } from '../data/site';
+import { changes, comes, rows, same, says, stays, things } from '../data/from-qbittorrent';
+import '../styles/from-qbittorrent.css';
+
+const pc = (v: number, of: number) => `${((v / of) * 100).toFixed(3)}%`;
+---
+<Sheet title="From qBittorrent" description="Bring your qBittorrent list to BoltTorrent: folders, trackers, categories, tags, limits and counters come over in one go. Your files stay where they are, and so does the old list.">
+  <div class="p-fq">
+    <section class="fq-top" aria-labelledby="h1">
+      <div class="fq-fig"></div>
+      <div class="cols">
+        <h1 id="h1">Your list comes over. <br />The <span class="hl" id="fq-old">old one</span> stays.</h1>
+        <p class="lead fq-lead">BoltTorrent reads the list that qBittorrent keeps on your disk and goes on from there. It writes nothing back and moves no file.</p>
+        <div class="fq-do fq-js">
+          <p id="fq-says" role="status" data-live>Pull a row across, or bring the whole list.</p>
+          <div class="fq-btns">
+            <button type="button" class="btn solid" data-do="over">Bring over</button>
+            <button type="button" class="btn" data-do="stopped">Bring over stopped</button>
+            <button type="button" class="btn solid" data-do="start" hidden>Start them</button>
+            <button type="button" class="btn" data-do="again" hidden>Once more, from the start</button>
+          </div>
+        </div>
+        <fieldset class="fq-things slides fq-js">
+          <legend>Mark in every row</legend>
+          {things.map((t, i) => <label><input type="radio" name="thing" value={t.id} checked={i === 0} /><span>{t.t}</span></label>)}
+        </fieldset>
+        <div class="fq-table">
+          <table>
+            <caption>An example list, and what each torrent takes along</caption>
+            <thead><tr><th scope="col">Torrent</th>{things.map((t) => <th scope="col">{t.t}</th>)}</tr></thead>
+            <tbody>{rows.map((r) => <tr><th scope="row">{r.name}</th><td>{r.sent.toFixed(2)} GB, {(r.sent / r.size).toFixed(2)}</td><td>{r.folder}</td><td>{r.trackers}</td><td>{r.category}</td><td>{r.tags}</td><td>{r.limits}</td></tr>)}</tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="fq-moves sheet" id="moves" aria-labelledby="h-moves">
+      <div class="cols">
+        <div class="fq-one"><h2 class="ink" id="h-moves">What comes over</h2>
+          <div class="fq-parts fq-js"></div><p class="note ink fq-js">One torrent of the list, taken apart. Pick a line.</p></div>
+        <dl class="fq-comes slides">{comes.map((c) => <div><dt>{c.t}</dt><dd set:html={c.d} /></div>)}</dl>
+        <div class="fq-change">
+          <h2>What changes on the way</h2>
+          <dl>{changes.map((c) => <div><dt>{c.t}</dt><dd set:html={c.d} /></div>)}</dl>
+        </div>
+        <div class="fq-stay">
+          <h2>What stays</h2>
+          <dl>{stays.map((c) => <div><dt>{c.t}</dt><dd set:html={c.d} /></div>)}</dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="fq-how sheet" id="how" aria-labelledby="h-how">
+      <div class="cols">
+        <h2 class="ink" id="h-how">Quit one program, press a button in the other.</h2>
+        <ol class="fq-steps">
+          <li><b>1</b><div><h3>Quit qBittorrent</h3><p>Use <b>Exit</b> in the menu of its tray icon. It saves its list when it quits.</p></div></li>
+          <li><b>2</b><div><h3>Open the import</h3><p>BoltTorrent finds the list by itself and says so over its own:</p><p class="fq-bar"><span>87 torrents can be brought over from qBittorrent</span><i>Bring over…</i></p><p>The same place is in Settings, General, <b>Moving and backup</b>.</p></div></li>
+          <li><b>3</b><div><h3>Press Bring over</h3><p>Or <b>Bring over stopped</b>, if you want to look at everything before it starts. It takes every torrent that is not here yet, in the order of the queue; you cannot pick single ones. Press it again some day and it takes only the new ones.</p></div></li>
+          <li><b>4</b><div><h3>Read the line it leaves</h3><p>It counts what came, what was here already, which torrents have no files on the disk and what was left out. The reasons are in the log.</p></div></li>
+        </ol>
+        <div class="fq-after">
+          <h3><span class="hl" data-lit>Do not run the same torrents in both.</span></h3>
+          <p>That is what the import tells you too. Two programs on the same files do not know about each other. Choose one of them to run, and leave the other closed until you have decided.</p>
+        </div>
+        <div class="fq-says folds">
+          <h3>If it says something else</h3>
+          {says.map((s) => <details><summary>{s.q}</summary><p set:html={s.a} /></details>)}
+        </div>
+      </div>
+    </section>
+
+    <section class="fq-way sheet" id="classic" aria-labelledby="h-way">
+      <div class="cols">
+        <h2 class="ink" id="h-way">You will find your way.</h2>
+        <p class="ink lead">At the first start choose the Classic look. Menus, filters, table and tabs stand where you know them from.</p>
+        <ul class="fq-same slides">{same.map((s, i) => <li><button type="button" aria-pressed={i === 1 ? 'true' : 'false'} data-m={i}><b>{s.t}</b><span>{s.d}</span></button></li>)}</ul>
+        <figure class="fq-classic" tabindex="0" aria-label="The Classic window. On a narrow screen it scrolls sideways."><div class="fq-win"><Window view="classic" alt="BoltTorrent in the Classic look: menus and a toolbar on top, filters by status, category and tracker on the left, a table of eight torrents and tabs with the details of one below" lazy /></div></figure>
+        <div class="fq-diff">
+          <h3>What is different</h3>
+          <ul>
+            <li>There is a second look, Tablo, with big figures and a live graph. You can change over at any time.</li>
+            <li><b>What to fix</b> puts every problem in one list, with a button for each.</li>
+            <li>Statistics by the hour, day and month, and a log for each torrent and each peer.</li>
+            <li>It is a program of its own, written in Rust, and not a fork.</li>
+          </ul>
+          <p><a class="more" href="/features/">Everything it does</a></p>
+        </div>
+        <div class="fq-diff">
+          <h3>What you would miss</h3>
+          <ul>
+            <li>Your language, perhaps. BoltTorrent speaks five, qBittorrent many more.</li>
+            <li>The fast extension of the protocol, BEP 6.</li>
+          </ul>
+          <p>qBittorrent is a good program. If it does all you need, you have no reason to hurry.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="fq-tools sheet" id="tools" aria-labelledby="h-tools">
+      <div class="cols">
+        <h2 class="ink" id="h-tools">Your tools will take it for qBittorrent.</h2>
+        <div class="fq-told ink">
+          <p class="lead">Sonarr, Radarr, Prowlarr, VueTorrent and phone apps connect as they did before.</p>
+          <p>In BoltTorrent open Settings, Remote access, press <b>Turn on the Web UI</b> and choose a password. In the other program add a download client of the type <b>qBittorrent</b> and type this:</p>
+        </div>
+        <div class="fq-form">
+          <fieldset class="pair fq-js"><legend>Where does the other program run?</legend>
+            <label><input type="radio" name="where" value="here" checked /><span>It runs on this computer</span></label><label><input type="radio" name="where" value="there" /><span>It runs on another one</span></label></fieldset>
+          <dl class="facts" data-live>
+            <div><dt>Type</dt><dd>qBittorrent</dd></div>
+            <div><dt>Host</dt><dd id="fq-host"><code>127.0.0.1</code></dd></div>
+            <div><dt>Port</dt><dd><code>8080</code>, unless you change it</dd></div>
+            <div><dt>User name</dt><dd><code>admin</code>, unless you change it</dd></div>
+            <div><dt>Password</dt><dd>The one you chose. Until there is one, nobody can sign in.</dd></div>
+          </dl>
+          <p class="note" id="fq-note" data-live>For this alone you can set <b>Who can connect</b> to Only this computer.</p>
+        </div>
+        <figure class="fq-access"><div class="fq-win"><Window view="access" alt="Settings, Remote access in BoltTorrent: the switch Turn on the Web UI, its status and address, Who can connect, and the port 8080" lazy /></div></figure>
+        <div class="fq-talk">
+          <h3>What they hear</h3>
+          <pre tabindex="0"><code>GET /api/v2/app/version
+<mark>v5.3.1</mark>
+
+GET /api/v2/app/webapiVersion
+<mark>2.16.2</mark></code></pre>
+          <p>BoltTorrent answers with the numbers of the qBittorrent whose Web API it follows, so a program that asks finds what it knows.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="fq-remote" id="remote" aria-labelledby="h-remote">
+      <div class="cols">
+        <h2 class="ink" id="h-remote">Leave it on the server.</h2>
+        <p class="ink lead">A qBittorrent on a server, a NAS or a seedbox does not have to move. It gets a page of its own in BoltTorrent.</p>
+      </div>
+      <figure class="fq-server"><Window view="remote" alt="A remote qBittorrent in BoltTorrent: a violet title bar with Back to this computer, the name Seedbox and its address, and the thirteen torrents of the server in a table" lazy /></figure>
+      <div class="cols fq-rem">
+        <p class="ink"><b>To open it</b> choose <b>Remote qBittorrent…</b> in the File menu of Classic, or press <kbd class="fq-mod">Ctrl</kbd> <kbd>P</kbd> and type “remote”. It asks for the address of the Web UI, such as <code>http://192.168.1.20:8080</code>, a user name and a password. From qBittorrent 5.2 on an API key will do.</p>
+        <p class="ink"><b>From there</b> you see its torrents, files, trackers and peers. You can add, start, stop, check and remove them, and set limits, categories and tags. Files stay on the server when you remove a torrent, unless you tick them.</p>
+        <p class="ink"><b>It needs</b> qBittorrent 4.1 or later. Another BoltTorrent with its Web UI on works too. The password is kept encrypted, and the bar on top is violet so that you always know whose list you are in.</p>
+      </div>
+    </section>
+
+    <section class="fq-end sheet" aria-labelledby="h-end">
+      <div class="cols">
+        <h2 class="ink" id="h-end">Look around before you decide.</h2>
+        <div class="ink"><p class="lead">Install BoltTorrent, bring the list over stopped and see how it feels. If you change your mind, open qBittorrent: its list is where you left it.</p></div>
+        <ul class="ink fq-links">
+          <li><a class="more" href="/download/">Get BoltTorrent {site.version}</a></li>
+          <li><a class="more" href="/help/#first-start">The first start on Windows, a Mac and Linux</a></li>
+          <li><a class="more" href="/keyboard/">The keys, to feel at home sooner</a></li>
+        </ul>
+      </div>
+    </section>
+  </div>
+</Sheet>
+<script>
+  import { fromQbittorrent } from '../scripts/from-qbittorrent/page';
+  import { $ } from '../scripts/util';
+  fromQbittorrent($('.p-fq'));
+</script>

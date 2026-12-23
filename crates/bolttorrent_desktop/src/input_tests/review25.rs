@@ -130,4 +130,24 @@ fn details_asked_for_twice_answer(cx: &mut TestAppContext) {
     let h = hash.clone();
     w.update_model(|m, cx| m.open_details(Some(h), None, cx));
     assert_eq!(w.read(|m| m.details_called), 1, "the panel lights up");
+    // A double click on its row asks for what the first click brought: no flash.
+    w.frames(1);
+    let at = w.cx.debug_bounds(format!("torrent-row-{hash}").leak()).unwrap().center();
+    for n in 1..=2 {
+        w.cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: at,
+            button: gpui_kit::MouseButton::Left,
+            click_count: n,
+            ..Default::default()
+        });
+        w.cx.simulate_event(gpui_kit::MouseUpEvent {
+            position: at,
+            button: gpui_kit::MouseButton::Left,
+            click_count: n,
+            ..Default::default()
+        });
+    }
+    w.settle();
+    assert!(w.read(|m| m.details_shown(&hash)));
+    assert_eq!(w.read(|m| m.details_called), 1);
 }

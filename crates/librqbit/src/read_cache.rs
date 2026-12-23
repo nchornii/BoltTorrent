@@ -109,7 +109,7 @@ impl Default for ReadCacheConfig {
 
 /// What the cache did since the program started. Requests are counted once each: a request is a
 /// hit, a miss or a bypass.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ReadCacheStats {
     pub mode: ReadMode,
     /// The budget, bytes. 0: the cache is off.

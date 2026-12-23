@@ -12,7 +12,6 @@ pub enum Task {
     /// `--do quit`: asks the open BoltTorrent to quit as the tray menu's Quit does (it saves its list
     /// and stops announcing). Not in the jump list; `tools\deploy.ps1` restarts the app with it.
     Quit,
-    #[cfg(any(windows, target_os = "macos"))]
     Quiet,
 }
 
@@ -37,7 +36,6 @@ impl Task {
             Self::PauseAll => "pause-all",
             Self::ResumeAll => "resume-all",
             Self::Quit => "quit",
-            #[cfg(any(windows, target_os = "macos"))]
             Self::Quiet => "quiet",
         }
     }
@@ -63,6 +61,11 @@ impl Task {
             Self::Add | Self::Magnet | Self::Create | Self::Search | Self::Rss
         )
     }
+
+    /// It opens the add dialog, which can have a window of its own.
+    pub fn adds(self) -> bool {
+        matches!(self, Self::Add | Self::Magnet)
+    }
 }
 
 /// A task's name in the jump list and the Dock's menu.
@@ -75,11 +78,11 @@ fn title(task: Task) -> &'static str {
             "Add magnet from clipboard",
             "Добавить magnet-ссылку из буфера обмена",
         ),
-        Task::Create => L("Create .torrent…", "Создать .torrent…"),
-        Task::Search => L("Search torrents", "Поиск торрентов"),
+        Task::Create => L("Share a folder or file…", "Поделиться папкой или файлом…"),
+        Task::Search => L("Find torrents", "Найти торрент"),
         Task::Rss => L("RSS feeds", "Ленты RSS"),
         Task::PauseAll => L("Pause all", "Приостановить все"),
-        Task::ResumeAll => L("Resume all", "Возобновить все"),
+        Task::ResumeAll => L("Resume all", "Продолжить все"),
         Task::Quiet => L("Quiet mode", "Тихий режим"),
         Task::Quit => L("Quit", "Выход"),
     }
@@ -440,7 +443,7 @@ mod win {
                         .as_ref()
                         .filter(|_| error)
                         .map_or(HICON::default(), |i| i.0);
-                    let label = HSTRING::from(L("Torrent error", "Ошибка торрента"));
+                    let label = HSTRING::from(L("Torrent error", "Ошибка раздачи"));
                     taskbar.SetOverlayIcon(
                         self.hwnd,
                         icon,
@@ -509,7 +512,7 @@ mod win {
             };
             let label = match task {
                 Task::Add => L("Add torrent", "Добавить торрент"),
-                Task::Quiet if quiet => L("Turn quiet mode off", "Выключить тихий режим"),
+                Task::Quiet if quiet => L("Turn off Quiet mode", "Выключить тихий режим"),
                 _ => title(task),
             };
             for (dest, ch) in button.szTip.iter_mut().zip(label.encode_utf16()) {
@@ -643,7 +646,7 @@ mod win {
     pub fn set_app_id() {}
     pub fn sync_language(_: &mut gpui_kit::App) {}
     pub fn session_ending() -> bool {
-        false
+        bolttorrent_services::sys::windows_is_closing()
     }
 
     pub fn install(
@@ -739,6 +742,8 @@ mod tests {
     #[test]
     fn quit_is_a_task_but_not_a_jump_list_entry() {
         assert_eq!(Task::from_launch_item("bolttorrent:do/quit"), Some(Task::Quit));
+        // a server without a window knows this one by its words
+        assert_eq!(Task::Quit.launch_item(), bolttorrent_services::launch::QUIT_ITEM);
         assert!(!Task::JUMP_LIST.contains(&Task::Quit));
         assert!(!Task::Quit.opens_window());
     }

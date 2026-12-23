@@ -6,7 +6,7 @@ use std::{cmp::Ordering, collections::HashMap, path::Path, sync::Arc};
 use serde_json::{Map, Value, json};
 
 use bolttorrent_core::{
-    FilePriority, Kind, LimitChoice, PauseReason, SeedState, ShareAction, TorrentRow,
+    Asked, FilePriority, Kind, LimitChoice, PauseReason, SeedState, ShareAction, TorrentRow,
 };
 
 use crate::state::AppState;
@@ -562,6 +562,17 @@ pub fn torrent_json(
             _ => Value::Null,
         },
     );
+    // What was asked of it while the engine is still at something else (issue #50): the answer to
+    // the call came before it was done.
+    put(
+        "bolttorrent_asked",
+        match t.asked {
+            Some(Asked::Pause) => json!("stop"),
+            Some(Asked::Start) => json!("start"),
+            Some(Asked::Check) => json!("recheck"),
+            None => Value::Null,
+        },
+    );
     // Issue #32: a download that gets what is missing while its files on the disk are not checked
     // yet: how much of them is not read, and how far their check is (null while it waits).
     put("bolttorrent_unchecked", json!(t.rest.map_or(0, |r| r.bytes)));
@@ -681,7 +692,11 @@ mod tests {
 
     fn row(state: SeedState) -> TorrentRow {
         TorrentRow {
-            info_hash: "aa".into(),
+            record: bolttorrent_core::TorrentRecord {
+                info_hash: "aa".into(),
+                ..Default::default()
+            }
+            .into(),
             kind: Kind::Intake,
             state,
             ..Default::default()
@@ -701,7 +716,7 @@ mod tests {
         let pending = TrackerRow {
             host: "a.example".into(),
             seeders: None, leechers: None, last_ok_secs: None, next_announce_secs: None,
-            error: None, contacted: false, updating: false, warning: None,
+            error: None, contacted: false, updating: false, warning: None, sent_peers: None,
         };
         let mut failed = pending.clone();
         failed.contacted = true;
@@ -799,6 +814,23 @@ mod tests {
         // Running, or in error with the reason that had held it: `state` says what it is.
         assert_eq!(said(&row(SeedState::Seeding)).1, "");
         assert_eq!(said(&stopped(SeedState::Error, PauseReason::Manual)).1, "");
+    }
+
+    /// Issue #50: a call is answered before the engine has done what it asks, and the torrent says
+    /// what that was. Its `state` stays the true one.
+    #[test]
+    fn what_was_asked_and_has_not_begun_is_told() {
+        let info = StaticInfo::default();
+        let mut t = row(SeedState::Seeding);
+        let told = |t: &TorrentRow| torrent_json(t, &info, 0, 0, 0)["bolttorrent_asked"].clone();
+        assert_eq!(told(&t), Value::Null);
+        for (asked, word) in
+            [(Asked::Pause, "stop"), (Asked::Start, "start"), (Asked::Check, "recheck")]
+        {
+            t.asked = Some(asked);
+            assert_eq!(told(&t), json!(word));
+            assert_eq!(state_name(&t), "stalledUP");
+        }
     }
 
     /// Waiting to be loaded at a start and waiting for a check are both qBittorrent's

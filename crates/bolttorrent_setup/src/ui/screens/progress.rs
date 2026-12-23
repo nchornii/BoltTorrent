@@ -11,7 +11,7 @@ use crate::ui::{
     theme::{INTER_DISPLAY, tnum},
     words,
 };
-use bolttorrent_setup::{Action, i18n::L, plan::Step};
+use bolttorrent_setup::{Action, i18n::{L, Lf}, plan::Step};
 
 pub fn ask(s: &State, ui: &mut Ui) -> Page {
     let p = ui.p;
@@ -107,7 +107,7 @@ pub fn status(s: &State) -> String {
         Step::StageFiles => {
             let (done, total) = g.bytes;
             if total > 0 {
-                format!("{} · {}", L("Copying files", "Копируем файлы"), words::of_size(done, total))
+                Lf!("Copying files · {size}", "Копируем файлы · {size}", size = words::of_size(done, total))
             } else {
                 L("Copying files", "Копируем файлы").to_owned()
             }

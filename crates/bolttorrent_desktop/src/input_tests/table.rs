@@ -3,7 +3,7 @@
 
 use gpui_kit::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, point, px};
 
-use super::{Win, air_on, open_with, selected};
+use super::{Win, air_on, on_both, open_with, selected};
 use crate::{
     api::{StateName, demo::Scenario},
     layout::{Column, GroupBy, ListTable},
@@ -178,29 +178,34 @@ fn the_columns_menu_stays_open_while_columns_are_picked(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn a_heading_moves_and_its_edge_resizes(cx: &mut TestAppContext) {
-    let mut w = table(cx);
-    let size = w.spot("th-Size".into()).unwrap();
-    let down = w.spot("th-Down".into()).unwrap();
-    // Dropped on the left half of «Приём» it stands before it.
-    w.drag(size.center(), point(down.left() + px(6.), down.center().y));
-    let cols = w.list_table().columns;
-    let at = |c| cols.iter().position(|x| *x == c).unwrap();
-    assert_eq!(at(Column::Size) + 1, at(Column::Down), "{cols:?}");
-    assert_eq!(w.order(), Order::default(), "a drag does not sort");
-    let now = w.spot("th-Size".into()).unwrap();
-    assert!(now.left() < w.spot("th-Down".into()).unwrap().left());
+    on_both(|| {
+        let mut w = table(cx);
+        // Wide enough for the name to have 30 px to give.
+        w.cx.simulate_resize(gpui_kit::size(px(1300.), px(800.)));
+        w.frames(2);
+        let size = w.spot("th-Size".into()).unwrap();
+        let down = w.spot("th-Down".into()).unwrap();
+        // Dropped on the left half of «Приём» it stands before it.
+        w.drag(size.center(), point(down.left() + px(6.), down.center().y));
+        let cols = w.list_table().columns;
+        let at = |c| cols.iter().position(|x| *x == c).unwrap();
+        assert_eq!(at(Column::Size) + 1, at(Column::Down), "{cols:?}");
+        assert_eq!(w.order(), Order::default(), "a drag does not sort");
+        let now = w.spot("th-Size".into()).unwrap();
+        assert!(now.left() < w.spot("th-Down".into()).unwrap().left());
 
-    // Its left edge gives it 30 px of the name; the others keep their widths.
-    let name = w.spot("th-Name".into()).unwrap();
-    let up = w.spot("th-Up".into()).unwrap();
-    let edge = w.spot("th-edge-Size".into()).unwrap().center();
-    w.drag(edge, point(edge.x - px(30.), edge.y));
-    let wide = w.spot("th-Size".into()).unwrap();
-    assert!((wide.size.width - now.size.width - px(30.)).abs() < px(1.5), "{wide:?} {now:?}");
-    let less = w.spot("th-Name".into()).unwrap();
-    assert!((name.size.width - less.size.width - px(30.)).abs() < px(2.), "{less:?}");
-    assert_eq!(w.spot("th-Up".into()).unwrap().size.width, up.size.width);
-    assert!(w.list_table().widths.contains_key(&Column::Size));
+        // Its left edge gives it 30 px of the name; the others keep their widths.
+        let name = w.spot("th-Name".into()).unwrap();
+        let up = w.spot("th-Up".into()).unwrap();
+        let edge = w.spot("th-edge-Size".into()).unwrap().center();
+        w.drag(edge, point(edge.x - px(30.), edge.y));
+        let wide = w.spot("th-Size".into()).unwrap();
+        assert!((wide.size.width - now.size.width - px(30.)).abs() < px(1.5), "{wide:?} {now:?}");
+        let less = w.spot("th-Name".into()).unwrap();
+        assert!((name.size.width - less.size.width - px(30.)).abs() < px(2.), "{less:?}");
+        assert_eq!(w.spot("th-Up".into()).unwrap().size.width, up.size.width);
+        assert!(w.list_table().widths.contains_key(&Column::Size));
+    });
 }
 
 /// The buttons of a row come with the pointer and take their room from the name: no figure moves.

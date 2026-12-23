@@ -1,43 +1,54 @@
+# BoltTorrent on a home server. Save this as compose.yaml in a folder of its own, then:
+#
+#   mkdir -p config downloads
+#   docker compose up -d
+#   docker compose logs bolttorrent      # the password for the first sign-in stands there, the user is admin
+#
+# and open http://<address of the server>:8080. Set a password of your own there (the button is at the top): until
+# you do, every start makes another one. All about it: https://github.com/Piwqust/BoltTorrent/blob/main/docs/SERVER.md
+
 services:
   bolttorrent:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    image: bolttorrent
+    image: ghcr.io/piwqust/bolttorrent:latest
     container_name: bolttorrent
+
+    # Whose files the downloads are: "id -u" and "id -g" on the server say your numbers. The two folders below have to
+    # belong to that user.
+    user: "1000:1000"
+
     environment:
-      PUID: 1000 # `id -u` of the user the files should belong to
-      PGID: 1000 # `id -g`
+      # Your time zone: the speed schedule and the dates go by it.
       TZ: Etc/UTC
-      WEBUI_PORT: 8080 # change it here and in `ports`, both numbers: the Web UI checks them
-      TORRENTING_PORT: 6881
-      # WEBUI_USERNAME: admin
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-} # from docker/.env; empty: one is made up at the first start, see `docker logs bolttorrent`
-    volumes: &folders
-      - ./config:/config
-      - ./downloads:/downloads
+      # The rights new files are made without. 002 lets your group change them too, 022 only you.
+      BOLTTORRENT_UMASK: "022"
+      # With many torrents it takes longer to tell every tracker goodbye: these seconds, and below a few more.
+      # BOLTTORRENT_STOP_TIMEOUT: "50"
+      # A password from the start instead of the one in the log: one line in a file, at least 6 characters.
+      # BOLTTORRENT_WEBUI_PASSWORD_FILE: /run/secrets/webui_password
+    # secrets:
+    #   - webui_password
+
     ports:
-      - 8080:8080
-      - 6881:6881
-      - 6881:6881/udp
-    stop_grace_period: 1m # the list of torrents is saved
+      # The Web UI. "127.0.0.1:8080:8080" keeps it to the server itself, for a reverse proxy there.
+      - "8080:8080"
+      # Other peers come in here. Open the same port on your router, TCP and UDP.
+      - "51413:51413/tcp"
+      - "51413:51413/udp"
+
+    volumes:
+      # The torrent list and the settings. Keep a copy of this folder.
+      - ./config:/config
+      # Put films, music and downloads under one folder: files then move between them at once.
+      - ./downloads:/downloads
+
+    # It writes only into those two folders and needs no rights.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+    # stop_grace_period: 60s
     restart: unless-stopped
 
-  # Sorts for Jellyfin what gets its category after it finished, see README.md. Only with
-  # `docker compose --profile jellyfin up -d`.
-  jellyfin-sort:
-    profiles: [jellyfin]
-    image: bolttorrent
-    container_name: bolttorrent-jellyfin-sort
-    depends_on: [bolttorrent]
-    init: true
-    user: "1000:1000" # PUID:PGID
-    entrypoint: [/config/jellyfin-sort.py, --watch]
-    environment:
-      TZ: Etc/UTC
-      BOLTTORRENT_URL: http://bolttorrent:8080 # WEBUI_PORT
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
-    volumes: *folders
-    healthcheck:
-      disable: true
-    restart: unless-stopped
+# secrets:
+#   webui_password:
+#     file: ./webui-password.txt

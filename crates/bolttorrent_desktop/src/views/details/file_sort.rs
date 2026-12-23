@@ -135,6 +135,7 @@ mod tests {
             folder: None,
             check: None,
             deleted: false,
+            found: None,
         }
     }
 

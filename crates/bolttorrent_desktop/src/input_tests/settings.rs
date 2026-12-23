@@ -5,12 +5,12 @@ use super::*;
 use crate::model::SettingsSection;
 
 impl Win {
-    fn section(&mut self, s: SettingsSection) {
+    pub(super) fn section(&mut self, s: SettingsSection) {
         self.update_model(|m, cx| m.open_settings(true, Some(s), cx));
         self.frames(2);
     }
 
-    fn spot_of(&mut self, selector: &'static str) -> gpui_kit::Bounds<Pixels> {
+    pub(super) fn spot_of(&mut self, selector: &'static str) -> gpui_kit::Bounds<Pixels> {
         self.settle();
         self.cx
             .debug_bounds(selector)
@@ -50,14 +50,15 @@ fn settings_take_the_window_up_to_a_size(cx: &mut TestAppContext) {
 fn the_folder_controls_end_on_the_line_of_the_others(cx: &mut TestAppContext) {
     let mut w = open(cx, Look::Tablo);
     w.section(SettingsSection::Downloads);
-    for vw in [1300., 960.] {
+    // In a narrower window of a Mac, whose text is larger, they go under their title.
+    for vw in [1300., if crate::theme::on_mac() { 1100. } else { 960. }] {
         w.cx.simulate_resize(gpui_kit::size(px(vw), px(820.)));
         w.frames(2);
         let room = |w: &mut Win, row, control| {
             (w.spot_of(row).right() - w.spot_of(control).right()).as_f32()
         };
         let there = room(&mut w, "set-dl-dir", "set-dl-dir-pick");
-        assert!((there - 20.).abs() < 1., "«Обзор…» of the download folder: {there}");
+        assert!((there - 20.).abs() < 1., "«Выбрать папку…» of the download folder at {vw}: {there}");
         let mut at = Vec::new();
         for dir in [None, Some("D:\\Ready".to_owned())] {
             let some = dir.is_some();
@@ -111,7 +112,7 @@ fn every_row_is_there_without_a_press(cx: &mut TestAppContext) {
     for row in ["set-dl-merge", "set-dl-recheck", "set-dl-copydone"] {
         assert!(w.drawn(row), "{row}");
     }
-    w.section(SettingsSection::Connections);
+    w.section(SettingsSection::Network);
     assert!(w.drawn("set-num-PeersGlobal"));
     // Classic's panels are set from Tablo too.
     w.section(SettingsSection::Layout);
@@ -283,6 +284,25 @@ fn the_read_cache_is_chosen_and_taken_back(cx: &mut TestAppContext) {
     w.undo_until("off again", |w| w.read(mode) == Some(ReadMode::Off));
 }
 
+/// Issue #41: what happens once everything is downloaded is on the Downloads page too, is found
+/// by the words people ask for it with, and «Отменить» takes it back.
+#[gpui_kit::test]
+fn quitting_when_downloads_finish_is_found_in_settings(cx: &mut TestAppContext) {
+    use crate::api::AfterDone;
+    let mut w = open(cx, Look::Tablo);
+    w.section(SettingsSection::Downloads);
+    assert!(w.drawn("set-dl-after-row"), "on the page without a press");
+    assert_eq!(w.read(after_done), AfterDone::Nothing);
+    let find = w.find(&["Find a setting", "Найти настройку"]);
+    let ru = crate::i18n::lang() == crate::i18n::Lang::Ru;
+    w.click(&find);
+    w.type_text(if ru { "выйти после загрузки" } else { "exit when done" });
+    assert!(w.drawn("set-dl-after-row"), "found by a wish");
+    w.click_at("set-dl-after-3");
+    assert_eq!(w.read(after_done), AfterDone::Quit);
+    w.undo_until("undo leaves the app open", |w| w.read(after_done) == AfterDone::Nothing);
+}
+
 /// Issue #37: «Сначала самые редкие» under «Раздавать одновременно» is off until pressed, says
 /// what it waits for while no limit is set, and «Отменить» takes it back.
 #[gpui_kit::test]
@@ -296,4 +316,28 @@ fn the_rarest_first_is_turned_on_and_taken_back(cx: &mut TestAppContext) {
     w.tick_until("it is saved", |w| w.read(on) == Some(true));
     assert!(w.drawn("set-num-RotationInterval") && w.drawn("set-num-RotationMinActive"));
     w.undo_until("off again", |w| w.read(on) == Some(false));
+}
+
+/// #52: the switch of the tracker list comes on while there is no address yet, and then the address
+/// can be typed. It was refused before, and the box took no text until the switch was on.
+#[gpui_kit::test]
+fn the_tracker_list_comes_on_before_its_address(cx: &mut TestAppContext) {
+    let mut w = open(cx, Look::Tablo);
+    w.section(SettingsSection::Network);
+    w.tick_until("the tracker settings are read", |w| w.drawn("set-net-urltr"));
+    let extras = |w: &mut Win| futures::executor::block_on(w.read(|m| m.backend()).net_extras()).unwrap().settings;
+    assert!(!extras(&mut w).add_trackers_url_enabled && extras(&mut w).add_trackers_url.is_empty());
+    w.scroll_to("set-net-urltr");
+    w.click_at("set-net-urltr");
+    w.tick_until("the switch is on", |w| extras(w).add_trackers_url_enabled);
+    w.scroll_to("set-net-Url");
+    // A press on the title of a box puts the caret into it.
+    let at = w.spot_of("set-net-Url");
+    w.cx.simulate_click(gpui_kit::point(at.left() + px(60.), at.top() + px(24.)), Modifiers::none());
+    w.frames(2);
+    w.type_text("https://lists.example/best.txt");
+    w.press("enter");
+    w.tick_until("the address is saved", |w| extras(w).add_trackers_url == "https://lists.example/best.txt");
+    assert!(extras(&mut w).add_trackers_url_enabled);
+    assert!(!w.drawn("set-net-Url-error"));
 }

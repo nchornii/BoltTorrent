@@ -9,10 +9,20 @@
 //! ones the user just asked for. A check under way is never paused for another: it would start
 //! again from the first piece.
 //!
+//! While downloads of a drive are still to be opened at a start (`load.rs`), no full check begins there but
+//! one the user asked for: it would hold the drive for hours, and the list with it (issue #62). A
+//! short check that finds its torrent has to be read whole ends and comes back into the line as a
+//! full one (`ManagedTorrent::needs_full_check`).
+//!
 //! Only the count and the order are shared: each session starts its own torrents, in its own
-//! network, when the queue decides for that session (`Shared::reconcile`).
+//! network, when the queue decides for that session (`Shared::reconcile`), and a check that ends
+//! passes its place on at once (`Shared::pass_checks_on`).
 
 use super::*;
+
+/// How long after the end of a check the next ones start: those that end together are looked at
+/// together, and a look at a long list is no more than a part of the processor's time.
+const NEXT_CHECKS: Duration = Duration::from_millis(20);
 
 /// A torrent waiting for its check, as `checks_to_start` sees it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,12 +42,22 @@ pub(super) struct CheckWait {
     pub(super) may_start_first: bool,
     /// Estimated bytes to read, used only to order background checks.
     pub(super) bytes: u64,
+    /// Downloads on its drive are still to be opened (issue #62): it waits for them when it reads
+    /// every piece and nobody asked for it.
+    pub(super) drive_opens: bool,
 }
 
 impl CheckWait {
     /// It starts at once, whatever the line: it reads nothing.
     fn reads_nothing(&self) -> bool {
         self.trusted || self.nothing_to_read
+    }
+
+    /// Issue #62: a check that reads for hours takes the drive from the start of the list, which asks it
+    /// for thousands of small things. A sample is as small as those, and the user knows what he
+    /// asks for.
+    fn makes_way(&self) -> bool {
+        self.drive_opens && !self.sample && !self.asked
     }
 }
 
@@ -113,8 +133,9 @@ pub(super) fn checks_to_start(waiting: &[CheckWait], running: usize, max: usize)
     if running >= max {
         return start;
     }
-    let mut rest: Vec<usize> =
-        (0..waiting.len()).filter(|&i| !waiting[i].reads_nothing()).collect();
+    let mut rest: Vec<usize> = (0..waiting.len())
+        .filter(|&i| !waiting[i].reads_nothing() && !waiting[i].makes_way())
+        .collect();
     // Stable: ties and checks the user requested keep their previous order.
     rest.sort_by_key(|&i| {
         let w = waiting[i];
@@ -173,6 +194,37 @@ impl Waiting {
 }
 
 impl Shared {
+    /// A check that ends gives its place to the next one in the line. While only the look of every
+    /// second did, no more than `max_checking` checks started in a second, however short: after a
+    /// start with three thousand torrents the last one seeded a quarter of an hour later.
+    pub(super) async fn pass_checks_on(&self) {
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = self.check_ended.notified() => {}
+            }
+            tokio::time::sleep(NEXT_CHECKS).await;
+            let _guard = self.op_lock.lock().await;
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            self.start_next_checks().await;
+        }
+    }
+
+    /// Starts the checks there is a place for now, of the torrents the last look at the queue lets
+    /// run. Call with `op_lock` held.
+    async fn start_next_checks(&self) {
+        let sessions = self.view.lock().sessions.clone();
+        for kind in [Kind::Air, Kind::Intake] {
+            let Some(session) = sessions.get(kind) else { continue };
+            // Of a list that is being opened thousands wait: only those that start are copied.
+            let start = self.checks_now(kind, session);
+            let start = start.into_iter().filter_map(|w| Some((self.seed(&w.hash).ok()?, w.handle)));
+            self.start_these(kind, session, start.collect()).await;
+        }
+    }
+
     /// Of the torrents of `kind` the queue lets run (`resume`), the ones that still have to check
     /// their files start as checks become free; the others go as they are. Paused ones whose
     /// check is wanted all the same start theirs here too. A place the line gives to the other
@@ -184,30 +236,51 @@ impl Shared {
         kind: Kind,
         session: &Arc<Session>,
         resume: Vec<(Seed, Arc<ManagedTorrent>)>,
-        max: usize,
     ) -> Vec<(Seed, Arc<ManagedTorrent>)> {
         let (checks, mut go): (Vec<_>, Vec<_>) =
             resume.into_iter().partition(|(_, h)| waits_for_check(h));
-        let (line, running) = self.check_line(kind, session, max);
+        let start = self.checks_now(kind, session);
+        let start: HashSet<&str> = start.iter().map(|w| w.hash.as_str()).collect();
+        go.extend(
+            checks
+                .into_iter()
+                .filter(|(seed, _)| start.contains(seed.info_hash.as_str())),
+        );
+        go
+    }
+
+    /// Of `kind`, the torrents let run whose check starts now; the caller starts them. The paused
+    /// ones have theirs started here.
+    fn checks_now(&self, kind: Kind, session: &Arc<Session>) -> Vec<Waiting> {
+        let max = {
+            let max = self.store.lock().settings.behaviour.max_checking;
+            max.clamp(1, crate::behaviour::MAX_CHECKING) as usize
+        };
+        let (mut line, mut running) = self.check_line(kind, session, max);
+        // Issue #42: chosen files somebody waits for go before everything else that waits, and
+        // their torrent's own check after them.
+        running += self.start_file_checks(kind, session, max.saturating_sub(running));
+        line.retain(|w| !self.file_checks.is_reading(&w.hash));
         if line.is_empty() {
-            return go;
+            return Vec::new();
         }
         let waits: Vec<CheckWait> = line.iter().map(|w| w.wait).collect();
         let places: HashSet<usize> =
             checks_to_start(&waits, running, max).into_iter().collect();
-        let chosen: Vec<&Waiting> = line
-            .iter()
+        let mut chosen: Vec<Waiting> = line
+            .into_iter()
             .enumerate()
             .filter(|(i, w)| w.kind == kind && w.start(places.contains(i)))
             .map(|(_, w)| w)
             .collect();
         if chosen.is_empty() {
-            return go;
+            return chosen;
         }
         {
-            // Their checks begin now: wanted while paused no more.
+            // Their checks begin now: wanted while paused no more. A short one may come back to
+            // the line for all of its pieces, and is wanted until it is over (`collect`).
             let mut paused_checks = self.paused_checks.lock();
-            for w in &chosen {
+            for w in chosen.iter().filter(|w| !w.wait.sample && !w.wait.reads_nothing()) {
                 paused_checks.remove(&w.hash);
             }
         }
@@ -220,17 +293,8 @@ impl Shared {
                 Err(e) => tracing::warn!("Could not start the check of {}: {e:#}", w.hash),
             }
         }
-        let start: HashSet<&str> = chosen
-            .iter()
-            .filter(|w| !w.paused)
-            .map(|w| w.hash.as_str())
-            .collect();
-        go.extend(
-            checks
-                .into_iter()
-                .filter(|(seed, _)| start.contains(seed.info_hash.as_str())),
-        );
-        go
+        chosen.retain(|w| !w.paused);
+        chosen
     }
 
     /// Every torrent of both sessions that waits for its check, in the order of the line, and
@@ -245,14 +309,12 @@ impl Shared {
                 sessions.get(k)
             }
         };
-        let verified = self.verified.lock().clone();
-        let absent = self.absent_files.lock().clone();
-        // The checks under way that read nothing: trusted, or none of their files there.
-        let trusted_ids: HashSet<Id20> = verified
-            .keys()
-            .chain(absent.iter().filter(|(_, a)| a.all).map(|(h, _)| h))
-            .filter_map(|h| Id20::from_str(h).ok())
-            .collect();
+        // Whether the check under way of this torrent reads nothing: trusted, or none of its files there.
+        let reads_nothing = |t: &ManagedTorrent| {
+            let hash = t.info_hash().as_string();
+            self.verified.lock().contains_key(&hash)
+                || self.absent_files.lock().get(&hash).is_some_and(|a| a.all)
+        };
         let mut running = 0;
         // With what waits of one that runs already (issue #32).
         type Waits = HashMap<Id20, (Arc<ManagedTorrent>, Option<librqbit::RestOfCheck>)>;
@@ -271,9 +333,7 @@ impl Shared {
                     if t.looks_for_missing() {
                         waits.insert(t.info_hash(), (t.clone(), None));
                     } else if t.is_checking() {
-                        under_way += usize::from(
-                            !trusted_ids.contains(&t.info_hash()) || reads_after_all(t),
-                        );
+                        under_way += usize::from(!reads_nothing(t) || reads_after_all(t));
                     } else if waits_for_check(t) {
                         if t.trusts_saved_pieces() {
                             on_trust.push(t.info_hash());
@@ -298,19 +358,36 @@ impl Shared {
         // A folder pointed at by hand is read outside the sessions (`relocate.rs`): it starts at
         // once, as the user asked, and takes a place in the line while it reads.
         running += self.verifying.lock().len();
+        // Chosen files being read (issue #42).
+        running += self.file_checks.reading();
         if waiting.iter().all(HashMap::is_empty) {
             return (Vec::new(), running);
         }
         let unloaded = self.unloaded();
-        let first = self.check_first.lock().clone();
-        let fastresume = self.has_fastresume.lock().clone();
-        let paused_checks = self.paused_checks.lock().clone();
         let mut line = Vec::new();
         let store = self.store.lock();
+        // The drives with downloads the start has not opened yet, looked up when it matters.
+        let opening = std::cell::OnceCell::new();
+        let drive_opens = |seed: &Seed| {
+            !unloaded.is_empty()
+                && opening
+                    .get_or_init(|| {
+                        let waits = |s: &&Seed| unloaded.contains(&s.info_hash);
+                        let drive = |s: &Seed| crate::disk::volume_root(&s.folder);
+                        store.seeds.iter().filter(waits).map(drive).collect::<HashSet<_>>()
+                    })
+                    .contains(&crate::disk::volume_root(&seed.folder))
+        };
         // Most ticks find every place taken. Don't walk file selections on those ticks.
         let metadata = (running < max).then(|| self.metadata.lock());
         let errors = self.seed_errors.lock();
         let telemetry = self.telemetry.lock();
+        // After the store, as `collect` takes them.
+        let verified = self.verified.lock();
+        let first = self.check_first.lock();
+        let paused_checks = self.paused_checks.lock();
+        let absent = self.absent_files.lock();
+        let fastresume = self.has_fastresume.lock();
         for (at, k) in [Kind::Air, Kind::Intake].into_iter().enumerate() {
             if waiting[at].is_empty() {
                 continue;
@@ -339,13 +416,18 @@ impl Shared {
                 // As `reconcile` decides: let run, or paused with its check wanted.
                 let paused = match (seed.paused, handle.is_paused()) {
                     _ if errored => continue,
+                    // The rest waits while chosen files of it are asked for (issue #42).
+                    _ if rest.is_some() && self.file_checks.is_on(hash) => continue,
                     (false, false) if rest.is_some() || starts => false,
                     _ if rest.is_some() => continue,
                     (false, true) => false,
                     (true, true) if paused_checks.contains(hash) => true,
                     _ => continue,
                 };
-                let sample = rest.map_or_else(|| fastresume.contains(hash), |rest| rest.sample);
+                // Whatever was thought of it: a check has found that it is to be read (issue #62).
+                let full = rest.is_none() && handle.needs_full_check();
+                let sample =
+                    rest.map_or_else(|| !full && fastresume.contains(hash), |rest| rest.sample);
                 let absent = absent.get(hash);
                 let bytes = metadata.as_ref().and_then(|m| m.get(hash)).map_or(
                     seed.total_bytes,
@@ -372,12 +454,14 @@ impl Shared {
                         sample,
                         // What waits of one that runs is read, whatever was known before.
                         trusted: rest.is_none()
+                            && !full
                             && (verified.get(hash).is_some_and(|f| *f == seed.folder)
                                 || Id20::from_str(hash)
                                     .is_ok_and(|id| taken_on_trust.contains(&id))),
-                        nothing_to_read: absent.is_some_and(|a| a.all),
+                        nothing_to_read: !full && absent.is_some_and(|a| a.all),
                         may_start_first: rest::may_start_first(seed),
                         bytes,
+                        drive_opens: !sample && drive_opens(seed),
                     },
                 });
             }
@@ -405,6 +489,7 @@ pub(in crate::engine) mod tests {
             nothing_to_read: false,
             may_start_first: false,
             bytes: 0,
+            drive_opens: false,
         };
         let full = w(false, false, false);
         let short = w(false, true, false);
@@ -428,6 +513,23 @@ pub(in crate::engine) mod tests {
         assert_eq!(checks_to_start(&waiting, 0, 1), [3]);
         assert_eq!(checks_to_start(&waiting, 0, 3), [3, 2, 4]);
         assert_eq!(checks_to_start(&waiting, 0, 5), [3, 2, 4, 0, 1]);
+    }
+
+    /// Issue #62: a drive with downloads still to be opened starts no full check but an asked one.
+    #[test]
+    fn a_full_check_waits_while_its_drive_opens_the_list() {
+        let full = |bytes| CheckWait { bytes, ..Default::default() };
+        let opens = CheckWait { drive_opens: true, ..full(1) };
+        let waiting = [
+            opens,
+            full(9),
+            CheckWait { sample: true, ..opens },
+            CheckWait { asked: true, ..opens },
+            CheckWait { air: true, ..opens },
+            CheckWait { trusted: true, ..opens },
+        ];
+        assert_eq!(checks_to_start(&waiting, 0, 9), [5, 3, 2, 1]);
+        assert!(checks_to_start(&[opens, opens], 0, 2).is_empty());
     }
 
     #[test]
@@ -522,15 +624,6 @@ pub(in crate::engine) mod tests {
         assert_eq!(estimated_bytes(&meta, None, true, &[]), meta.total_bytes);
     }
 
-    pub(in crate::engine) fn offline(root: &Path) -> Engine {
-        let config = Config {
-            data_dir: Some(root.join("state")),
-            ..Config::default()
-        };
-        let probe = Arc::new(crate::SystemProbe::new(config.interface.clone()));
-        Engine::start_offline(config, probe, tokio::runtime::Handle::current()).unwrap()
-    }
-
     /// A session whose checks never get a slot of its own: a check once started stays under way
     /// (`is_checking`) until its torrent is taken out, so a test sees which ones the engine
     /// started and how many. No ports, no DHT.
@@ -540,6 +633,16 @@ pub(in crate::engine) mod tests {
 
     /// A session that reads `slots` torrents' files at once.
     pub(in crate::engine) async fn session_with_slots(root: &Path, name: &str, slots: usize) -> Arc<Session> {
+        session_that_tells(root, name, slots, None).await
+    }
+
+    /// The same, and it says when a check ends.
+    async fn session_that_tells(
+        root: &Path,
+        name: &str,
+        slots: usize,
+        check_ended: Option<Arc<tokio::sync::Notify>>,
+    ) -> Arc<Session> {
         Session::new_with_opts(
             root.join(name),
             SessionOptions {
@@ -550,6 +653,7 @@ pub(in crate::engine) mod tests {
                 }),
                 listen: None,
                 concurrent_init_limit: Some(slots),
+                check_ended,
                 ..Default::default()
             },
         )
@@ -692,6 +796,140 @@ pub(in crate::engine) mod tests {
         assert_eq!(checking(&engine, &sessions), ["large"]);
         for s in [&sessions.air, &sessions.intake].into_iter().flatten() {
             s.stop().await;
+        }
+    }
+
+    /// A check that ends passes its place on at once, and never takes more than there are: a long
+    /// list is checked to its end after a single look at the queue. (With a look a second it took
+    /// as many seconds as there are places in the list.)
+    #[tokio::test]
+    async fn a_check_that_ends_starts_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let engine = offline(root);
+        let sh = engine.shared.clone();
+        let told = Some(sh.check_ended.clone());
+        let session = session_that_tells(root, "session-intake", 2, told).await;
+        let sessions = Sessions { air: None, intake: Some(session.clone()) };
+        sh.view.lock().sessions = sessions.clone();
+        {
+            let mut store = sh.store.lock();
+            store.settings.behaviour.max_checking = 2;
+            store.settings.max_active_downloads = 100;
+        }
+        for id in 0..30 {
+            let seed = listed(&engine, root, Kind::Intake, &format!("d{id}"), id);
+            let _guard = sh.op_lock.lock().await;
+            sh.attach(&session, &seed, Vec::new(), false).await;
+        }
+        let next = tokio::spawn({
+            let sh = sh.clone();
+            async move { sh.pass_checks_on().await }
+        });
+        tick(&engine, &sessions).await;
+        let end = Instant::now() + Duration::from_secs(60);
+        while session.with_torrents(|all| all.filter(|(_, t)| waits_for_check(t) || t.is_checking()).count()) > 0 {
+            assert!(checking(&engine, &sessions).len() <= 2);
+            assert!(Instant::now() < end, "the line stands");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sh.shutdown.cancel();
+        next.await.unwrap();
+        session.stop().await;
+    }
+
+    /// Issue #62: while downloads of a drive wait to be opened at a start, a check that reads every
+    /// piece does not begin there. A sample does, and one the user asks for, and any on another
+    /// drive.
+    #[tokio::test]
+    async fn a_full_check_makes_way_for_the_start_of_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let engine = offline(root);
+        let sh = engine.shared.clone();
+        let sessions = two_sessions(&engine, root, 4).await;
+        let drives = [root.join("in"), root.join("air")];
+        crate::disk::MORE_DRIVES.lock().extend(drives.clone());
+        let full = listed(&engine, root, Kind::Intake, "full", 1);
+        let short = listed(&engine, root, Kind::Intake, "short", 2);
+        let asked = listed(&engine, root, Kind::Intake, "asked", 3);
+        let waits = listed(&engine, root, Kind::Intake, "waits", 4);
+        let other = listed(&engine, root, Kind::Air, "other", 5);
+        sh.wait_for_load([waits.info_hash.clone()].into());
+        {
+            let _guard = sh.op_lock.lock().await;
+            for seed in [&full, &short, &asked, &other] {
+                sh.attach(sessions.get(seed.kind).unwrap(), seed, Vec::new(), false).await;
+            }
+            sh.has_fastresume.lock().insert(short.info_hash.clone());
+            sh.check_first.lock().insert(asked.info_hash.clone());
+        }
+        for _ in 0..2 {
+            tick(&engine, &sessions).await;
+            assert_eq!(checking(&engine, &sessions), ["asked", "other", "short"]);
+        }
+        assert_eq!(state(&engine, &full), SeedState::CheckWaiting);
+        sh.loaded(&waits.info_hash);
+        tick(&engine, &sessions).await;
+        assert_eq!(checking(&engine, &sessions), ["asked", "full", "other", "short"]);
+        crate::disk::MORE_DRIVES.lock().retain(|d| !drives.contains(d));
+        stop(&sessions).await;
+    }
+
+    /// Issue #62: a complete download with a saved bitfield, and a chosen file of it was cut short. The
+    /// check that expected to read nothing finds that all of it is to be read. It does not begin with
+    /// that on the spot: the download goes back into the line, as a full check, and waits while its
+    /// drive opens the list. So does one that is paused and was to be checked all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_check_that_becomes_a_full_one_waits_for_its_turn() {
+        for paused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let engine = offline(root);
+            let sh = engine.shared.clone();
+            let session = session_with_slots(root, "session-intake", 2).await;
+            let sessions = Sessions { air: None, intake: Some(session.clone()) };
+            sh.view.lock().sessions = sessions.clone();
+            sh.store.lock().settings.behaviour.verify_on_upload = true;
+            let data = noise(1, 3 * PIECE);
+            let seed = listed_real(&engine, root, "cut", &[("a.bin", data.clone())], 1).await;
+            put_file(&engine, &seed, "a.bin", &data[..data.len() - 1]);
+            {
+                let mut store = sh.store.lock();
+                let seed = store.find_mut(&seed.info_hash).unwrap();
+                seed.finished_unix = Some(5);
+                seed.set_pause_reason(paused.then_some(PauseReason::Manual));
+            }
+            let seed = sh.seed(&seed.info_hash).unwrap();
+            let id = Id20::from_str(&seed.info_hash).unwrap();
+            session.store_fastresume(id, Box::new([0xE0])).await.unwrap();
+            let waits = listed(&engine, root, Kind::Intake, "waits", 9);
+            sh.wait_for_load([waits.info_hash.clone()].into());
+            {
+                let _guard = sh.op_lock.lock().await;
+                sh.attach(&session, &seed, Vec::new(), false).await;
+            }
+            if paused {
+                sh.paused_checks.lock().insert(seed.info_hash.clone());
+            }
+            let handle = torrent_handle(Some(&session), &seed.info_hash).unwrap();
+            for _ in 0..2000 {
+                if handle.needs_full_check() && !handle.is_checking() {
+                    break;
+                }
+                tick(&engine, &sessions).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..5 {
+                tick(&engine, &sessions).await;
+                assert!(handle.needs_full_check() && !handle.is_checking(), "paused {paused}");
+                assert_eq!(handle.stats().progress_bytes, 0, "nothing of it is read");
+            }
+            sh.loaded(&waits.info_hash);
+            tick(&engine, &sessions).await;
+            assert_eq!(pieces_after_check(&sessions, &seed).await, [true, true, false]);
+            assert_eq!(handle.is_paused(), paused);
+            stop(&sessions).await;
         }
     }
 
@@ -1067,6 +1305,15 @@ pub(in crate::engine) mod tests {
             }
             tick(&engine, &sessions).await;
         }
+        // It was to read nothing, and goes back into the line to be read (issue #62).
+        let handle = torrent_handle(sessions.get(Kind::Intake), &late.info_hash).unwrap();
+        for _ in 0..2000 {
+            if handle.needs_full_check() && !handle.is_checking() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tick(&engine, &sessions).await;
         assert_eq!(pieces_after_check(&sessions, &late).await, [true; 3]);
         stop(&sessions).await;
     }

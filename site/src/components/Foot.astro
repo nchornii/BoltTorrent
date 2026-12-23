@@ -1,0 +1,30 @@
+---
+import Langs from './Langs.astro';
+import { wordmark } from '../data/letters';
+import { sheets, site } from '../data/site';
+const path = Astro.url.pathname;
+---
+<footer class="foot">
+  <div class="cols">
+    <nav class="foot-index" aria-label="All sheets">
+      {sheets.map((s) => <a href={s.href} aria-current={path === s.href ? 'page' : undefined}><b>{s.t}</b><span>{s.d}</span><i data-have={s.href} aria-hidden="true"></i></a>)}
+      <div id="foot-have" data-live><b></b><p><span></span><button type="button" hidden>Pass a copy on</button></p></div>
+    </nav>
+    <div class="foot-out">
+      <ul>
+        <li><a href={site.repo}>Source on GitHub</a></li>
+        <li><a href={site.links.issues}>Report a problem</a></li>
+        <li><a href={site.links.changelog}>Every change</a></li>
+        <li><a href={site.links.licence}>GPL-3.0-or-later</a></li>
+      </ul>
+      <Langs />
+      <p class="note" data-live id="sign-note">The bolt holds the name together. <br />Pull it out if you don’t believe it.</p>
+    </div>
+  </div>
+  <div class="sign" id="sign">
+    <svg viewBox={wordmark.viewBox} role="group" aria-label="BoltTorrent">
+      {[...wordmark.left, ...wordmark.right].map((d) => <path class="letter" d={d} />)}
+      <g class="pull" tabindex="0" role="button" aria-pressed="false" aria-label="The bolt of the name. Pull it out"><rect x="250" y="-8" width="98" height="118" fill="transparent" /><path d={wordmark.bolt} /></g>
+    </svg>
+  </div>
+</footer>

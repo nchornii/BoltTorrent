@@ -5,16 +5,15 @@
 
 use std::{
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use gpui_kit::{App, Context, Entity, Window};
 
 use crate::{
     api::{Snapshot, StateName, Torrent},
     format,
-    i18n::{L, Lang, lang},
+    i18n::{L, Lf},
     model::{AppModel, Gate, SettingsSection, ToastRun, ToastTone},
     shell::Task,
 };
@@ -23,6 +22,8 @@ use crate::{
 #[derive(Clone)]
 pub struct Confirm {
     pub title: String,
+    /// The torrent it is about, under the title.
+    pub about: Option<String>,
     pub text: String,
     pub ok: String,
     pub danger: bool,
@@ -106,21 +107,25 @@ pub fn pause_in(m: &mut AppModel, paused: bool, cx: &mut Context<AppModel>) {
         } else {
             L(
                 "Couldn't resume the session",
-                "Не удалось возобновить сессию",
+                "Не удалось продолжить сессию",
             )
         };
         let task = m.act(what, call, cx);
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<AppModel>, cx: &mut gpui_kit::AsyncApp| {
                 let Some(n) = task.await else { return };
-                let text = match (lang(), paused) {
-                    (Lang::En, true) => format!("Session paused: {n} stopped"),
-                    (Lang::En, false) => format!("Session resumed: {n} started again"),
-                    (Lang::Ru, true) => format!("Сессия на паузе: остановлено {n}"),
-                    (Lang::Ru, false) => format!("Сессия продолжена: снова запущено {n}"),
+                let text = match paused {
+                    true => Lf!(
+                        "Session paused: {n} stopped",
+                        "Сессия на паузе: остановлено {n}",
+                    ),
+                    false => Lf!(
+                        "Session resumed: {n} started again",
+                        "Сессия продолжена: снова запущено {n}",
+                    ),
                 };
                 let _ = this.update(cx, |m, cx| {
-                    m.toast(text, ToastTone::Ok, None, None, cx);
+                    m.say(text, ToastTone::Ok, cx);
                 });
             },
         )
@@ -150,15 +155,13 @@ pub fn lock_in(m: &mut AppModel, cx: &mut Context<AppModel>) {
             set_locked(m, true, cx);
         } else {
             m.open_settings(true, Some(SettingsSection::General), cx);
-            m.toast(
+            m.say(
                 L(
                     "Set a password for the lock first",
                     "Сначала задайте пароль для блокировки",
                 )
                 .to_owned(),
                 ToastTone::Info,
-                None,
-                None,
                 cx,
             );
         }
@@ -271,7 +274,8 @@ pub fn leave(m: &mut AppModel, cx: &mut Context<AppModel>) {
 /// The question before quitting while files are being moved or deleted.
 fn exit_after_moves(run: ToastRun) -> Confirm {
     Confirm {
-        title: L("Quit BoltTorrent?", "Закрыть BoltTorrent?").to_owned(),
+        about: None,
+        title: L("Quit BoltTorrent?", "Выйти из BoltTorrent?").to_owned(),
         text: L(
             "Files are being moved or deleted now. BoltTorrent will close by itself when that is done.",
             "Сейчас переносятся или удаляются файлы. BoltTorrent закроется сам, когда закончит.",
@@ -287,17 +291,15 @@ fn exit_after_moves(run: ToastRun) -> Confirm {
 /// The question before quitting with `n` torrents active.
 pub fn exit_question(n: usize, run: ToastRun) -> Confirm {
     Confirm {
-        title: L("Quit BoltTorrent?", "Закрыть BoltTorrent?").to_owned(),
-        text: match lang() {
-            Lang::En => format!(
-                "Torrents active now: {n}. Downloads and seeding stop until BoltTorrent starts again."
-            ),
-            Lang::Ru => format!(
-                "Сейчас работают раздачи: {n}. Загрузка и раздача остановятся до следующего запуска."
-            ),
-        },
+        about: None,
+        title: L("Quit BoltTorrent?", "Выйти из BoltTorrent?").to_owned(),
+        text: Lf!(
+            "Torrents active now: {n}. Downloads and seeding stop until BoltTorrent starts again.",
+            "Сейчас работают раздачи: {n}. Загрузка и раздача остановятся до следующего запуска.",
+        ),
         ok: L("Quit", "Выйти").to_owned(),
-        danger: true,
+        // Nothing is lost by it.
+        danger: false,
         run,
         other: None,
     }
@@ -329,15 +331,12 @@ pub fn quit<V: 'static>(model: &Entity<AppModel>, cx: &mut Context<V>) {
 /// The question before checking files again, when the option asks for it; `go` checks.
 pub fn recheck_question(n: usize, go: ToastRun) -> Confirm {
     Confirm {
+        about: None,
         title: L("Check the files again?", "Проверить файлы заново?").to_owned(),
-        text: match lang() {
-            Lang::En => format!(
-                "Torrents to check: {n}. Every piece is read and verified; a download stops while it is checked."
-            ),
-            Lang::Ru => format!(
-                "Раздач к проверке: {n}. Каждый кусок будет прочитан и сверен; загрузка на это время встанет."
-            ),
-        },
+        text: Lf!(
+            "Torrents to check: {n}. Every piece is read and verified; a download stops while it is checked.",
+            "Раздач к проверке: {n}. Каждый кусок будет прочитан и сверен; загрузка на это время встанет.",
+        ),
         ok: L("Check", "Проверить").to_owned(),
         danger: false,
         run: go,
@@ -357,18 +356,12 @@ pub fn title_text(m: &AppModel) -> String {
     }
     let on = m.app.as_ref().is_some_and(|a| a.behaviour.speed_in_title);
     match (&m.snap, on) {
-        (Some(s), true) => match lang() {
-            Lang::En => format!(
-                "[D: {}, U: {}] BoltTorrent",
-                format::speed(s.down_bps),
-                format::speed(s.up_bps)
-            ),
-            Lang::Ru => format!(
-                "[П: {}, О: {}] BoltTorrent",
-                format::speed(s.down_bps),
-                format::speed(s.up_bps)
-            ),
-        },
+        (Some(s), true) => Lf!(
+            "[D: {speed}, U: {speed2}] BoltTorrent",
+            "[П: {speed}, О: {speed2}] BoltTorrent",
+            speed = format::speed(s.down_bps),
+            speed2 = format::speed(s.up_bps),
+        ),
         _ => "BoltTorrent".to_owned(),
     }
 }
@@ -417,6 +410,8 @@ pub fn tells_news(old: &Snapshot, new: &Snapshot) -> bool {
         || old.link != new.link
         || old.intake_link != new.intake_link
         || old.notice != new.notice
+        || old.parts_gone != new.parts_gone
+        || old.air_question != new.air_question
         || old.torrents.len() != new.torrents.len()
         || old.torrents.iter().zip(&new.torrents).any(|(a, b)| {
             a.info_hash != b.info_hash
@@ -428,6 +423,7 @@ pub fn tells_news(old: &Snapshot, new: &Snapshot) -> bool {
                 || a.error != b.error
                 || a.share != b.share
                 || a.forced != b.forced
+                || a.queue_pos != b.queue_pos
                 || a.super_seeding != b.super_seeding
                 || a.sequential != b.sequential
                 || a.first_last_pieces != b.first_last_pieces

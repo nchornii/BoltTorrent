@@ -1,14 +1,14 @@
 //! The toolbar (`.t-tool`, 48 px): «Добавить торрент», the user's buttons (`layout::Tool`; a
 //! right click on the toolbar chooses them), the search box (Ctrl+F) with the conditions it
-//! understands, the table's view, the speed limits, Settings. The buttons that act on torrents
-//! wake up with the selection. Where the words do not fit the buttons keep their icons, and
-//! those that still do not fit wait under «⋯».
+//! understands, the speed limits, Settings. How the table looks is in «Вид» and in the menu of its
+//! header. The buttons that act on torrents wake up with the selection. Where the words do not fit
+//! the buttons keep their icons, and those that still do not fit wait under «⋯».
 
-use crate::theme::KeyStop as _;
+use crate::theme::{KeyStop as _, Words as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, prelude::FluentBuilder as _,
     px,
 };
@@ -16,10 +16,9 @@ use gpui_kit::{
 use crate::{
     api::SpeedMode,
     format::speed,
-    appearance::Density,
-    i18n::{L, Lang, lang},
-    layout::{RowOpen, Tool},
-    model::{Gate, SettingsSection, UiEvent},
+    i18n::{L, lang},
+    layout::Tool,
+    model::{Gate, UiEvent},
     prefs::Look,
     theme::{self, Palette},
     views::list::{SearchEscape, actions as row_actions, menu::{RowAct, playable}, query},
@@ -31,7 +30,6 @@ use super::{
 };
 
 const LIMITS_PROBE: &str = "cl-limits";
-const VIEW_PROBE: &str = "cl-view";
 const FIND_PROBE: &str = "cl-find-help";
 const MORE_PROBE: &str = "cl-more";
 
@@ -109,97 +107,6 @@ impl ClassicView {
         };
         let at = point(b.right(), b.bottom() + px(4.));
         self.popup_at(at, Some(Anchor::TopRight), tag, items, window, cx);
-    }
-
-    /// How the table looks and what a double click does.
-    fn press_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.put_away(pop::VIEW, window, cx) {
-            return;
-        }
-        let l = self.layout(cx);
-        let density = self.model.read(cx).prefs.appearance.density;
-        let heights = Density::ALL
-            .into_iter()
-            .map(|d| {
-                let name = match d {
-                    Density::Compact => L("Compact", "Тесно"),
-                    Density::Normal => L("Normal", "Обычно"),
-                    Density::Comfortable => L("Roomy", "Просторно"),
-                };
-                Pop::check(name, density == d, false, move |this, _, cx| {
-                    this.model.update(cx, |m, cx| {
-                        let mut a = m.prefs.appearance.clone();
-                        a.density = d;
-                        m.set_appearance(a, cx);
-                    });
-                })
-            })
-            .collect();
-        let opens = |done: bool| {
-            let now = if done { l.open_done } else { l.open_active };
-            RowOpen::ALL.into_iter().map(move |o| {
-                Pop::check(o.name(), now == o, false, move |this, _, cx| {
-                    this.edit_layout(cx, |l| {
-                        if done {
-                            l.open_done = o
-                        } else {
-                            l.open_active = o
-                        }
-                    })
-                })
-            })
-        };
-        let mut click = vec![Pop::Title(L("While it downloads", "Пока качается"))];
-        click.extend(opens(false));
-        click.push(Pop::Sep);
-        click.push(Pop::Title(L("Once it is complete", "Когда скачано")));
-        click.extend(opens(true));
-        let items = vec![
-            self.group_pop(cx),
-            Pop::sub(L("Columns", "Колонки"), "columns-3", {
-                let mut v = self.column_pops(cx);
-                v.push(self.wide_pop(cx));
-                v
-            }),
-            Pop::sub(L("Row height", "Высота строк"), "ruler", heights),
-            Pop::sub(L("Double click", "Двойной щелчок"), "hand", click),
-            Pop::Sep,
-            Pop::check(
-                L("Stripes", "Полосы через строку"),
-                l.stripes,
-                false,
-                |this, _, cx| this.edit_layout(cx, |l| l.stripes = !l.stripes),
-            ),
-            Pop::check(
-                L("Names coloured by state", "Цвет названия по статусу"),
-                l.tint,
-                false,
-                |this, _, cx| this.edit_layout(cx, |l| l.tint = !l.tint),
-            ),
-            Pop::check(
-                L("Hide empty filters", "Прятать пустые фильтры"),
-                l.hide_empty,
-                false,
-                |this, _, cx| this.edit_layout(cx, |l| l.hide_empty = !l.hide_empty),
-            ),
-            Pop::check(
-                L("Speed graph in the sidebar", "График скорости сбоку"),
-                l.speed_card,
-                false,
-                |this, _, cx| this.edit_layout(cx, |l| l.speed_card = !l.speed_card),
-            ),
-            Pop::Sep,
-            Pop::item(
-                L("Layout settings…", "Настроить раскладку…"),
-                Some("layout-dashboard"),
-                |this, _, cx| {
-                    this.model.update(cx, |m, cx| {
-                        m.open_settings(true, Some(SettingsSection::Layout), cx)
-                    });
-                },
-            ),
-        ];
-        self.hang(VIEW_PROBE, pop::VIEW, items, window, cx);
     }
 
     /// The conditions the search box understands, each put into it by a click.
@@ -314,31 +221,35 @@ impl ClassicView {
             on: false,
         };
         match t {
-            // It adds any link in the clipboard, a magnet one or not.
+            // It takes any link from the clipboard, a magnet one or not; with none there it opens
+            // the page that asks for one.
             Tool::Link => f(
                 "link",
                 L("Link", "Ссылка"),
                 key(
-                    L(
-                        "Add the links from the clipboard; several open “Add links”",
-                        "Добавить ссылки из буфера обмена; несколько — в «Добавить ссылки»",
-                    ),
-                    "Ctrl+Shift+O",
+                    L("Add the link you copied", "Добавить скопированную ссылку"),
+                    "Ctrl+V",
                 ),
                 true,
             ),
             Tool::Create => f(
                 "file-plus",
-                L("Create torrent", "Создать торрент"),
-                key(L("Create a .torrent", "Создать .torrent"), "Ctrl+N"),
+                L("Share", "Поделиться"),
+                key(
+                    L(
+                        "Share your own folder or file: by a link, or as a .torrent",
+                        "Поделиться своей папкой или файлом: ссылкой или файлом .torrent",
+                    ),
+                    "Ctrl+Shift+N",
+                ),
                 true,
             ),
             Tool::Search => f(
                 "telescope",
-                L("Search torrents", "Поиск торрентов"),
+                L("Find torrents", "Найти торрент"),
                 L(
-                    "Search for torrents through plugins and indexers",
-                    "Искать торренты через плагины и индексаторы",
+                    "In the Internet Archive and on the sites you add",
+                    "В Архиве Интернета и на сайтах, которые вы добавите",
                 )
                 .to_owned(),
                 true,
@@ -351,8 +262,8 @@ impl ClassicView {
             ),
             Tool::Start => f(
                 "play",
-                L("Start", "Старт"),
-                L("Resume the selected torrents", "Запустить выбранные раздачи").to_owned(),
+                L("Resume", "Продолжить"),
+                L("Resume the selected torrents", "Продолжить выбранные раздачи").to_owned(),
                 can_start,
             ),
             Tool::Pause => f(
@@ -363,9 +274,9 @@ impl ClassicView {
             ),
             Tool::Remove => f(
                 "trash",
-                L("Remove", "Удалить"),
+                L("Remove…", "Убрать…"),
                 key(
-                    L("Remove the selected torrents", "Удалить выбранные раздачи"),
+                    L("Remove the selected torrents", "Убрать выбранные раздачи"),
                     "Del",
                 ),
                 any,
@@ -428,14 +339,14 @@ impl ClassicView {
                     on,
                     ..f(
                         "feather",
-                        L("Quiet upload", "Тихая отдача"),
+                        L("Quiet mode", "Тихий режим"),
                         key(
                             if on {
-                                L("Quiet upload is on", "Тихая отдача включена")
+                                L("Quiet mode is on", "Тихий режим включён")
                             } else {
                                 L(
-                                    "Quiet upload: leave the line to others",
-                                    "Тихая отдача: уступить канал другим",
+                                    "Quiet mode: leave the line to others",
+                                    "Тихий режим: уступить канал другим",
                                 )
                             },
                             "Ctrl+Shift+Q",
@@ -455,8 +366,8 @@ impl ClassicView {
             },
             Tool::Journal => f(
                 "history",
-                L("Event journal", "Журнал событий"),
-                key(L("Event journal", "Журнал событий"), "Ctrl+Shift+E"),
+                L("Event log", "Журнал событий"),
+                key(L("Event log", "Журнал событий"), "Ctrl+Shift+E"),
                 true,
             ),
             Tool::Mini => f(
@@ -537,7 +448,8 @@ impl ClassicView {
                 tool_button(tool_id(t), kind, face.icon, label, face.enabled, p)
                     .debug_selector(move || tool_id(t).to_owned())
                     .when(face.on, |d| d.text_color(p.amber))
-                    .tooltip(tip(face.hint))
+                    // A hint would lie over the menu that a right click opened here.
+                    .when(self.row_menu.is_none(), |d| d.tooltip(tip(face.hint)))
                     .when(face.enabled, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             this.run_tool(t, window, cx)
@@ -602,6 +514,14 @@ fn placeholder() -> &'static str {
 const FIND_KEY: &str = "Ctrl+F";
 
 impl ClassicView {
+    /// From the filter box to what it found: Enter or ↓.
+    fn enter_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rows.is_empty() {
+            self.select_at(0, false, cx);
+            window.focus(&self.table_focus, cx);
+        }
+    }
+
     /// The filter box's state and its wiring to `AppModel::search`, made on the first draw.
     fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(s) = &self.search {
@@ -624,9 +544,8 @@ impl ClassicView {
                             m.set_search(v, cx)
                         }
                     });
-                } else if matches!(ev, InputEvent::PressEnter { .. }) && !this.rows.is_empty() {
-                    this.select_at(0, false, cx);
-                    window.focus(&this.table_focus, cx);
+                } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.enter_rows(window, cx);
                 }
             }),
         );
@@ -668,6 +587,12 @@ impl ClassicView {
                 UiEvent::RowMenu(..) => {}
             },
         ));
+        // Alt+Tab: Alt comes up in another window.
+        self.subs.push(cx.observe_window_activation(window, |this, window, _| {
+            if !window.is_window_active() {
+                this.alt.forget();
+            }
+        }));
         self.search = Some(state.clone());
         self.search_lang = Some(lang());
         state
@@ -713,7 +638,7 @@ impl ClassicView {
             .clamp(200., 290.)
             .ceil();
         let lead = if super::title_h() <= 0. { crate::chrome::lead(12., window) } else { 12. };
-        let room = window.viewport_size().width.as_f32() - 12. - lead;
+        let room = crate::chrome::room(window).width.as_f32() - 12. - lead;
         let groups: Vec<Vec<Tool>> = Tool::GROUPS
             .iter()
             .map(|g| g.iter().copied().filter(|t| l.has_tool(*t)).collect::<Vec<_>>())
@@ -741,10 +666,20 @@ impl ClassicView {
                 .map(|g| SEP_W + g.iter().map(|x| x.1 + TOOL_GAP).sum::<f32>())
                 .sum()
         };
-        // After the buttons: the box, the view, the limits and Settings.
-        let rest = find_need + limits_w + 2. * 32. + 4. * TOOL_GAP;
+        // After the buttons: the box, the limits and Settings.
+        let rest = find_need + limits_w + 32. + 3. * TOOL_GAP;
+        // A Mac's window has no bar over this one: a newer version lights up here.
+        let pill = if super::title_h() <= 0. {
+            crate::views::update::button::widths(&self.model.read(cx).update_say(), window)
+        } else {
+            [0.; 2]
+        };
+        let rest = rest + if pill[1] > 0. { pill[1] + TOOL_GAP } else { 0. };
         let (full, short) = (sized(true, window), sized(false, window));
-        let words = l.labels && word(window, add_words) + width(&full) + rest <= room;
+        // What the words leave of the bar, the box at its least. Each word is drawn up to a pixel
+        // wider than it is measured.
+        let spare = room - word(window, add_words) - width(&full) - rest - 8.;
+        let words = l.labels && spare >= 0.;
         let add_w = match (l.labels, words) {
             (false, _) => 32.,
             (true, true) => word(window, add_words),
@@ -758,7 +693,10 @@ impl ClassicView {
         } else {
             fitting(&sizes, free - 32. - TOOL_GAP)
         };
-        let find_w = if words { (find_need + 40.).min(290.) } else { find_need };
+        // Its word takes only what nobody else wants.
+        let pill_word = words && spare >= pill[0] - pill[1];
+        let spare = if pill_word { spare - (pill[0] - pill[1]) } else { spare };
+        let find_w = if words { (find_need + spare.min(40.)).min(290.) } else { find_need };
 
         let add = tool_button(
             "cl-add",
@@ -842,21 +780,25 @@ impl ClassicView {
             );
         }
 
+        let update = (super::title_h() <= 0.)
+            .then(|| {
+                let model = self.model.clone();
+                self.update.draw(&model, pill_word, &p, window, cx)
+            })
+            .flatten();
+
         // The filter box.
         let state = self.ensure_search(window, cx);
         let focused = state.focus_handle(cx).is_focused(window);
         let empty = state.read(cx).value().trim().is_empty();
         let (chip_hover, chip_ink) = (p.raise_2, p.text);
         let help = div()
-            .id("cl-find-help")
-            .debug_selector(|| "cl-find-help".to_owned())
+            .named("cl-find-help")
             .relative()
             .flex_shrink_0()
             .size(px(22.))
             .rounded(theme::r(5.))
-            .flex()
-            .items_center()
-            .justify_center()
+            .middle()
             .cursor_pointer()
             .hover(move |s| s.bg(chip_hover).text_color(chip_ink))
             .child(probe(self.probes.clone(), FIND_PROBE))
@@ -873,6 +815,28 @@ impl ClassicView {
                 window.prevent_default();
             })
             .on_click(cx.listener(|this, _, window, cx| this.press_find_help(window, cx)));
+        // What is typed goes, and the box is ready for other words.
+        let typed = state.clone();
+        let clear = div()
+            .named("cl-find-clear")
+            .flex_shrink_0()
+            .size(px(22.))
+            .mr(px(-6.))
+            .rounded(theme::r(5.))
+            .middle()
+            .cursor_pointer()
+            .hover(move |s| s.bg(chip_hover).text_color(chip_ink))
+            .child(theme::svg_icon_inherit("x", 12.))
+            .tooltip(tip(L("Clear (Esc)", "Очистить (Esc)")))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.model
+                    .update(cx, |m, cx| m.set_search(String::new(), cx));
+                typed.update(cx, |s, cx| s.focus(window, cx));
+            }));
         let field = state.clone();
         let find = div()
             .id("cl-find")
@@ -881,6 +845,12 @@ impl ClassicView {
                 this.model
                     .update(cx, |m, cx| m.set_search(String::new(), cx));
                 window.focus(&this.table_focus, cx);
+            }))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "down" && !e.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    this.enter_rows(window, cx);
+                }
             }))
             // The whole box is the field: a press on its icon, its key hint or its padding
             // puts the caret in it too (a press on the text places the caret itself).
@@ -892,7 +862,7 @@ impl ClassicView {
                 // The layout's root would hand the keys to the table otherwise.
                 window.prevent_default();
             })
-            .ml_auto()
+            .when(update.is_none(), |d| d.ml_auto())
             .flex_shrink_0()
             .w(px(find_w))
             .h(theme::ctl(32.))
@@ -900,15 +870,13 @@ impl ClassicView {
             .bg(tk.card)
             .border_1()
             .border_color(if focused { p.text_3 } else { p.line })
-            .flex()
-            .items_center()
-            .gap(px(8.))
+            .row(8.)
             .pl(px(10.))
             .pr(px(4.))
             .text_color(p.text_3)
             .child(theme::svg_icon_inherit("search", 16.))
             .child(
-                div().flex_1().min_w_0().text_color(p.text).child(
+                div().rest().text_color(p.text).child(
                     Input::new(&state)
                         .appearance(false)
                         .bordered(false)
@@ -918,6 +886,7 @@ impl ClassicView {
                 ),
             )
             .when(!focused && empty, |d| d.child(kbd(&crate::keys::shown(FIND_KEY), &p)))
+            .when(!empty, |d| d.child(clear))
             .child(help);
 
         // The speed limits; a click opens their menu.
@@ -932,6 +901,7 @@ impl ClassicView {
         };
         let limits = div()
             .id("cl-limits")
+            .debug_selector(|| "cl-limits".into())
             .relative()
             .flex_shrink_0()
             .h(theme::ctl(32.))
@@ -942,9 +912,7 @@ impl ClassicView {
             } else {
                 p.line_2
             })
-            .flex()
-            .items_center()
-            .gap(px(10.))
+            .row(10.)
             .px(px(10.))
             .text_color(p.text_2)
             .cursor_pointer()
@@ -955,28 +923,26 @@ impl ClassicView {
             .child(probe(self.probes.clone(), LIMITS_PROBE))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .row(4.)
                     .child(theme::svg_icon_inherit("arrow-down", 12.))
                     .child(value(down_l, p.text)),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
+                    .row(4.)
                     .child(theme::svg_icon_inherit("arrow-up", 12.))
                     .child(value(up_l, if quiet { p.amber } else { p.text })),
             )
             .when(!open, |d| {
-                d.tooltip(tip(match (quiet, lang()) {
-                    (true, Lang::En) => "Quiet upload is on. Click to change the speed limits",
-                    (true, Lang::Ru) => {
-                        "Включена тихая отдача. Нажмите, чтобы сменить пределы скорости"
-                    }
-                    (false, Lang::En) => "Speed limits: click to change them",
-                    (false, Lang::Ru) => "Пределы скорости: нажмите, чтобы сменить",
+                d.tooltip(tip(match quiet {
+                    true => L(
+                        "Quiet mode is on. Click to change the speed limits",
+                        "Включён тихий режим. Нажмите, чтобы сменить пределы скорости",
+                    ),
+                    false => L(
+                        "Speed limits: click to change them",
+                        "Пределы скорости: нажмите, чтобы сменить",
+                    ),
                 }))
             })
             // The menu opens on the press, so a second press can put it away.
@@ -994,34 +960,18 @@ impl ClassicView {
             }));
 
         let settings_btn = tool_button("cl-settings", Btn::Icon, "settings", None, true, &p)
+            .debug_selector(|| "cl-settings".to_owned())
             .tooltip(tip(L("Settings (Ctrl+,)", "Настройки (Ctrl+,)")))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model
                     .update(cx, |m, cx| m.open_settings(true, None, cx));
             }));
 
-        let view = div()
-            .relative()
-            .flex_shrink_0()
-            .child(probe(self.probes.clone(), VIEW_PROBE))
-            .child(
-                tool_button("cl-view", Btn::Icon, "table-2", None, true, &p)
-                    .debug_selector(|| "cl-view".to_owned())
-                    .when(!self.menu_is(pop::VIEW), |d| {
-                        d.tooltip(tip(L(
-                            "The table's view: groups, columns, row height",
-                            "Вид таблицы: группы, колонки, высота строк",
-                        )))
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.press_view(window, cx))),
-            );
-
         // On a Mac the toolbar is the window's title bar (Classic has no bar of its own there):
         // the window's buttons sit at its left end and its empty places move the window.
         let titled = super::title_h() <= 0.;
         div()
-            .id("cl-toolbar")
-            .debug_selector(|| "cl-toolbar".to_owned())
+            .named("cl-toolbar")
             // A right click chooses the buttons, as in other programs' toolbars.
             .on_mouse_down(
                 MouseButton::Right,
@@ -1032,9 +982,7 @@ impl ClassicView {
             .when(titled, |d| d.map(|d| crate::chrome::drag(d, window, cx)))
             .h(px(tool_h()))
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.))
+            .row(6.)
             .pl(px(if titled { crate::chrome::lead(12., window) } else { 12. }))
             .pr(px(12.))
             .bg(p.bg_2)
@@ -1042,8 +990,8 @@ impl ClassicView {
             .border_color(p.line)
             .child(add)
             .children(tools)
+            .children(update.map(|pill| div().ml_auto().child(pill)))
             .child(find)
-            .child(view)
             .child(limits)
             .child(settings_btn)
             .into_any_element()

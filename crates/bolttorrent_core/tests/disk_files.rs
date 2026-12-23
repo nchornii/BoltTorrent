@@ -119,7 +119,7 @@ fn allocated(path: &Path) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn allocated(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).unwrap().blocks() * 512
@@ -281,7 +281,7 @@ async fn finished_files_are_free_for_other_programs() {
 }
 
 /// A finished download whose files were deleted or moved by hand while BoltTorrent was closed
-/// says so and leaves the disk alone. Only a check the user asks for downloads them again.
+/// says so and leaves the disk alone, a check too. Only the user's word downloads them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finished_files_deleted_by_hand_are_not_downloaded_again() {
     init_logs();
@@ -328,8 +328,12 @@ async fn finished_files_deleted_by_hand_are_not_downloaded_again() {
     assert_eq!(row(&engine, &a.hash).downloaded_bytes, before);
     assert!(row(&engine, &a.hash).finished_unix.is_some());
 
-    engine.recheck(&a.hash).await.unwrap();
-    wait_until("downloaded once more after a check", 30, || {
+    let refused = engine.recheck(&a.hash).await.unwrap_err();
+    assert!(refused.to_string().contains("The files are not in"), "{refused:#}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!files[0].exists(), "a check downloads nothing");
+    engine.download_again(&a.hash).await.unwrap();
+    wait_until("downloaded once more, as asked", 30, || {
         files[0].exists() && row(&engine, &a.hash).state == SeedState::Seeding
     })
     .await;
@@ -400,6 +404,39 @@ async fn a_torrent_with_names_windows_refuses_downloads() {
     let refused = engine.add(&torrent, &t.parent).await.unwrap_err();
     assert!(format!("{refused:#}").contains("Unsafe Windows name"), "{refused:#}");
     engine.shutdown().await;
+}
+
+/// A folder named in an old Russian encoding: a list with it in could not be saved.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_whose_name_is_no_text_is_refused_and_the_list_still_saved() {
+    use std::os::unix::ffi::OsStrExt as _;
+    init_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let tracker = FakeTracker::start().await;
+    let files = [("a.bin", 100_000), ("b.bin", 50_000)];
+    let t = make_multi(tmp.path(), "Show", &files, 64 * 1024, &tracker).await;
+    let odd = tmp.path().join(std::ffi::OsStr::from_bytes(b"\xd4\xe8\xeb\xfc\xec\xfb"));
+    std::fs::create_dir(&odd).unwrap();
+    for (name, _) in files {
+        std::fs::copy(t.parent.join("Show").join(name), odd.join(name)).unwrap();
+    }
+    let cfg = test_config(tmp.path());
+    let engine = started(&cfg).await;
+    let refused = |e: anyhow::Error| assert!(format!("{e:#}").contains("is not in UTF-8"), "{e:#}");
+    let new = || intake(Source::File(t.torrent.clone()), odd.clone());
+    refused(engine.add_request(new()).await.unwrap_err());
+    refused(engine.add(&t.torrent, &odd).await.unwrap_err());
+    let hash = engine
+        .add_request(intake(Source::File(t.torrent.clone()), t.parent.clone()))
+        .await
+        .unwrap();
+    wait_until("checked", 30, || row(&engine, &hash).finished).await;
+    refused(engine.move_storage(&hash, odd.clone()).await.unwrap_err());
+    assert_eq!(engine.snapshot().torrents.len(), 1);
+    engine.shutdown().await;
+    let list = std::fs::read_to_string(tmp.path().join("bolttorrent-data/seeds.json")).unwrap();
+    assert!(list.contains(&hash), "{list}");
 }
 
 /// A finished download that could not go to the folder for finished ones goes there after a

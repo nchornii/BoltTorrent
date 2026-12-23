@@ -5,9 +5,7 @@
 
 use std::{path::Path, time::Duration};
 
-use crate::rq::{
-    READ_CACHE_DEFAULT_WINDOW, READ_CACHE_MAX_WINDOW, READ_CACHE_MIN_WINDOW, ReadCacheConfig, ReadMode,
-};
+use librqbit::{ReadCacheConfig, ReadMode};
 use serde::{Deserialize, Serialize};
 
 use crate::store::Kind;
@@ -70,10 +68,10 @@ impl Default for Behaviour {
 pub const DEFAULT_READ_CACHE_MIB: u32 = 64;
 /// The most RAM the read cache may be given, MiB.
 pub const MAX_READ_CACHE_MIB: u32 = 4096;
-pub const DEFAULT_LONGEST_READ_KIB: u32 = READ_CACHE_DEFAULT_WINDOW >> 10;
+pub const DEFAULT_LONGEST_READ_KIB: u32 = librqbit::read_cache::DEFAULT_WINDOW >> 10;
 /// The range of the longest read, KiB: 64 KiB to 8 MiB.
 pub const LONGEST_READ_KIB: std::ops::RangeInclusive<u32> =
-    (READ_CACHE_MIN_WINDOW >> 10)..=(READ_CACHE_MAX_WINDOW >> 10);
+    (librqbit::read_cache::MIN_WINDOW >> 10)..=(librqbit::read_cache::MAX_WINDOW >> 10);
 
 /// The longest timeout accepted, an hour.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -208,8 +206,8 @@ pub fn mark_of_the_web(file: &Path, _source_url: Option<&str>) -> std::io::Resul
     if read_zone_identifier(file).is_some() {
         return Ok(()); // the user may have opened it already: that is kept in the mark
     }
-    let now = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     // Flags (downloaded, not opened yet), the time, the program, no record in the system's list.
     write_quarantine(file, &format!("0081;{now:08x};BoltTorrent;"))
@@ -266,7 +264,9 @@ pub fn read_zone_identifier(file: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(mark).into_owned())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Linux checks no program for where it came from: it starts only what the user made executable,
+/// and a downloaded file is not. There is nothing to mark.
+#[cfg(target_os = "linux")]
 pub fn mark_of_the_web(_file: &Path, _source_url: Option<&str>) -> std::io::Result<()> {
     Ok(())
 }
@@ -295,7 +295,7 @@ pub(crate) fn copy_zone_identifier(from: &Path, to: &Path) {
     {
         tracing::debug!("No quarantine mark on {}: {e}", to.display());
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     let _ = (from, to);
 }
 

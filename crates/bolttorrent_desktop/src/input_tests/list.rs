@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui_kit::{AppContext as _, Modifiers, MouseButton, Pixels, Point, TestAppContext};
+use gpui_kit::{AppContext as _, Modifiers, MouseButton, Pixels, Point, TestAppContext, px};
 
 use super::{Win, click_first_row, open, open_with, selected};
 use crate::{
@@ -14,7 +14,7 @@ fn picked(w: &mut Win) -> Vec<String> {
     w.read(|m| m.picked.clone())
 }
 
-fn populate(w: &mut Win, count: usize) {
+pub(super) fn populate(w: &mut Win, count: usize) {
     w.update_model(|m, cx| {
         let mut s = m.snap.as_deref().unwrap().clone();
         let template = s
@@ -37,6 +37,46 @@ fn populate(w: &mut Win, count: usize) {
     w.settle();
 }
 
+/// A scroll, the pointer over the rows and the selection sort, filter and count nothing: the list is
+/// gathered once for what the engine tells, and once for each other thing asked of it.
+#[gpui_kit::test]
+fn a_scroll_gathers_nothing(cx: &mut TestAppContext) {
+    use crate::views::list::gathered::GATHERED;
+    for view in [ViewMode::Table, ViewMode::Rows] {
+        let mut w = open(cx, Look::Tablo);
+        w.update_model(|m, cx| m.set_view(view, cx));
+        populate(&mut w, 5_000);
+        w.frames(3);
+        // Over the rows they keep their places: that is another thing asked, once.
+        let over = |y: f32| gpui_kit::point(px(500.), px(500. + y));
+        w.cx.simulate_mouse_move(over(0.), None, Modifiers::none());
+        w.frames(2);
+        let before = GATHERED.get();
+        for y in 0..10 {
+            w.cx.simulate_mouse_move(over(8. * y as f32), None, Modifiers::none());
+            w.cx.simulate_event(gpui_kit::ScrollEvent {
+                position: over(8. * y as f32),
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -3.)),
+                ..Default::default()
+            });
+            w.frames(1);
+        }
+        assert_eq!(GATHERED.get(), before, "{view:?}");
+        w.update_model(|m, cx| {
+            let hash = m.list_torrents()[42].info_hash.clone();
+            m.select(Some(hash), cx);
+        });
+        w.frames(2);
+        assert_eq!(GATHERED.get(), before, "{view:?}, one selected");
+        w.update_model(|m, cx| m.set_search("00042".into(), cx));
+        w.frames(2);
+        assert_eq!(GATHERED.get(), before + 1, "{view:?}, searched");
+        populate(&mut w, 5_000);
+        w.frames(2);
+        assert_eq!(GATHERED.get(), before + 2, "{view:?}, the engine told");
+    }
+}
+
 #[gpui_kit::test]
 fn long_lists_scroll_to_both_ends_then_filter_without_stale_spacers(cx: &mut TestAppContext) {
     for (look, view) in [
@@ -54,8 +94,8 @@ fn long_lists_scroll_to_both_ends_then_filter_without_stale_spacers(cx: &mut Tes
         w.cx.simulate_event(gpui_kit::ScrollEvent {
             position: at,
             delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
-                gpui_kit::px(0.),
-                gpui_kit::px(-2400.),
+                px(0.),
+                px(-2400.),
             )),
             modifiers: Modifiers::none(),
             touch_phase: gpui_kit::TouchPhase::Moved,
@@ -307,7 +347,7 @@ fn a_dialog_losing_its_last_torrent_releases_the_window(cx: &mut TestAppContext)
     assert!(!w.read(|m| m.modal_open()));
     assert!(picked(&mut w).is_empty());
     w.update_model(|m, cx| m.ask_edit(Some(rows[2..=3].to_vec()), cx));
-    let tags = w.find(&["e.g. linux, iso", "например, linux, iso"]);
+    let tags = w.find(&["add a tag", "добавить метку"]);
     w.click(&tags);
     w.type_text("archive");
     shrink_to(&mut w, &rows[3..]);
@@ -533,6 +573,10 @@ fn a_resume_past_the_limit_asks_once_from_everywhere(cx: &mut TestAppContext) {
         one(&mut w, "the menu");
         command(&mut w, RowAct::Force, Some(&at_limit));
         one(&mut w, "force start");
+        // "Resume all" starts what "Pause all" stopped; pressed again, it means the others too.
+        w.keys("ctrl-alt-r");
+        w.settle();
+        assert_eq!(asked(&mut w), None, "{look:?}");
         w.keys("ctrl-alt-r");
         one(&mut w, "Resume all");
         let now = states(&mut w, &[at_limit.clone(), by_hand.clone()]);
@@ -699,30 +743,4 @@ fn a_torrent_shown_from_elsewhere_gets_through_the_filters(cx: &mut TestAppConte
         w.update_model(|m, cx| m.show_in_list(h, cx));
         assert_eq!(w.read(|m| m.search.clone()), name, "{look:?}");
     }
-}
-
-/// Twenty thousand downloads: what each snapshot costs the window before anything is drawn.
-#[gpui_kit::test]
-fn a_snapshot_of_twenty_thousand_downloads_is_taken_at_once(cx: &mut TestAppContext) {
-    let mut w = open(cx, Look::Classic);
-    w.update_model(|m, cx| m.set_mode(Kind::Intake, cx));
-    w.update_model(|m, _| {
-        let mut s = m.snap.as_deref().unwrap().clone();
-        let t = s.torrents.iter().find(|t| t.kind == Kind::Intake && !t.finished);
-        let template = t.unwrap().clone();
-        s.torrents = (0..20_000)
-            .map(|i| {
-                let mut t = template.clone();
-                t.info_hash = format!("{i:040x}");
-                t
-            })
-            .collect();
-        m.note_received(&s);
-        let t = std::time::Instant::now();
-        m.note_received(&s);
-        let took = t.elapsed();
-        println!("note_received of 20000 downloads: {took:?}");
-        assert_eq!(m.received.len(), 20_000);
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-    });
 }

@@ -14,7 +14,10 @@ use std::sync::LazyLock;
 /// The engine's settings on a new install (3 downloads at once, ratio 2.0, no peer caps, …).
 pub(super) fn engine() -> &'static bolttorrent_core::EngineSettings {
     static E: LazyLock<bolttorrent_core::EngineSettings> =
-        LazyLock::new(bolttorrent_core::EngineSettings::default);
+        LazyLock::new(|| bolttorrent_core::EngineSettings {
+            adding: bolttorrent_core::AddingSettings::of_new_list(),
+            ..Default::default()
+        });
     &E
 }
 

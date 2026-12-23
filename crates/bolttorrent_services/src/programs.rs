@@ -183,6 +183,9 @@ pub fn run(template: &str, v: &Values, console: bool) -> std::io::Result<()> {
                 },
         );
     }
+    #[cfg(target_os = "linux")]
+    return crate::linux::start(cmd);
+    #[cfg(not(target_os = "linux"))]
     cmd.spawn().map(drop)
 }
 
@@ -212,11 +215,7 @@ mod tests {
             .collect();
         assert_eq!(told.len(), 1, "{told:?}");
         // the reason and how to rewrite it
-        let how = if cfg!(target_os = "macos") {
-            "BOLTTORRENT_NAME"
-        } else {
-            ".cmd/.bat"
-        };
+        let how = if cfg!(windows) { ".cmd/.bat" } else { "BOLTTORRENT_NAME" };
         assert!(told[0].text.contains(how), "{}", told[0].text);
     }
 
@@ -294,6 +293,28 @@ mod tests {
     fn shells_are_still_refused() {
         assert!(run("cmd /c echo %N", &values(), false).is_err());
         assert!(run("", &values(), false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_gets_the_values_as_they_are() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (script, out) = (dir.path().join("my script"), dir.path().join("out"));
+        let text = "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$BOLTTORRENT_CONTENT\" \"$APPDIR\" > \"$2.new\"\nmv \"$2.new\" \"$2\"\n";
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let v = Values { name: "a $(touch x) `b` & \"c\"".into(), content_path: "/films/a b".into(), ..values() };
+        run(&format!("\"{}\" %N \"{}\"", script.display(), out.display()), &v, false).unwrap();
+        let mut said = String::new();
+        for _ in 0..200 {
+            said = std::fs::read_to_string(&out).unwrap_or_default();
+            if !said.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(said, format!("{}\n/films/a b\n\n", v.name));
     }
 
     #[cfg(windows)]

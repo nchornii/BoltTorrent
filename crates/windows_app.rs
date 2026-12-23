@@ -12,7 +12,10 @@ pub fn embed(binary: &str, description: &str) {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let icon = manifest_dir.join("../bolttorrent_desktop/icons/icon.ico");
+    // the second one is what Explorer shows for `.torrent` files (`FILE_ICON` in bolttorrent_winint)
+    let file_icon = manifest_dir.join("../bolttorrent_desktop/icons/torrent.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", file_icon.display());
     println!("cargo:rerun-if-changed=../windows_app.rs");
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -34,6 +37,7 @@ pub fn embed(binary: &str, description: &str) {
         .join(",");
     let rc = format!(
         r#"1 ICON "{icon}"
+2 ICON "{file_icon}"
 1 VERSIONINFO
 FILEVERSION {commas}
 PRODUCTVERSION {commas}
@@ -61,6 +65,7 @@ BEGIN
 END
 "#,
         icon = esc(&icon),
+        file_icon = esc(&file_icon),
     );
     let rc_file = out_dir.join("app.rc");
     let res_file = out_dir.join("app.res");

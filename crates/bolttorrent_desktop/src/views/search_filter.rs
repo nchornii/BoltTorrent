@@ -114,6 +114,13 @@ pub fn passes(r: &SearchResult, f: &SavedFilter, query: &str) -> bool {
     ) && within(r.size, f.min_size, f.max_size)
 }
 
+/// How many of the exact filters are set: the size, the seeds, the words in the name.
+pub fn exact(f: &SavedFilter) -> usize {
+    usize::from(f.min_size.is_some() || f.max_size.is_some())
+        + usize::from(f.min_seeds.is_some() || f.max_seeds.is_some())
+        + usize::from(f.names_only)
+}
+
 /// Whether any filter is set.
 pub fn active(f: &SavedFilter) -> bool {
     !f.text.trim().is_empty()
@@ -162,6 +169,7 @@ mod tests {
             pub_unix: None,
             info_url: None,
             plugin: None,
+            info_hash: None,
         }
     }
 
@@ -201,6 +209,7 @@ mod tests {
         };
         assert!(!passes(&a, &size, "") && passes(&b, &size, ""));
         assert!(active(&size) && !active(&none));
+        assert_eq!((exact(&none), exact(&text), exact(&size), exact(&names)), (0, 0, 1, 1));
     }
 
     #[test]

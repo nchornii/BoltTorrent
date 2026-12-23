@@ -9,7 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, ensure};
-use crate::rq::{EnvProxy, HttpRoute};
+use librqbit::{EnvProxy, HttpRoute};
 use serde::{Deserialize, Serialize};
 
 use crate::store::TrackerEntry;
@@ -100,10 +100,8 @@ impl NetExtras {
                 "The tracker list address must be an http:// or https:// link"
             );
         }
-        ensure!(
-            !self.add_trackers_url_enabled || !url.is_empty(),
-            "Enter the address of the tracker list"
-        );
+        // On without an address is a step on the way: the window turns it on first and then lets the
+        // address be typed (#52). There is nothing to fetch until it is there.
         ensure!(
             self.tracker_port > 0,
             "The embedded tracker needs a port from 1 to 65535"
@@ -175,7 +173,7 @@ pub fn http_route(
 }
 
 /// What the extras are doing now, for the window.
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NetExtrasStatus {
     /// The trackers last fetched from `add_trackers_url`.
     pub url_trackers: usize,
@@ -185,6 +183,10 @@ pub struct NetExtrasStatus {
     /// "TCP 51413 → 51413" for each forwarding that holds.
     pub natpmp_mapped: Vec<String>,
     pub natpmp_error: Option<String>,
+    /// How many peers connected to Intake by themselves since its session came up, and how long
+    /// ago that was: whether its port can be reached, without asking anybody outside.
+    pub incoming: u64,
+    pub up_secs: u64,
     /// The embedded tracker's port while it listens.
     pub tracker_listening: Option<u16>,
     pub tracker_torrents: usize,
@@ -192,7 +194,7 @@ pub struct NetExtrasStatus {
     pub tracker_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NetExtrasView {
     pub settings: NetExtras,
     pub status: NetExtrasStatus,
@@ -418,7 +420,6 @@ fn prefix_len(from: IpAddr, to: IpAddr) -> Option<u32> {
     (aligned && host_bits <= width).then_some(width - host_bits)
 }
 
-#[cfg(not(target_family = "wasm"))]
 /// The single addresses and the ranges of a ban list; lines that do not read are skipped.
 pub fn split_bans(list: &[String]) -> (Vec<IpAddr>, librqbit::IpRanges) {
     let mut ips = Vec::new();
@@ -607,7 +608,10 @@ mod tests {
         s.add_trackers = "udp://ok:1/a\nnope".into();
         assert!(s.validate().unwrap_err().to_string().contains("Line 2"));
         s.add_trackers.clear();
+        // The switch may come before the address, and the address may go while it is on (#52).
         s.add_trackers_url_enabled = true;
+        s.validate().unwrap();
+        s.add_trackers_url = "ftp://lists.example/trackers.txt".into();
         assert!(s.validate().is_err());
         s.add_trackers_url = "https://lists.example/trackers.txt".into();
         s.validate().unwrap();

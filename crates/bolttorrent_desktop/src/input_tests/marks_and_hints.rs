@@ -265,8 +265,9 @@ fn a_marks_label_stands_alone_under_its_sign(cx: &mut TestAppContext) {
     w.frames(2);
     assert!(!w.drawn("hero-tip"));
     assert!(w.bounds("hero-ev-label").top() >= mark.bottom());
-    // In a window too narrow for it beside the sign the label moves, never past an edge.
-    w.cx.simulate_resize(gpui_kit::size(px(960.), px(640.)));
+    // In a window too narrow for it beside the sign the label moves, never past an edge. (In a low
+    // one the tiles fold and have no signs.)
+    w.cx.simulate_resize(gpui_kit::size(px(960.), px(720.)));
     w.frames(3);
     for id in ["hero-ev-0", "hero-ev-1", "hero-ev-2", "hero-ev-3", "hero-ev-4"] {
         let at = w.bounds(id).center();
@@ -334,7 +335,7 @@ fn the_empty_classic_pane_offers_the_ways_to_add_a_torrent(cx: &mut TestAppConte
         );
     }
     w.click_at("cl-way-link-go");
-    assert!(w.read(|m| m.links.is_some()), "«Добавить по ссылке…»");
+    assert!(w.read(|m| m.gate.as_ref().is_some_and(|g| g.source.is_none())), "«Добавить по ссылке…»");
     w.update_model(|m, cx| m.open_links(None, cx));
     w.click_at("cl-way-search-go");
     assert!(w.read(|m| m.search_open), "«Открыть Поиск»");
@@ -399,7 +400,7 @@ fn awards_and_statistics_have_no_gradients() {
 }
 
 /// Settings → General: «Подтверждения» holds the three questions, «Окно» the title's speeds and
-/// the lock. A word of one group's «что здесь» line brings that group and not the other.
+/// the lock. The words of one group bring its rows and not the other's.
 #[gpui_kit::test]
 fn confirmations_and_the_window_are_two_groups(cx: &mut TestAppContext) {
     const ASK: [&str; 3] = ["set-confirm-remove", "set-confirm-exit", "set-confirm-recheck"];
@@ -414,17 +415,23 @@ fn confirmations_and_the_window_are_two_groups(cx: &mut TestAppContext) {
     }
     assert!(!w.drawn("set-speed-title"), "the title's speeds are not");
     assert!(!w.drawn("set-lock-row"), "nor is the lock");
-    w.keys("ctrl-a");
     let mac = cfg!(target_os = "macos");
-    w.type_text(match (ru, mac) {
-        (true, false) => "что видно в заголовке",
-        (false, false) => "what the title bar shows",
-        (true, true) => "что видно в строке меню",
-        (false, true) => "what the menu bar shows",
-    });
-    assert!(w.drawn("set-speed-title"), "«Окно» has the title's speeds");
-    assert!(w.drawn("set-lock-row"), "and the lock");
-    for id in ASK {
-        assert!(!w.drawn(id), "{id} is not about the window");
+    let title = match (ru, mac) {
+        (true, false) => "скорость в заголовке",
+        (false, false) => "speeds title bar",
+        (true, true) => "скорость в строке меню",
+        (false, true) => "speeds menu bar",
+    };
+    let lock = if ru { "запереть паролем" } else { "lock password" };
+    for (typed, row, is) in [
+        (title, "set-speed-title", "the title's speeds"),
+        (lock, "set-lock-row", "the lock"),
+    ] {
+        w.keys("ctrl-a");
+        w.type_text(typed);
+        assert!(w.drawn(row), "«Окно» has {is}");
+        for id in ASK {
+            assert!(!w.drawn(id), "{id} is not about the window");
+        }
     }
 }

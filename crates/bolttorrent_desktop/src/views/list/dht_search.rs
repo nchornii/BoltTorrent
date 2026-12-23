@@ -8,11 +8,11 @@ use gpui_kit::{AsyncApp, Context, Entity, WeakEntity};
 
 use crate::{
     api::{Backend, DhtSearch, DhtSearchResult, JournalEvent, Kind, LogEvent, Torrent},
-    i18n::{L, count},
+    i18n::{L, Lf, count},
     model::{AppModel, ToastTone},
 };
 
-use super::actions::{l2, report};
+use super::actions::report;
 
 /// A private torrent never asks the DHT, and Air is not searched for by hand: neither is offered
 /// it. The engine refuses them too, with the reason.
@@ -102,18 +102,16 @@ fn started_text(said: &[DhtSearchResult]) -> Option<(String, ToastTone)> {
     if n > 0 {
         let mut text = match n {
             1 => L("Searching the DHT for peers…", "Ищем пиров в DHT…").to_owned(),
-            n => l2(
-                format!("Searching the DHT for the peers of {n} torrents…"),
-                format!(
-                    "Ищем в DHT пиров для {}…",
-                    count(n as u64, ["", ""], ["раздачи", "раздач", "раздач"])
-                ),
+            n => Lf!(
+                "Searching the DHT for the peers of {torrents}…",
+                "Ищем в DHT пиров для {torrents}…",
+                torrents = count(n as u64, ["torrent", "torrents"], ["раздачи", "раздач", "раздач"]),
             ),
         };
         if wait > 0 {
-            text += &l2(
-                format!(" {wait} more must wait: try again in a minute."),
-                format!(" Для остальных ({wait}) попробуйте через минуту."),
+            text += &Lf!(
+                " {wait} more must wait: try again in a minute.",
+                " Для остальных ({wait}) попробуйте через минуту.",
             );
         }
         return Some((text, ToastTone::Ok));
@@ -125,9 +123,9 @@ fn started_text(said: &[DhtSearchResult]) -> Option<(String, ToastTone)> {
             "Этих пиров в DHT уже ищут.",
         )
         .to_owned(),
-        DhtSearchResult::TooSoon { wait_secs } => l2(
-            format!("The DHT was searched a moment ago. Try again in {wait_secs} s."),
-            format!("В DHT только что искали. Попробуйте через {wait_secs} с."),
+        DhtSearchResult::TooSoon { wait_secs } => Lf!(
+            "The DHT was searched a moment ago. Try again in {wait_secs} s.",
+            "В DHT только что искали. Попробуйте через {wait_secs} с.",
         ),
         DhtSearchResult::TooMany => L(
             "Many torrents are being searched for at once. Try again in a minute.",
@@ -157,16 +155,14 @@ fn found_text(torrents: usize, found: u64, new: u64) -> String {
             "Поиск в DHT закончен: на этот раз никого",
         )
         .to_owned(),
-        (1, _) => l2(
-            format!("DHT search finished: {peers}, {new} of them new"),
-            format!("Поиск в DHT закончен: {peers}, из них новых {new}"),
+        (1, _) => Lf!(
+            "DHT search finished: {peers}, {new} of them new",
+            "Поиск в DHT закончен: {peers}, из них новых {new}",
         ),
-        (n, _) => l2(
-            format!("DHT search for {n} torrents finished: {peers}, {new} of them new"),
-            format!(
-                "Поиск в DHT для {} закончен: {peers}, из них новых {new}",
-                count(n as u64, ["", ""], ["раздачи", "раздач", "раздач"])
-            ),
+        (n, _) => Lf!(
+            "DHT search for {torrents} finished: {peers}, {new} of them new",
+            "Поиск в DHT для {torrents} закончен: {peers}, из них новых {new}",
+            torrents = count(n as u64, ["torrent", "torrents"], ["раздачи", "раздач", "раздач"]),
         ),
     }
 }

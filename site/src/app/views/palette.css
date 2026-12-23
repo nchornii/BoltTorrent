@@ -1,0 +1,17 @@
+/* The command palette (views/palette.rs) */
+.pa-over { align-items: flex-start; padding: 80px 0 0; }
+.pa-box { width: 580px; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden; white-space: nowrap; }
+.pa-ask { display: flex; align-items: center; gap: 10px; padding: 12.4px 16px 13px; border-bottom: 1px solid var(--line); }
+.pa-ask span { flex: 1; font-size: 16.5px; line-height: 29.4px; color: var(--text-3); }
+.pa-ask kbd { flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--raise-2); font: 500 11.5px/18.6px "Inter app", "Segoe UI", sans-serif; color: var(--text-3); }
+.pa-list { padding: 8px 8px 7.6px; }
+.pa-group { display: block; padding: 2px 9px 3px; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--text-3); }
+.pa-item + .pa-group { padding-top: 6.8px; }
+.pa-item { position: relative; display: flex; align-items: center; gap: 12px; height: 37.6px; margin-bottom: .8px; padding: 0 9.6px 0 9px; border-radius: 8px; font-size: 14.5px; font-weight: 500; }
+.pa-item > .i { color: var(--text-2); }
+.pa-item > span { flex: 1; }
+.pa-item small { font-size: 13px; font-weight: 400; color: var(--text-3); }
+.pa-item.pa-at { background: var(--menu); }
+[data-theme="night"] .app:not([data-side="light"]) .pa-at, .app[data-side="dark"] .pa-at { background: var(--raise-2); }
+.pa-at::before { content: ""; position: absolute; left: 1.6px; top: 5px; bottom: 5px; width: 2.5px; border-radius: 1.5px; background: var(--k); }
+.pa-at > .i { color: var(--text); }

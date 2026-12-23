@@ -10,26 +10,22 @@
 
 mod words;
 
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use chrono::NaiveDate;
 use gpui_kit::{
     AnyElement, AsyncApp, ClickEvent, ClipboardItem, Context, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, WeakEntity, Window, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
+    Task, WeakEntity, Window, div, point, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     api::{Backend, EventKind, JournalEvent, JournalLevel, JournalLine, JournalTopic, LogEvent, Torrent},
     format::{clock, local},
-    i18n::{L, count},
+    i18n::{L, Lf, count},
     model::{DetailsTab, ToastTone},
-    theme::{self, KeyStop as _, Palette, glyph},
+    theme::{self, KeyStop as _, Words as _, Palette, glyph},
     views::{
         list::viewport::{Lines, line_key},
         tablo::text_width,
@@ -37,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    DetailsView, Popup, l2,
+    DetailsView, Popup,
     ui::{self, Variant},
     unix_now, wait_shown,
 };
@@ -395,11 +391,12 @@ impl DetailsView {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        let said = l2(
-            format!("Copied {}", count(n as u64, ["line", "lines"], ["", "", ""])),
-            format!("Скопировано: {}", count(n as u64, ["", ""], ["строка", "строки", "строк"])),
+        let said = Lf!(
+            "Copied {lines}",
+            "Скопировано: {lines}",
+            lines = count(n as u64, ["line", "lines"], ["строка", "строки", "строк"]),
         );
-        self.model.update(cx, |m, cx| m.toast(said, ToastTone::Ok, None, None, cx));
+        self.model.update(cx, |m, cx| m.say(said, ToastTone::Ok, cx));
         cx.notify();
     }
 
@@ -540,7 +537,8 @@ impl DetailsView {
             }
         };
         if !self.log.open() {
-            return Some(bar.into_any_element());
+            let clear = self.clear_journal(p, cx).map(|b| div().ml_auto().child(b));
+            return Some(bar.children(clear).into_any_element());
         }
         let show = self.log.show();
         let choices = Show::ALL
@@ -571,9 +569,10 @@ impl DetailsView {
         );
         let copy = match self.log.picked.len() {
             0 => L("Copy all these lines", "Скопировать все эти строки").to_owned(),
-            n => l2(
-                format!("Copy {}", count(n as u64, ["line", "lines"], ["", "", ""])),
-                format!("Скопировать {}", count(n as u64, ["", ""], ["строку", "строки", "строк"])),
+            n => Lf!(
+                "Copy {lines}",
+                "Скопировать {lines}",
+                lines = count(n as u64, ["line", "lines"], ["строку", "строки", "строк"]),
             ),
         };
         Some(
@@ -582,9 +581,7 @@ impl DetailsView {
                 // They go to the next line together: a peer's address then has the first to itself.
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
+                        .row(6.)
                         .child(select)
                         .children(self.any_port(p, cx)),
                 )
@@ -604,8 +601,7 @@ impl DetailsView {
         of.ip()?;
         Some(
             div()
-                .id("log-any-port")
-                .debug_selector(|| "log-any-port".into())
+                .named("log-any-port")
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -699,8 +695,7 @@ impl DetailsView {
             self.scroll.scroll_to_bottom();
         }
         div()
-            .id("log-list")
-            .debug_selector(|| "log-list".into())
+            .named("log-list")
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::log_key))
             .on_action(cx.listener(|this, _: &crate::app::CloseTop, window, cx| {
@@ -732,8 +727,7 @@ impl DetailsView {
         div()
             .px(px(16.))
             .pt(px(8.))
-            .flex()
-            .flex_col()
+            .col()
             .items_start()
             .gap(px(10.))
             .child(ui::note(text, p))
@@ -787,8 +781,7 @@ impl DetailsView {
             .gap(px(8.))
             .px(px(16.))
             .py(px(3.))
-            .text_size(theme::fs(12.5))
-            .line_height(theme::fs(18.))
+            .text(12.5, 18.)
             .map(|d| if on { d.bg(sel) } else { d.hover(move |s| s.bg(hover)) })
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 let m = e.modifiers();
@@ -810,8 +803,7 @@ impl DetailsView {
             .child(div().pt(px(1.)).child(theme::svg_icon(icon(l), 16., ink)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .rest()
                     .flex()
                     .flex_wrap()
                     .gap_x(px(8.))
@@ -885,16 +877,16 @@ impl DetailsView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.log.menu.as_ref()?;
-        let vp = window.viewport_size();
         let item = |id: &'static str, label: String| {
             ui::popup_item(id, &label, false, true, p).debug_selector(move || id.to_owned())
         };
         let n = self.log.picked.len();
         let mut card = ui::popup_card("log-menu", 200., true, p);
         if n > 0 {
-            let label = l2(
-                format!("Copy {}", count(n as u64, ["line", "lines"], ["", "", ""])),
-                format!("Скопировать {}", count(n as u64, ["", ""], ["строку", "строки", "строк"])),
+            let label = Lf!(
+                "Copy {lines}",
+                "Скопировать {lines}",
+                lines = count(n as u64, ["line", "lines"], ["строку", "строки", "строк"]),
             );
             card = card.child(
                 item("log-menu-copy", label)
@@ -911,53 +903,14 @@ impl DetailsView {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_peer_log(peer.clone(), cx))),
             );
         }
-        // Esc: the window's CloseTop where it binds one, else the key itself.
-        if !menu.focused.replace(true) {
-            let f = menu.focus.clone();
-            cx.defer_in(window, move |_, window, cx| window.focus(&f, cx));
-        }
-        let card = card
-            .track_focus(&menu.focus)
-            .on_action(cx.listener(|this, _: &crate::app::CloseTop, window, cx| {
-                this.esc_log(window, cx);
-            }))
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.esc_log(window, cx);
-                }
-            }));
-        let close = |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.log.menu = None;
             cx.notify();
         };
-        Some(
-            div()
-                .child(
-                    deferred(
-                        anchored().position(point(px(0.), px(0.))).child(
-                            div()
-                                .id("log-menu-smoke")
-                                .occlude()
-                                .w(vp.width)
-                                .h(vp.height)
-                                .on_mouse_down(MouseButton::Left, cx.listener(close))
-                                .on_mouse_down(MouseButton::Right, cx.listener(close)),
-                        ),
-                    )
-                    .with_priority(2),
-                )
-                .child(
-                    deferred(
-                        anchored()
-                            .position(menu.at)
-                            .snap_to_window_with_margin(px(4.))
-                            .child(card),
-                    )
-                    .with_priority(3),
-                )
-                .into_any_element(),
-        )
+        let esc = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.esc_log(window, cx);
+        };
+        Some(ui::menu_at("log-menu", (menu.at, &menu.focus, &menu.focused), card, esc, close, window, cx))
     }
 }
 
@@ -970,8 +923,7 @@ fn peer_name(of: &OfPeer, p: &Palette) -> AnyElement {
     };
     let size = theme::fs(12.5);
     div()
-        .id("log-peer")
-        .debug_selector(|| "log-peer".into())
+        .named("log-peer")
         .flex_grow(1.)
         .flex_basis(px(104.))
         .min_w_0()

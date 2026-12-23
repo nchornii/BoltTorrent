@@ -1,7 +1,6 @@
 //! BitTorrent v2 and hybrid torrents (BEP 52) end to end on loopback: Intake downloads them,
 //! seeds them, rechecks them and keeps them across a restart; Air seeds them read-only from
 //! the owner's files; the torrent creator makes them.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

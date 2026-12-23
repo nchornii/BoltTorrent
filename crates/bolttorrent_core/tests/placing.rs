@@ -2,7 +2,6 @@
 //! layouts, excluded file names, automatic torrent management, merging the trackers of a
 //! duplicate, stop conditions, skipping the hash check, the check and the .torrent copies on
 //! completion, and removing content. On loopback, like `controls.rs`.
-#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
@@ -257,6 +256,15 @@ async fn a_duplicate_merges_its_trackers_when_asked() {
         "{err:#}"
     );
 
+    // Asked for this once, with the setting off: a tracker of its own.
+    let asked = |merge, magnet| bolttorrent_core::AddRequest {
+        opts: AddOptions { merge_trackers: Some(merge), ..AddOptions::default() },
+        ..paused(Source::Magnet(magnet))
+    };
+    let once = magnet.replace("extra.", "once.");
+    assert_eq!(engine.add_request(asked(true, once)).await.unwrap(), hash);
+    assert_eq!(engine.trackers(&hash).unwrap().len(), 2);
+
     engine
         .set_adding(AddingSettings {
             merge_trackers: true,
@@ -264,6 +272,7 @@ async fn a_duplicate_merges_its_trackers_when_asked() {
         })
         .await
         .unwrap();
+    engine.add_request(asked(false, magnet.clone())).await.unwrap_err();
     let again = engine
         .add_request(paused(Source::Magnet(magnet)))
         .await
@@ -279,7 +288,7 @@ async fn a_duplicate_merges_its_trackers_when_asked() {
         urls.iter().any(|u| u.contains("extra.bolttorrent-test")),
         "{urls:?}"
     );
-    assert_eq!(urls.len(), 2, "the torrent's own tracker stays: {urls:?}");
+    assert_eq!(urls.len(), 3, "the torrent's own tracker stays: {urls:?}");
     assert_eq!(engine.snapshot().torrents.len(), 1);
     engine.shutdown().await;
 }
@@ -497,7 +506,7 @@ async fn a_category_comes_back_with_its_torrents_and_takes_a_new_name() {
 
     engine.set_categories(Vec::new()).await.unwrap();
     let r = row(&engine, &hash);
-    assert_eq!((r.category, r.auto_tmm), (None, false));
+    assert_eq!((r.category.clone(), r.auto_tmm), (None, false));
     let filed = Filed { info_hash: hash.clone(), category: "Films".into(), auto_tmm: true };
     engine.restore_categories(list, vec![filed]).await.unwrap();
     let r = row(&engine, &hash);

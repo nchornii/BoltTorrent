@@ -10,9 +10,7 @@ use anyhow::bail;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::files;
-#[cfg(not(target_family = "wasm"))]
-use crate::feed;
+use crate::{feed, files};
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -29,6 +27,54 @@ pub struct Indexer {
     pub api_key: String,
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+/// The parameter of an address a Torznab key stands in.
+fn is_key(name: &str) -> bool {
+    name.eq_ignore_ascii_case("apikey")
+}
+
+/// An address without the parameters `drop` picks by their names and values; the rest of it stays
+/// letter for letter.
+pub(crate) fn without_params(address: &str, drop: impl Fn(&str, &str) -> bool) -> String {
+    let (front, hash) = address.find('#').map_or((address, ""), |i| address.split_at(i));
+    let Some((base, query)) = front.split_once('?') else {
+        return address.to_owned();
+    };
+    let stays = |p: &&str| {
+        let one = url::form_urlencoded::parse(p.as_bytes()).next();
+        one.is_none_or(|(name, value)| !drop(&name, &value))
+    };
+    let query: Vec<&str> = query.split('&').filter(stays).collect();
+    let mark = if query.is_empty() { "" } else { "?" };
+    format!("{base}{mark}{}{hash}", query.join("&"))
+}
+
+/// The address of a feed without the key of an indexer in it: two with and without are one feed.
+pub(crate) fn without_key(address: &str) -> String {
+    without_params(address, |name, _| is_key(name))
+}
+
+impl Indexer {
+    /// The address of a search for `query`, as `ask_one` asks it: its answer is a feed, so new
+    /// releases can be followed by it. Without the key, which belongs to the indexer alone: it is
+    /// added when the feed is read (`Indexers::keyed`).
+    pub fn search_feed(&self, query: &str) -> Option<String> {
+        let mut url = url::Url::parse(self.url.trim()).ok()?;
+        url.query_pairs_mut().append_pair("t", "search").append_pair("q", query);
+        Some(without_key(url.as_str()))
+    }
+
+    /// A key pasted with the address goes to its own place.
+    pub(crate) fn take_key(&mut self) {
+        let Ok(url) = url::Url::parse(&self.url) else { return };
+        if let Some((_, key)) = url.query_pairs().find(|(name, _)| is_key(name)) {
+            if self.api_key.is_empty() {
+                self.api_key = key.trim().to_owned();
+            }
+            self.url = without_key(&self.url);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -52,6 +98,9 @@ pub struct Hit {
     /// The search plugin that found it (its file name); None for Torznab.
     #[serde(default)]
     pub plugin: Option<String>,
+    /// The info hash the source names beside the link.
+    #[serde(default)]
+    pub info_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -60,7 +109,7 @@ pub struct IndexerError {
     pub error: String,
 }
 
-#[derive(Serialize, Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub results: Vec<Hit>,
     pub errors: Vec<IndexerError>,
@@ -74,7 +123,8 @@ pub struct Indexers {
 impl Indexers {
     pub fn load(data_dir: &Path) -> Self {
         let file = data_dir.join("indexers.json");
-        let list = files::load(&file);
+        let mut list: Vec<Indexer> = files::load(&file);
+        list.iter_mut().for_each(Indexer::take_key);
         Self {
             file,
             list: Mutex::new(list),
@@ -83,6 +133,26 @@ impl Indexers {
 
     pub fn list(&self) -> Vec<Indexer> {
         self.list.lock().clone()
+    }
+
+    /// The address a feed is asked at: a search of one of these indexers gets its key. Only that
+    /// indexer's own address does.
+    pub fn keyed(&self, address: &str) -> String {
+        let Ok(url) = url::Url::parse(address) else {
+            return address.to_owned();
+        };
+        let path = |u: &url::Url| u.path().trim_end_matches('/').to_owned();
+        let has_key = url.query_pairs().any(|(name, _)| is_key(&name));
+        let list = self.list.lock();
+        let of = list.iter().filter(|i| !i.api_key.is_empty() && !has_key).find(|i| {
+            url::Url::parse(&i.url).is_ok_and(|own| own.origin() == url.origin() && path(&own) == path(&url))
+        });
+        let Some(of) = of else {
+            return address.to_owned();
+        };
+        let mut url = url;
+        url.query_pairs_mut().append_pair("apikey", &of.api_key);
+        url.into()
     }
 
     pub fn set(&self, list: Vec<Indexer>) -> anyhow::Result<()> {
@@ -97,6 +167,7 @@ impl Indexers {
                     i.name.trim()
                 );
             }
+            i.take_key();
             i.name = i.name.trim().to_owned();
             if i.name.is_empty() {
                 i.name = i
@@ -118,7 +189,6 @@ impl Indexers {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn hit(item: feed::ParsedItem, indexer: &str) -> Hit {
     Hit {
         title: item.title,
@@ -130,10 +200,36 @@ fn hit(item: feed::ParsedItem, indexer: &str) -> Hit {
         pub_unix: item.pub_unix,
         info_url: item.info_url,
         plugin: None,
+        info_hash: item.info_hash,
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// Asks one indexer.
+pub(crate) async fn ask_one(
+    http: &reqwest::Client,
+    ix: &Indexer,
+    query: &str,
+    category: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<Vec<Hit>> {
+    let mut params: Vec<(&str, &str)> = vec![("t", "search")];
+    if !ix.api_key.is_empty() {
+        params.push(("apikey", &ix.api_key));
+    }
+    let query = query.trim();
+    if !query.is_empty() {
+        params.push(("q", query));
+    }
+    if let Some(c) = category {
+        params.push(("cat", c));
+    }
+    let answer = feed::fetch(http, &ix.url, &params, timeout);
+    match tokio::time::timeout(timeout + Duration::from_secs(1), answer).await {
+        Ok(r) => Ok(r?.items.into_iter().map(|i| hit(i, &ix.name)).collect()),
+        Err(_) => bail!("the indexer did not answer in time"),
+    }
+}
+
 /// Asks every indexer given at once. Results come sorted by seeders, most first; an indexer
 /// that fails or is too slow gives an entry in `errors` and the others still count.
 pub async fn ask_all(
@@ -152,25 +248,7 @@ pub async fn ask_all(
             .filter(|c| !c.is_empty())
             .map(str::to_owned);
         set.spawn(async move {
-            let mut params: Vec<(&str, &str)> = vec![("t", "search")];
-            if !ix.api_key.is_empty() {
-                params.push(("apikey", &ix.api_key));
-            }
-            if !query.is_empty() {
-                params.push(("q", &query));
-            }
-            if let Some(c) = &category {
-                params.push(("cat", c));
-            }
-            let res = tokio::time::timeout(
-                timeout + Duration::from_secs(1),
-                feed::fetch(&http, &ix.url, &params, timeout),
-            )
-            .await;
-            let res = match res {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::anyhow!("the indexer did not answer in time")),
-            };
+            let res = ask_one(&http, &ix, &query, category.as_deref(), timeout).await;
             (ix.name, res)
         });
     }
@@ -180,9 +258,7 @@ pub async fn ask_all(
             continue;
         };
         match res {
-            Ok(parsed) => found
-                .results
-                .extend(parsed.items.into_iter().map(|i| hit(i, &name))),
+            Ok(hits) => found.results.extend(hits),
             Err(e) => {
                 let error = format!("{e:#}");
                 tracing::warn!("Search: {name}: {error}");
@@ -202,7 +278,6 @@ pub async fn ask_all(
     found
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl crate::Services {
     pub fn indexers(&self) -> Vec<Indexer> {
         self.state.indexers.list()
@@ -319,6 +394,61 @@ mod tests {
             found.errors.iter().all(|e| !e.error.contains("k1")),
             "no API key in errors"
         );
+    }
+
+    #[test]
+    fn a_search_is_the_address_of_a_feed() {
+        let ix = |url: &str, key: &str| Indexer {
+            name: "Jackett".into(),
+            url: url.into(),
+            api_key: key.into(),
+            enabled: true,
+        };
+        let all = ix("http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/", "k 1");
+        assert_eq!(
+            all.search_feed("Open Movie").as_deref(),
+            Some("http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/?t=search&q=Open+Movie"),
+            "without the key"
+        );
+        assert_eq!(ix("http://p/1/api?x=1", "").search_feed("Ё").as_deref(), Some("http://p/1/api?x=1&t=search&q=%D0%81"));
+        assert_eq!(ix("nonsense", "").search_feed("a"), None);
+    }
+
+    /// The key is added when the feed is read, at the indexer's own address and nowhere else.
+    #[test]
+    fn a_feed_of_an_indexer_is_asked_with_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = Indexers::load(dir.path());
+        let ix = |url: &str, key: &str| Indexer { name: "J".into(), url: url.into(), api_key: key.into(), enabled: true };
+        list.set(vec![
+            ix("http://127.0.0.1:9696/1/api", ""),
+            ix("http://127.0.0.1:9117/all/api/", "K 1"),
+            // Pasted with its key, as Jackett copies it.
+            ix("http://127.0.0.1:9117/one/api?apikey=K2&cat=&t=x", ""),
+        ])
+        .unwrap();
+        let own = list.list();
+        assert_eq!((own[2].url.as_str(), own[2].api_key.as_str()), ("http://127.0.0.1:9117/one/api?cat=&t=x", "K2"));
+        assert_eq!(Indexers::load(dir.path()).list(), own);
+        for i in &own[1..] {
+            let feed = i.search_feed("Ted").unwrap();
+            assert!(!feed.contains("K"), "{feed}");
+            assert!(list.keyed(&feed).ends_with(if i.api_key == "K2" { "&apikey=K2" } else { "&apikey=K+1" }), "{feed}");
+        }
+        for other in [
+            "http://127.0.0.1:9696/1/api?t=search&q=Ted",
+            "http://127.0.0.1:9117/other/api?q=Ted",
+            "http://127.0.0.1:9118/all/api?q=Ted",
+            "https://127.0.0.1:9117/all/api?q=Ted",
+            "http://evil.example/all/api?q=http://127.0.0.1:9117/all/api",
+            "http://127.0.0.1:9117/all/api?ApiKey=mine&q=Ted",
+            "nonsense",
+        ] {
+            assert_eq!(list.keyed(other), other);
+        }
+        assert_eq!(without_key("http://a/b?apikey=1#x"), "http://a/b#x");
+        assert_eq!(without_key("http://a/b?q=%d1%91&APIKEY=1&&z"), "http://a/b?q=%d1%91&&z");
+        assert_eq!(without_key("http://a/b?q=apikey=1"), "http://a/b?q=apikey=1");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::ui::{
     theme::INTER_DISPLAY,
     words,
 };
-use bolttorrent_setup::i18n::L;
+use bolttorrent_setup::i18n::{L, Lf};
 
 pub fn page(s: &State, ui: &mut Ui) -> Page {
     let p = ui.p;
@@ -20,7 +20,7 @@ pub fn page(s: &State, ui: &mut Ui) -> Page {
     // the head: the mark, «BoltTorrent 2.0.0», when and where
     let mut line = Vec::new();
     if let Some(d) = s.installed_on.as_deref().and_then(words::date) {
-        line.push(format!("{} {d}", L("Installed", "Установлен")));
+        line.push(Lf!("Installed {date}", "Установлен {date}", date = d));
     }
     line.push(words::short_path(&s.dir, 4));
     let head = div()
@@ -47,14 +47,14 @@ pub fn page(s: &State, ui: &mut Ui) -> Page {
         let ours = s.ours.clone().unwrap_or_default();
         let same = installed == Some(words::version(&ours));
         let title = if same {
-            format!(
-                "{} {}{}",
-                L("New build", "Новая сборка"),
-                words::version(&ours),
-                words::build(&ours).map(|b| format!(" · {b}")).unwrap_or_default()
+            Lf!(
+                "New build {version}{build}",
+                "Новая сборка {version}{build}",
+                version = words::version(&ours),
+                build = words::build(&ours).map(|b| format!(" · {b}")).unwrap_or_default(),
             )
         } else {
-            format!("{} {}", L("Version", "Новая версия"), words::version(&ours))
+            Lf!("Version {version}", "Новая версия {version}", version = words::version(&ours))
         };
         let yours = match (&s.installed, same) {
             (Some(i), true) => format!(
@@ -103,13 +103,9 @@ pub fn page(s: &State, ui: &mut Ui) -> Page {
                         div()
                             .text_size(px(12.5))
                             .text_color(p.text_2)
-                            .child(format!(
-                                "{} {yours}. {}",
-                                L("You have", "У вас"),
-                                L(
-                                    "Your list and settings are kept",
-                                    "Список раздач и настройки сохранятся"
-                                )
+                            .child(Lf!(
+                                "You have {yours}. Your list and settings are kept",
+                                "У вас {yours}. Список раздач и настройки сохранятся",
                             )),
                     ),
             )
@@ -163,10 +159,7 @@ pub fn page(s: &State, ui: &mut Ui) -> Page {
             "BoltTorrent".to_owned(),
             s.opener
                 .as_ref()
-                .map(|n| match bolttorrent_setup::i18n::lang() {
-                    bolttorrent_setup::i18n::Lang::Ru => format!("сейчас открывает {n}"),
-                    bolttorrent_setup::i18n::Lang::En => format!("{n} has them now"),
-                })
+                .map(|n| Lf!("{n} has them now", "сейчас открывает {n}"))
                 .unwrap_or_default(),
         ),
     ];
